@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# Packaged skills are build output.
+*.skill
+# Local Claude Code settings for one machine.
+.claude/settings.local.json
+# Candidates that pr-risk-gate's learn.py writes into the working folder.
+review-candidates.json

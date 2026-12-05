@@ -1,0 +1,14 @@
+{
+  "name": "22nsuk",
+  "description": "22nsuk이 직접 만들어 쓰는 에이전트 스킬 모음",
+  "owner": {
+    "name": "22nsuk"
+  },
+  "plugins": [
+    {
+      "name": "skills",
+      "source": "./",
+      "description": "직접 만들어 쓰는 에이전트 스킬 모음 (pr-risk-gate 등)"
+    }
+  ]
+}

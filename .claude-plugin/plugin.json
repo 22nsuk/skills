@@ -1,0 +1,9 @@
+{
+  "name": "skills",
+  "description": "직접 만들어 쓰는 에이전트 스킬 모음 (pr-risk-gate 등)",
+  "version": "0.1.0",
+  "author": {
+    "name": "22nsuk"
+  },
+  "repository": "https://github.com/22nsuk/skills"
+}
