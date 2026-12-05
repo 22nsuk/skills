@@ -49,7 +49,7 @@ Claude Code에서 쓰려면 이 폴더를 통째로 `~/.claude/skills/pr-risk-ga
 ## 확인한 것과 못 한 것
 
 확인한 것:
-- 테스트 38개(Windows 11, Python 3.12). Git은 임시 저장소, GitHub은 가짜 gh.
+- 테스트 38개(Python 3.12. Windows 11 로컬과 GitHub Actions의 Ubuntu·Windows 러너). Git은 임시 저장소, GitHub은 가짜 gh.
 - **실제 공개 저장소 한 곳에 설치해 GitHub Actions에서 돌렸어요**(`pull_request` 이벤트, observe). PR 5개에서 본 것: 등급 라벨 달기와 바꾸기, 코멘트 하나를 새로 달지 않고 고쳐 쓰기, 새 커밋·라벨 추가·라벨 제거·draft 해제마다 실행 1번, 봇이 붙인 라벨이 실행을 다시 깨우지 않는 것, `gate:hold`로 critical이 되는 것.
 - 같은 저장소의 머지된 PR 26건과 다른 공개 저장소의 24건으로 `audit`·`learn`·`sweep` 목록 실행.
 - 로컬 흐름(예상 등급 → 5단계 리뷰 JSON → `preflight`가 저장소의 검사 명령 실행 → `pr-body`)으로 실제 PR 3개를 만들었어요.
@@ -61,7 +61,7 @@ Claude Code에서 쓰려면 이 폴더를 통째로 `~/.claude/skills/pr-risk-ga
 - **`pull_request_target`으로는 실제로 성공한 실행이 없어요.** 공개 저장소에서 막히는 것만 봤어요. 비공개 저장소에서 처음 쓰면 PR 하나로 라벨과 코멘트가 붙는지 확인하세요.
 - 포크에서 온 PR(읽기 전용 토큰일 때 실행 요약으로 대신 적는 길)은 가짜 gh로만 시험했어요.
 - 분류가 사고를 얼마나 걸러내는지는 재지 않았어요. 그걸 재는 도구(`audit`)를 넣었을 뿐이에요.
-- macOS에서는 돌려 보지 않았어요. Linux는 Actions 러너에서 `gate.py ci`만 돌았어요.
+- macOS에서는 돌려 보지 않았어요.
 
 알려진 한계:
 - PR 대부분이 제품 본문을 고치는 저장소에서는 auto가 거의 나오지 않아요(위 저장소의 백테스트는 auto 0%, review 80%, critical 19%). 그런 곳에서 얻는 것은 critical 구분과 로컬 리뷰예요.
