@@ -53,7 +53,7 @@ Claude Code에서 쓰려면 이 폴더를 통째로 `~/.claude/skills/pr-risk-ga
 ## 확인한 것과 못 한 것
 
 확인한 것:
-- 테스트 50개(Python 3.12, Windows 11 로컬. 1.1.0의 38개는 GitHub Actions의 Ubuntu·Windows 러너에서도 통과). Git은 임시 저장소, GitHub은 가짜 gh.
+- 테스트 51개(Python 3.12, Windows 11 로컬. 1.1.0의 38개는 GitHub Actions의 Ubuntu·Windows 러너에서도 통과). Git은 임시 저장소, GitHub은 가짜 gh.
 - **실제 공개 저장소 한 곳에 설치해 GitHub Actions에서 돌렸어요**(`pull_request` 이벤트, observe). PR 5개에서 본 것: 등급 라벨 달기와 바꾸기, 코멘트 하나를 새로 달지 않고 고쳐 쓰기, 새 커밋·라벨 추가·라벨 제거·draft 해제마다 실행 1번, 봇이 붙인 라벨이 실행을 다시 깨우지 않는 것, `gate:hold`로 critical이 되는 것.
 - 공개 저장소 다섯 곳의 머지된 PR(29건, 83건, 58건, 205건, 24건)으로 `audit`·`learn`·`sweep` 목록 실행.
 - **코드 저장소 한 곳(PR 83건)에서 설정을 맞추는 과정.** 기본 설정은 auto 0건 · review 31건 · critical 52건이었어요. critical 19건은 `schema` 키워드가 JSON Schema 파일을 잡은 것 하나 때문이었어요. 키워드를 그 저장소에 맞게 고치고, 스크립트 폴더를 조건부 허용에 넣고, Dependabot 통로를 연 후보는 auto 14건(16%) · review 46건 · critical 23건이었어요. 민감 경로를 넓게 잡은 후보는 auto 6건(7%) · review 12건 · critical 65건이었고, 뒤의 PR이 후속 수정이라고 지목한 4건이 전부 critical에 들어갔어요. 두 후보 모두 auto 중에 머지 뒤에 손본 PR은 없었어요.
@@ -86,6 +86,10 @@ Claude Code에서 쓰려면 이 폴더를 통째로 `~/.claude/skills/pr-risk-ga
 - 워크플로 토큰으로 된 머지는 다른 워크플로(배포 등)를 깨우지 않아요. [references/github-setup.md](references/github-setup.md) 참고.
 
 ## 바뀐 것
+
+### 1.5.1: 설치 PR에서 게이트가 실패하지 않게
+
+공개 저장소는 `pull_request`로 설치돼요. 이 이벤트에서는 PR에 든 워크플로가 바로 돌기 때문에, 게이트를 설치하는 PR 자신에서 워크플로가 기본 브랜치의 gate.py를 받으려다 404로 실패했어요. 이제 404면 안내 한 줄을 남기고 통과해요. 다른 오류는 그대로 실패해요. 네 번째 저장소에 설치 PR을 올리기 직전에 찾았어요.
 
 ### 1.5.0: PR 템플릿이 게이트의 입력이 됐어요
 

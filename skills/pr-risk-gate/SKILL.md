@@ -3,7 +3,7 @@ name: pr-risk-gate
 description: PR을 위험도로 나눠 사람이 볼 것을 줄이는 게이트를 저장소에 들이고 운영한다. 허용 목록에 든 변경만 자동 머지 대상(auto)이고 민감 경로는 언제나 사람(critical), 나머지는 훑어보기(review)다. 과거 PR로 백테스트, GitHub Actions 설치, REVIEW.md 규칙 학습, PR 올리기 전 5단계 로컬 리뷰와 훅, 열린 PR 분류·일괄 머지를 다룬다. "PR 리뷰가 밀린다", "에이전트가 만든 PR을 다 못 본다", "자동 머지 걸어도 될까", "위험한 PR만 보고 싶다", "REVIEW.md 만들어 줘", "PR 올리기 전에 리뷰해 줘", "열린 PR 정리해 줘", "auto가 0건이다", "Dependabot PR을 자동으로", "risk-based auto-merge", "PR triage", "review bottleneck" 같은 말에 쓴다. 자동 머지나 리뷰 병목 이야기가 나오면 사용자가 스킬 이름을 말하지 않아도 쓴다. 이미 열린 PR 하나의 버그를 깊게 찾아 달라는 요청에는 쓰지 않는다(그건 일반 코드 리뷰다).
 compatibility: Python 3.11+ (표준 라이브러리만), Git. GitHub 명령에는 로그인된 gh. Windows·macOS·Linux.
 metadata:
-  version: "1.5.0"
+  version: "1.5.1"
 ---
 
 # PR Risk Gate
@@ -85,7 +85,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/learn.py" audit --repo OWNER/REPO --days 90 
    - 저장소에 이미 템플릿이 있으면 `install.py`는 건드리지 않는다(`SKIP`). 그 저장소의 PR 본문이 실제로 어떤 제목으로 쓰이는지 머지된 PR 몇 개로 확인하고, 그 구성에 세 칸을 표식째 더한 안을 사용자에게 보인 뒤 고친다. 표식은 줄 끝에 그대로 둬야 한다.
 4. `python "${CLAUDE_SKILL_DIR}/scripts/gate.py" paths REPO`로 고친 설정이 저장소의 파일들을 어떻게 나누는지 확인한다. 민감한 코드가 `normal`로 남았거나 "통로 안에서 열어 볼 파일"에 사람이 봐야 할 것이 있으면 2로 돌아간다. GitHub에 있는 저장소면 A도 다시 돌린다 (`--config REPO/.github/pr-risk-gate/config.toml`).
 5. 설치된 파일을 기본 브랜치에 올리게 안내한다. 올리기 전에는 게이트가 돌지 않는다. 이 커밋은 사용자가 요청할 때만 만든다.
-6. 설치 PR 자신에는 게이트가 돌지 않는다(`pull_request_target`은 기본 브랜치의 워크플로로 돈다). 기본 브랜치에 들어간 뒤의 첫 PR에서 라벨 하나와 코멘트 하나가 붙는지 확인하게 한다. `pull_request`로 깔았으면 설치 전에 열려 있던 PR은 브랜치가 갱신되기 전까지 게이트가 돌지 않는다. 그 PR들은 E(`sweep`)로 본다.
+6. 설치 PR 자신은 분류되지 않는다. `pull_request_target`이면 워크플로가 아예 돌지 않고(기본 브랜치의 워크플로로 도는 이벤트라서), `pull_request`면 돌지만 기본 브랜치에 gate.py가 없어 안내만 남기고 통과한다. 기본 브랜치에 들어간 뒤의 첫 PR에서 라벨 하나와 코멘트 하나가 붙는지 확인하게 한다. `pull_request`로 깔았으면 설치 전에 열려 있던 PR은 브랜치가 갱신되기 전까지 게이트가 돌지 않는다. 그 PR들은 E(`sweep`)로 본다.
 
 **이벤트.** 워크플로를 깨우는 이벤트는 `install.py`가 저장소의 공개 범위를 보고 고르고, 고른 값과 이유를 첫 줄에 적는다.
 - 비공개 저장소 → `pull_request_target`. 기본 브랜치의 워크플로로 돌아서 PR이 워크플로를 고쳐도 판정에 쓰이지 않는다. 자동 머지(enforce)는 이 이벤트에서만 켤 수 있다.

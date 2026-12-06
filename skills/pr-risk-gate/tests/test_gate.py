@@ -937,6 +937,13 @@ class Install(unittest.TestCase):
         self.assertNotIn("secrets.", text)
         self.assertIn("python3 -I ", text)
 
+    def test_workflow_passes_on_the_pr_that_installs_the_gate(self):
+        text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")
+        missing = text.index('*"HTTP 404"*)')  # 기본 브랜치에 gate.py가 아직 없을 때만 통과하고, 다른 오류는 실패한다
+        self.assertLess(text.index('if ! problem="$(fetch gate.py 2>&1)"; then'), missing)
+        self.assertLess(missing, text.index("exit 0 ;;"))
+        self.assertLess(text.index("exit 0 ;;"), text.index('*) echo "$problem" >&2; exit 1 ;;'))
+
 
 if __name__ == "__main__":
     unittest.main()

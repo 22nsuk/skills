@@ -40,6 +40,14 @@ jobs:
           mkdir -p "$dir"
           url="repos/$GITHUB_REPOSITORY/contents/.github/pr-risk-gate"
           fetch() { gh api -H "Accept: application/vnd.github.raw+json" "$url/$1?ref=$sha" > "$dir/$1"; }
-          fetch gate.py
+          if ! problem="$(fetch gate.py 2>&1)"; then
+            case "$problem" in
+              *"HTTP 404"*)
+                # 게이트를 설치하는 PR 자신이에요(pull_request로 돌 때만 여기 와요). 기본 브랜치에 아직 gate.py가 없어요.
+                echo "::notice::기본 브랜치에 .github/pr-risk-gate/gate.py가 아직 없어요. 설치 PR이 머지된 뒤부터 분류해요."
+                exit 0 ;;
+              *) echo "$problem" >&2; exit 1 ;;
+            esac
+          fi
           fetch config.toml || { rm -f "$dir/config.toml"; echo "::warning::config.toml을 받지 못해 기본값으로 분류해요."; }
           PR_GATE_REF="$sha" python3 -I "$dir/gate.py" ci "$GITHUB_REPOSITORY" "$PR_NUMBER" --head "$PR_HEAD" --post

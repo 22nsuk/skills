@@ -13,7 +13,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
 # Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이다.
