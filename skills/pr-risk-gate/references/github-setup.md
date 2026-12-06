@@ -4,6 +4,8 @@
 
 `pull_request_target` 또는 `pull_request`로 돈다(아래 "이벤트"). 어느 쪽이든 기본 브랜치의 한 커밋에서 `gate.py`와 `config.toml` 두 파일만 API로 받아 실행한다. 저장소를 체크아웃하지 않고 외부 액션도 쓰지 않으며, PR의 코드는 받지도 실행하지도 않는다. PR 정보는 API로 읽는다. 시크릿은 쓰지 않는다.
 
+- 깨우는 일: PR 열기·다시 열기·새 커밋·draft 해제·라벨 변경·본문 수정. 본문 수정에도 도는 것은 작성자가 템플릿의 "민감한 곳"을 나중에 체크할 수 있어서다.
+- 저장소에 라벨을 만든다: 등급 라벨 셋과 피드백 라벨 둘(`gate:too-strict`, `gate:too-loose`). 피드백 라벨은 사람이 붙이고, 등급을 바꾸지 않는다.
 - observe: 라벨(`gate:auto`·`gate:review`·`gate:critical`)과 코멘트 하나(새 커밋마다 고쳐 쓴다). 같은 내용을 실행 요약에도 적는다.
 - enforce: 위에 더해 `auto` 등급 PR에 GitHub의 auto-merge를 켠다. 새 커밋으로 등급이 올라가면 자기가 켠 auto-merge를 끈다.
 
@@ -33,7 +35,7 @@
 
 순서대로 확인한다. 하나라도 아니면 observe에 둔다.
 
-1. **observe로 지켜본 기록이 있다.** `learn.py audit`에서 `auto` 등급의 되돌림·곧 수정이 0건이고 PR이 20건 이상.
+1. **observe로 지켜본 기록이 있다.** `learn.py audit`에서 `auto` 등급에 되돌려진 PR과 후속 수정이 가리킨 PR이 0건이고 PR이 20건 이상. "같은 파일 곧 수정(어림)"이 있으면 그 PR을 열어 실제 후속 수정이 아닌지 확인한다.
    - **워크플로가 `pull_request_target`으로 돈다.** `pull_request`면 위 "이벤트"부터 본다.
 2. **저장소 설정에서 auto-merge를 허용했다.** Settings → General → Pull Requests → Allow auto-merge.
 3. **기본 브랜치에 필수 상태 체크가 걸려 있다.** 브랜치 보호나 ruleset의 "Require status checks to pass"에 CI 체크를 넣는다. 필수 체크가 없으면 GitHub이 auto-merge 요청을 거절하고, 게이트는 코멘트에 "켜지 못함"이라고 적고 끝낸다(직접 머지로 넘어가지 않는다).
@@ -46,6 +48,26 @@
 - **워크플로 토큰이 한 머지는 다른 워크플로를 깨우지 않는다.** GitHub은 `GITHUB_TOKEN`이 일으킨 이벤트로 새 워크플로를 시작하지 않는다. 기본 브랜치 push에 배포를 걸어 둔 저장소는 자동 머지된 커밋이 배포되지 않을 수 있다. 배포가 필요하면 `sweep --merge`(사용자 계정으로 머지)를 쓰거나 배포를 다른 방식으로 트리거한다.
 - **승인 리뷰를 필수로 건 저장소**에서는 `auto` PR도 누군가 승인해야 머지된다. 게이트는 승인하지 않는다. 아래 "대안"의 Claude Approvals나 CODEOWNERS 조합을 본다.
 - **필수 체크는 이름만으로 걸면 위조할 수 있다.** 쓰기 권한이 있는 누구든 같은 이름의 상태를 올릴 수 있다. 체크를 필수로 걸 때 출처 앱(GitHub Actions)을 지정한다. 이 게이트의 등급 판정은 필수 체크에 기대지 않는다(기본 브랜치의 스크립트가 직접 판정한다).
+
+## 봇의 버전 올림 (Dependabot 등)
+
+의존성 봇이 고치는 파일(잠금 파일, 매니페스트, 워크플로의 액션 버전)은 전부 민감 경로다. 그래서 `authors.auto_bots`에 봇을 넣는 것만으로는 등급이 `critical`에서 내려오지 않는다. `paths.bot_updates`에 그 봇이 고쳐도 되는 파일을 적어야 한다.
+
+```toml
+[paths]
+bot_updates = ["**/uv.lock", ".github/workflows/*.yml"]
+[authors]
+auto_bots = ["dependabot[bot]"]
+```
+
+- **PR의 커밋이 전부 그 봇의 것일 때만 열린다.** 작성자 이름은 누구나 적을 수 있어서 GitHub이 서명한 커밋만 믿는다. Dependabot의 커밋은 작성자가 `dependabot[bot]`, 커미터가 `web-flow`, 서명 확인됨으로 온다(실제 PR에서 확인). 로컬에서 rebase하거나 수정 커밋을 얹은 PR은 작성자 이름이 봇이어도 커미터가 사람이고 서명이 없어서 걸러진다(이것도 실제 PR에서 확인).
+- "Update branch" 버튼이 만든 병합 커밋(부모 둘, `web-flow` 서명)은 봇의 변경을 바꾸지 않으므로 허용한다. 웹의 충돌 편집기로 만든 병합 커밋도 같은 모양이라 구분하지 못한다. 충돌을 손으로 푼 봇 PR은 `gate:hold`를 붙여 사람이 보게 한다.
+- 크기 한도(`auto_max_lines`)는 그대로 적용된다. 잠금 파일이 크게 바뀐 PR은 `review`가 된다.
+- 게이트는 버전이 얼마나 올랐는지 보지 않는다. 큰 버전 올림을 자동에서 빼려면 `dependabot.yml`의 `update-types`로 묶음을 나눈다.
+- 봇의 변경이 맞는지는 CI가 본다는 전제다. 잠금 파일과 워크플로를 실제로 검사하는 CI(설치·테스트, Dependency Review 등)가 없으면 이 통로를 열지 않는다.
+- 이 확인은 봇 브랜치에 얹힌 커밋(에이전트가 고쳐 올린 것, 로컬 rebase)을 걸러내려는 것이다. 쓰기 권한이 있는 사람이 일부러 봇의 서명된 커밋을 흉내 내는 것까지 막는다고 보지 않는다. 그런 사람은 게이트 없이도 머지할 수 있다.
+- `pull_request`로 깔린 저장소에서 Dependabot이 깨운 실행은 토큰이 기본 읽기 전용이다. 워크플로의 `permissions:`가 쓰기를 요청하므로 라벨과 코멘트가 붙을 것으로 보지만 실제 실행으로 확인하지 않았다. 안 붙으면 실행 요약에 적힌다.
+- Renovate는 확인하지 않았다. 앱이 직접 서명한 커밋(커미터가 봇 자신)도 받도록 해 두었지만 실제 PR로 본 것은 Dependabot뿐이다.
 
 ## 독립 리뷰어 붙이기 (선택)
 
@@ -77,7 +99,7 @@ Claude Team·Enterprise 플랜이고 저장소에 Claude GitHub App이 설치돼
 
 ## 실제 GitHub에서 확인하지 못한 것
 
-이 스킬의 GitHub 쓰기 경로(라벨, 코멘트, auto-merge 켜고 끄기, `sweep --merge`)는 가짜 gh로만 시험했다. 읽기 경로(`audit`, `learn`, `sweep` 목록, `ci` 미리보기)는 실제 공개 저장소로 돌려 봤다. 처음 설치한 저장소에서는 observe로 PR 한두 개를 지나가게 해 라벨과 코멘트가 붙는지 본 뒤에 다음 단계로 간다.
+라벨과 코멘트는 실제 공개 저장소의 Actions 실행(`pull_request`, observe)으로 확인했다. auto-merge 켜고 끄기와 `sweep --merge`는 가짜 gh로만 시험했다. 읽기 경로(`audit`, `learn`, `sweep` 목록, `ci` 미리보기)는 실제 공개 저장소 세 곳으로 돌려 봤다. 처음 설치한 저장소에서는 observe로 PR 한두 개를 지나가게 해 라벨과 코멘트가 붙는지 본 뒤에 다음 단계로 간다.
 
 문서로 확인하지 못해 실제 동작을 봐야 하는 것:
 - 워크플로의 `GITHUB_TOKEN`으로 GraphQL `enablePullRequestAutoMerge`가 되는지(공식 Dependabot 자동화 예시는 같은 토큰으로 `gh pr merge --auto`를 쓴다).

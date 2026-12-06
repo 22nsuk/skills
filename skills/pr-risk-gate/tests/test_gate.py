@@ -80,6 +80,9 @@ class Paths(unittest.TestCase):
             self.assertEqual(gate.classify_path(path, CFG)[0], "review", path)
         self.assertEqual(gate.classify_path(".mcp.json", CFG)[0], "critical")
         self.assertEqual(gate.classify_path(".claude/skills/x/SKILL.md", CFG)[0], "critical")  # critical이 먼저
+        # 다른 에이전트 호스트의 설정 폴더도 같다. 그 안의 .md가 문서 허용 목록으로 새지 않는다.
+        for path in (".codex/agents/reviewer.md", ".codex/agents/reviewer.toml", ".agents/notes/plan.md", ".cursor/rules/x.mdc"):
+            self.assertEqual(gate.classify_path(path, CFG)[0], "review", path)
 
     def test_tokens(self):
         self.assertIn("auth", gate.tokens("src/OAuth2Client.ts"))
@@ -123,6 +126,54 @@ class Tiers(unittest.TestCase):
         self.assertEqual(tier(file("README.md"), cfg=cfg, **bot), "auto")
         self.assertEqual(tier(file("package.json"), cfg=cfg, **bot), "critical")
 
+    def test_bot_lane_opens_listed_critical_paths_only_for_commits_the_bot_made(self):
+        cfg = gate.Config({"authors": {"auto_bots": ["dependabot[bot]"]},
+                           "paths": {"bot_updates": ["**/uv.lock", ".github/workflows/*.yml"]}})
+        bump = [file("uv.lock", additions=8), file(".github/workflows/ci.yml")]
+        bot = {"author": "dependabot[bot]", "association": "CONTRIBUTOR"}
+        result = gate.classify(pr(*bump, bot_only=True, **bot), cfg)
+        self.assertEqual(result["tier"], "auto")
+        self.assertIn("커밋이 전부 dependabot[bot]의 것", result["reasons"][0])
+        self.assertEqual({row["why"] for row in result["files"]}, {"봇 업데이트 `**/uv.lock`", "봇 업데이트 `.github/workflows/*.yml`"})
+        # 봇 브랜치에 사람이 커밋을 얹었다. 통로가 닫히고 평소 규칙으로 돌아간다.
+        mixed = gate.classify(pr(*bump, bot_only=False, **bot), cfg)
+        self.assertEqual(mixed["tier"], "critical")
+        self.assertTrue(any("다른 커밋이 섞여" in item for item in mixed["blockers"]))
+        self.assertEqual(tier(file("README.md"), cfg=cfg, bot_only=False, **bot), "review")
+        # 커밋을 확인하지 못한 PR(bot_only 없음)에도 통로는 열리지 않는다.
+        self.assertEqual(tier(*bump, cfg=cfg, **bot), "critical")
+        # 목록 밖의 민감 파일, 사람이 올린 같은 변경, 큰 변경은 그대로다.
+        self.assertEqual(tier(*bump, file("pyproject.toml"), cfg=cfg, bot_only=True, **bot), "critical")
+        self.assertEqual(tier(*bump, cfg=cfg, bot_only=True), "critical")
+        self.assertEqual(tier(file("uv.lock", additions=400), cfg=cfg, bot_only=True, **bot), "review")
+        self.assertEqual(gate.classify(pr(*bump, bot_only=True, **bot), cfg, local=True)["tier"], "critical")
+        self.assertEqual(tier(*bump, cfg=gate.Config({"authors": {"auto_bots": ["dependabot[bot]"]}}), bot_only=True, **bot),
+                         "critical")
+
+    def test_bot_only_trusts_github_signed_commits_not_author_names(self):
+        def commit(author, committer, verified=True, parents=1):
+            return {"author": {"login": author}, "committer": {"login": committer},
+                    "commit": {"verification": {"verified": verified}}, "parents": [{}] * parents}
+        bot = "dependabot[bot]"
+        real = commit(bot, "web-flow")
+        self.assertTrue(gate.bot_only([real], bot))
+        self.assertTrue(gate.bot_only([real, commit("me", "web-flow", parents=2)], bot))  # '브랜치 업데이트' 버튼
+        self.assertTrue(gate.bot_only([commit("renovate[bot]", "renovate[bot]")], "renovate[bot]"))
+        self.assertFalse(gate.bot_only([], bot))
+        self.assertFalse(gate.bot_only([real] * 250, bot))  # GitHub이 주는 한도. 못 본 커밋이 있을 수 있다
+        self.assertFalse(gate.bot_only([real, commit("me", "me", verified=False)], bot))
+        self.assertFalse(gate.bot_only([commit(bot, "me", verified=False)], bot))  # 작성자 이름만 봇인 커밋
+        self.assertFalse(gate.bot_only([commit(bot, "me")], bot))                  # 사람이 서명한 봇 이름 커밋
+        self.assertFalse(gate.bot_only([real, commit("me", "web-flow")], bot))     # 웹 편집기로 고친 커밋
+        self.assertFalse(gate.bot_only([real, commit("me", "me", verified=False, parents=2)], bot))  # 로컬에서 만든 병합
+        self.assertFalse(gate.bot_only([{"author": None, "committer": None, "commit": {}}], bot))
+
+    def test_blockers_carry_a_kind_for_counting(self):
+        result = gate.classify(pr(file("src/cart.py", additions=400), file("skills/x/SKILL.md"), association="NONE"), CFG)
+        self.assertEqual(result["blocked_by"], ["작성자", "크기 한도", "항상 사람이 보는 파일", "허용 목록 밖 파일"])
+        self.assertEqual(len(result["blockers"]), 4)
+        self.assertEqual(gate.classify(pr(file("README.md")), CFG)["blocked_by"], [])
+
     def test_widened_safe_list_keeps_critical_first_and_watches_tests(self):
         cfg = gate.Config({"paths": {"safe": ["tests/**", "**/*.md"], "hotspots": ["docs/pricing.md"]}})
         self.assertEqual(tier(file("tests/test_cart.py"), cfg=cfg), "auto")
@@ -140,11 +191,47 @@ class Tiers(unittest.TestCase):
         self.assertEqual(tier(code, cfg=cfg), "review")
         self.assertEqual(tier(code, file("tests/other.test.ts", additions=0, deletions=2), cfg=cfg), "review")
         self.assertEqual(tier(file("src/ui/button.tsx", additions=130), test, cfg=cfg), "review")
+        # 테스트 줄은 조건부 한도에 세지 않는다. 테스트를 충실히 쓴 PR이 먼저 떨어지면 안 된다. 전체 한도는 그대로다.
+        self.assertEqual(tier(code, file("src/ui/button.test.tsx", additions=200), cfg=cfg), "auto")
+        self.assertEqual(tier(code, file("src/ui/button.test.tsx", additions=320), cfg=cfg), "review")
+        big = gate.classify(pr(file("src/ui/button.tsx", additions=130), test), cfg)
+        self.assertIn("테스트를 뺀 코드 131줄 (조건부 한도 120줄)", big["blockers"][0])
         self.assertEqual(tier(code, test, file("src/api/client.ts"), cfg=cfg), "review")
         self.assertEqual(tier(file("src/ui/LoginForm.tsx"), test, cfg=cfg), "critical")
         sloppy = file("src/ui/button.tsx", patch="@@ -1,0 +1,1 @@\n+// TODO: 나중에")
         self.assertEqual(tier(sloppy, test, cfg=cfg), "review")
         self.assertEqual(tier(file("src/cart.test.ts"), cfg=cfg), "review")
+
+    def test_template_marks_are_the_ones_the_gate_reads(self):
+        template = (KIT / "assets" / "pull_request_template.md").read_text(encoding="utf-8")
+        # 빈 템플릿 그대로 올린 PR은 아무것도 표시하지 않은 것이다.
+        self.assertEqual(gate.declared_sensitive(template), [])
+        self.assertEqual(gate.marked(template, "follows"), ["후속 수정 대상: 없음"])
+        self.assertEqual(gate.marked(template, "lesson"), [""])
+        self.assertEqual(len(gate.marked(template, "sensitive")), 5)
+        self.assertEqual(learn.follows_numbers(template), set())
+        filled = (template.replace("- [ ] 비밀값", "- [x] 비밀값").replace("후속 수정 대상: 없음", "후속 수정 대상: #12, other/repo#9, #15")
+                  .replace("-  <!-- gate:lesson -->", "- 설정 키를 더하면 내보내기 테스트도 고친다 <!-- gate:lesson -->"))
+        self.assertEqual(gate.declared_sensitive(filled.replace("\n", "\r\n")), ["비밀값, 자격 증명, 권한 검사를 다룬다"])
+        self.assertEqual(learn.follows_numbers(filled), {12, 15})
+        self.assertEqual(gate.marked(filled, "lesson"), ["설정 키를 더하면 내보내기 테스트도 고친다"])
+
+    def test_author_can_mark_a_change_sensitive_and_that_only_raises_the_tier(self):
+        cfg = gate.Config({"paths": {"safe_with_tests": ["src/ui/**"]}})
+        files = (file("src/ui/export.ts"), file("src/ui/export.test.ts"))
+        marked = "- [x] 내보내는 파일에 무엇이 담기는지를 바꾼다 <!-- gate:sensitive -->\n- [ ] 해당 없음"
+        self.assertEqual(tier(*files, cfg=cfg, body=marked.replace("[x]", "[ ]")), "auto")
+        result = gate.classify(pr(*files, body=marked), cfg)
+        self.assertEqual((result["tier"], result["blocked_by"]), ("review", ["작성자 표시"]))
+        self.assertEqual(result["declared"], ["내보내는 파일에 무엇이 담기는지를 바꾼다"])
+        self.assertIn("작성자가 민감한 변경이라고 표시함", gate.render(result))
+        # 체크하지 않은 "해당 없음"이나 표식 없는 체크는 아무것도 바꾸지 않는다. 표시로 등급을 내릴 수도 없다.
+        self.assertEqual(tier(*files, cfg=cfg, body="- [x] 해당 없음"), "auto")
+        self.assertEqual(tier(file("src/auth/login.ts"), cfg=cfg, body="- [x] 해당 없음"), "critical")
+        self.assertEqual(tier(file("README.md"), body=marked), "review")
+        # 건너뛴 Java 테스트도 "먼저 볼 곳"에 나온다.
+        skipped = file("src/ui/FooTest.java", patch="@@ -1,0 +1,2 @@\n+@Disabled\n+void t() {}")
+        self.assertEqual([note["label"] for note in gate.classify(pr(skipped), cfg)["notes"]], ["테스트를 건너뜀"])
 
     def test_content_notes_and_render(self):
         patch = "@@ -10,2 +10,4 @@\n context\n+try:\n+    risky()\n+except:\n+    time.sleep(3)  # TODO"
@@ -259,8 +346,19 @@ class Local(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(self.repo.hook("cd . && gh pr create --title x").returncode, 0)
         body = out(gate.main, ["pr-body", str(self.repo.root)])[1]
-        for expected in ("## Summary", "## Test plan", "[R-01]", "| 의도 |"):
+        for expected in ("## Summary", "## Test plan", "[R-01]", "| 의도 |",
+                         "- 후속 수정 대상: 없음 <!-- gate:follows -->", "- [x] 해당 없음"):
             self.assertIn(expected, body)
+        self.assertNotIn("gate:lesson", body)
+        # 리뷰 JSON에 적은 후속 대상, 민감한 곳, 배운 것은 본문의 표식 줄이 된다.
+        self.review.write_text(json.dumps(REVIEW | {"follows": [12, "x"], "sensitive": ["합계 계산이 결제 금액에 쓰인다"],
+                                                    "lessons": ["합계를 고치면 반올림 테스트도 본다"]}, ensure_ascii=False),
+                               encoding="utf-8")
+        out(gate.main, ["preflight", str(self.repo.root), "--base", "main", "--review", str(self.review)])
+        body = out(gate.main, ["pr-body", str(self.repo.root)])[1]
+        self.assertEqual(learn.follows_numbers(body), {12})
+        self.assertEqual(gate.declared_sensitive(body), ["합계 계산이 결제 금액에 쓰인다"])
+        self.assertEqual(gate.marked(body, "lesson"), ["합계를 고치면 반올림 테스트도 본다"])
         self.repo.write("src/cart.py", "def total(items):\n    return 0\n")
         self.repo.commit("나중에 고침")
         self.assertEqual(self.repo.hook("gh pr create --fill").returncode, 2)
@@ -292,6 +390,18 @@ class Local(unittest.TestCase):
         self.assertIn("| safe |", text)
         self.assertIn("`README.md`", text)
         self.assertIn("- normal: 1개 (50%)", text)
+        self.assertNotIn("열어 볼 파일", text)
+        # 통로에 넣은 파일 가운데 프로세스를 띄우거나 밖으로 요청을 보내는 것은 이름으로 드러나지 않는다. 따로 짚어 준다.
+        self.repo.write("src/run.py", "import subprocess\nsubprocess.run(['make'])\n")
+        self.repo.write("src/test_run.py", "import subprocess\n")
+        self.repo.write("src/plain.py", "x = 1\n")
+        self.repo.commit("코드")
+        lane = Path(self.tmp.name) / "lane.toml"
+        lane.write_text('version = 1\n[paths]\nsafe_with_tests = ["src/**/*.py"]\n', encoding="utf-8")
+        text = out(gate.main, ["paths", str(self.repo.root), "--config", str(lane)])[1]
+        self.assertIn("**조건부 허용 통로 안에서 열어 볼 파일: 1개**", text)
+        self.assertIn("| `src/run.py` | 프로세스 실행 1곳 |", text)
+        self.assertNotIn("test_run.py` | 프로세스", text)
         with contextlib.redirect_stderr(io.StringIO()) as err:
             code, _ = out(gate.main, ["local", str(self.repo.root), "--base", "main"])
         self.assertEqual(code, 1)
@@ -333,6 +443,8 @@ class FakeGitHub:
         self.checks = checks or {}
         self.comments, self.calls, self.repo_labels, self.graphql_error = [], [], [], None
         self.read_only = False
+        self.tree = ["README.md", "docs/a.md"]
+        self.default_branch = "main"
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
@@ -342,6 +454,8 @@ class FakeGitHub:
         if method == "GET":
             if endpoint.endswith("/files?per_page=100"):
                 return self.pulls[number]["_files"]
+            if endpoint.endswith("/commits?per_page=100"):
+                return self.pulls[number].get("_commits", [])
             if "pulls/comments" in endpoint:
                 return self.review_comments
             if "/comments" in endpoint:
@@ -354,11 +468,13 @@ class FakeGitHub:
             if "/labels" in endpoint:
                 return [{"name": name} for name in self.repo_labels]
             if "/git/trees/" in endpoint:
-                return {"tree": [{"path": "README.md"}, {"path": "docs/a.md"}]}
+                return {"tree": [{"path": path} for path in self.tree]}
             if "pulls?state=open" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "open"]
             if "pulls?state=closed" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "closed"]
+            if endpoint.count("/") == 2:  # repos/o/r
+                return {"default_branch": self.default_branch}
             return self.pulls[number]
         if method == "POST" and endpoint.endswith("/labels") and "issues" not in endpoint:
             self.repo_labels.append(data["name"])
@@ -389,7 +505,7 @@ def raw_pr(number, files, **extra):
     base = {"number": number, "title": f"PR {number}", "body": "", "state": "open", "draft": False,
             "user": {"login": "me"}, "author_association": "OWNER", "labels": [], "node_id": f"PR_{number}",
             "head": {"sha": f"head{number}", "repo": {"full_name": "o/r"}},
-            "base": {"sha": "base", "repo": {"full_name": "o/r"}}, "changed_files": len(files),
+            "base": {"sha": "base", "ref": "main", "repo": {"full_name": "o/r"}}, "changed_files": len(files),
             "auto_merge": None, "updated_at": "2026-12-01T00:00:00Z", "merged_at": None,
             "_files": [{"filename": name, "status": "modified", "additions": 2, "deletions": 1, "patch": ""} for name in files]}
     return base | extra
@@ -408,6 +524,9 @@ class GitHubSide(unittest.TestCase):
         result, _ = out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
         self.assertEqual(result["tier"], "auto")
         self.assertEqual([item["name"] for item in fake.pulls[1]["labels"]], ["gate:auto"])
+        # 사람이 고르기만 하면 되게 피드백 라벨을 저장소에 만들어 둔다. PR에 붙이지는 않는다.
+        self.assertEqual(fake.repo_labels, ["gate:auto", "gate:too-strict", "gate:too-loose"])
+        self.assertIn("gate:too-loose", fake.comments[0]["body"])
         self.assertEqual(len(fake.comments), 1)
         self.assertFalse(fake.did("GRAPHQL") or fake.did("PUT"))
         out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
@@ -508,8 +627,8 @@ class GitHubSide(unittest.TestCase):
             clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
             report = learn.audit("o/r", 90, 200, CFG, 7)
         self.assertEqual(report["prs"], 7)
-        self.assertEqual(report["tiers"]["auto"], {"prs": 3, "reverted": 1, "fixed_soon": 0})
-        self.assertEqual(report["tiers"]["review"], {"prs": 3, "reverted": 0, "fixed_soon": 1})
+        self.assertEqual(report["tiers"]["auto"], {"prs": 3, "reverted": 1, "named": 0, "fixed_soon": 0})
+        self.assertEqual(report["tiers"]["review"], {"prs": 3, "reverted": 0, "named": 0, "fixed_soon": 1})
         self.assertFalse(any(row["fixed_by"] == 6 for row in report["rows"]))
         self.assertEqual([row["number"] for row in report["auto_misses"]], [2])
         self.assertEqual(report["auto_areas"], [{"area": "docs", "prs": 2}, {"area": "(루트)", "prs": 1}])
@@ -517,6 +636,201 @@ class GitHubSide(unittest.TestCase):
         text = learn.render_audit(report, CFG)
         self.assertIn("허용 목록을 좁힐 후보", text)
         self.assertIn("auto였을 PR이 건드린 곳", text)
+
+    def test_after_merge_signals_separate_a_named_follow_up_from_a_file_overlap(self):
+        def merged(number, files, day, **extra):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z", **extra)
+        hub = "src/registry.py"  # 다섯 PR이 함께 고치는 파일. 겹쳐도 근거가 아니다
+        self.use(FakeGitHub([
+            merged(1, ["src/a.py", hub, "tests/test_all.py"], 1),
+            merged(2, ["src/b.py", hub, "tests/test_all.py"], 2),
+            merged(3, ["src/c.py", hub, "docs/guide.md"], 3),
+            merged(4, ["src/c.py", hub], 4),
+            # 본문이 #1의 후속이라고 말한다. #2는 배경으로 들었을 뿐이고, 뒤의 #3은 원본 저장소의 번호다.
+            merged(5, ["src/a.py", "src/c.py", hub, "tests/test_all.py", "docs/guide.md"], 5, title="Fix parser edge cases",
+                   body="Follow-up to the review of PR #1.\n\n#2가 병합된 master를 기준으로 합니다. Review backport of upstream #3."),
+            merged(6, ["src/d.py"], 6, title="Address PR 4 review follow-ups"),
+        ]))
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, CFG, 7)
+        rows = {row["number"]: row for row in report["rows"]}
+        self.assertEqual({n: rows[n]["named_by"] for n in rows}, {1: 5, 2: None, 3: None, 4: 6, 5: None, 6: None})
+        # src/c.py를 마지막으로 건드린 것은 #4다. #3은 같은 파일을 건드렸어도 표시하지 않는다.
+        # #1은 이미 가리킴으로 잡혔고, #2와는 허브 파일과 테스트만 겹친다.
+        self.assertEqual({n: rows[n]["fixed_by"] for n in rows}, {1: None, 2: None, 3: None, 4: 5, 5: None, 6: None})
+        self.assertEqual(report["tiers"]["review"], {"prs": 6, "reverted": 0, "named": 2, "fixed_soon": 0})
+        self.assertEqual(report["fix_titles"], 1)
+        self.assertEqual(learn.named_numbers("Fix #9", "See #8. Review of PR 7 found a gap; owner/repo#6 is unrelated."), {9, 7})
+        self.assertEqual(learn.bad_note([4, 9], [7]), "2건 (#4, #9), 어림 1건 (#7)")
+
+    def test_audit_points_at_a_sensitive_file_that_routine_changes_keep_touching(self):
+        def merged(number, files, day):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z")
+        workflow = ".github/workflows/engine.yml"  # 테스트를 더할 때마다 한 줄씩 등록하는 워크플로
+        self.use(FakeGitHub([merged(n, [f"src/m{n}.py", f"tests/test_m{n}.py", workflow], n) for n in (1, 2, 3)]
+                            + [merged(4, [workflow, "package.json"], 4), merged(5, ["src/x.py"], 5)]))
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, CFG, 7)
+        # package.json은 한 번뿐이고 그 PR은 워크플로도 건드려서 어느 쪽도 '하나 때문'이 아니다.
+        self.assertEqual(report["busy_critical"], [{"path": workflow, "prs": 4, "sole": 3, "median_lines": 3}])
+        text = learn.render_audit(report, CFG)
+        self.assertIn("`.github/workflows/engine.yml`: PR 4건, 그중 3건은 이 파일 하나 때문에 critical", text)
+        self.assertIn("규칙을 빼지 말고", text)
+
+    def test_busy_sensitive_file_counts_as_alone_when_only_its_own_test_comes_along(self):
+        def merged(number, files, day):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z")
+        cfg = gate.Config({"paths": {"critical": gate.DEFAULTS["paths"]["critical"] + ["scripts/**"]}})
+        runner = ["scripts/run_ci.py", "scripts/test_run_ci.py"]  # CI가 돌릴 테스트를 적는 스크립트와 그 테스트
+        self.use(FakeGitHub([merged(n, [f"src/m{n}.py"] + runner, n) for n in (1, 2, 3)]
+                            + [merged(n, ["package.json"], n) for n in range(4, 16)]))
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, cfg, 7)
+        self.assertEqual([(item["path"], item["prs"], item["sole"]) for item in report["busy_critical"]],
+                         [("package.json", 12, 12), ("scripts/run_ci.py", 3, 3)])
+        # 기준은 critical PR 가운데 몫이다(5분의 1). 2건뿐인 파일이나 몫이 작은 파일은 나오지 않는다.
+        self.use(FakeGitHub([merged(n, [f"src/m{n}.py"] + runner, n) for n in (1, 2, 3)]
+                            + [merged(n, [f"pkg{n}/package.json"], n) for n in range(4, 22)]))
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            self.assertEqual(learn.audit("o/r", 90, 200, cfg, 7)["busy_critical"], [])
+
+    def test_audit_counts_only_the_default_branch_and_splits_a_wide_folder_into_lanes(self):
+        def merged(number, files, day, **extra):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z", **extra)
+        packages = ["ui"] * 5 + ["io"] * 3
+        pulls = [merged(n, [f"src/main/java/app/{name}/F{n}.java", f"src/test/java/app/{name}/F{n}Test.java"], n)
+                 for n, name in enumerate(packages, 1)]
+        stacked = merged(9, ["src/main/java/app/ui/G.java"], 9,
+                         base={"sha": "base", "ref": "feature", "repo": {"full_name": "o/r"}})
+        fake = self.use(FakeGitHub(pulls + [stacked]))
+        fake.tree = [name for item in pulls for name in (f["filename"] for f in item["_files"])]
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, CFG, 7)
+        self.assertEqual(report["prs"], 8)  # 게이트는 기본 브랜치로 가는 PR에만 돈다
+        self.assertFalse(fake.did("GET", "pulls/9/files"))
+        # src/main 하나로는 너무 넓다. java/app처럼 폴더가 하나뿐인 단계는 건너뛰고 처음 갈라지는 곳을 후보로 낸다.
+        self.assertEqual({item["globs"][0]: item["auto"] for item in report["lanes"]},
+                         {"src/main/**": 8, "src/main/java/app/ui/**": 5, "src/main/java/app/io/**": 3})
+        self.assertEqual(learn.narrower("lib", {"lib/a.py", "lib/x/b.py"}), ["lib/x"])
+        self.assertEqual(learn.narrower("lib", {"lib/x/y/b.py", "lib/x/y/c.py"}), [])
+
+    def test_audit_reads_what_people_wrote_on_the_prs(self):
+        def merged(number, files, day, **extra):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z", **extra)
+        cfg = gate.Config({"paths": {"safe_with_tests": ["src/**"]}})
+        fake = self.use(FakeGitHub([
+            merged(1, ["src/export.py", "tests/test_export.py"], 1),
+            # 제목은 fix가 아니지만 템플릿의 '후속 수정 대상' 줄이 1번을 가리킨다.
+            merged(2, ["src/other.py", "tests/test_other.py"], 2, title="내보내기 범위 정리",
+                   body="## 이어지는 PR\n- 후속 수정 대상: #1 <!-- gate:follows -->"),
+            merged(3, ["src/export.py", "tests/test_export.py"], 3,
+                   body="- [x] 내보내는 파일에 무엇이 담기는지를 바꾼다 <!-- gate:sensitive -->"),
+            merged(4, ["package.json"], 4, labels=[{"name": "gate:too-strict"}, {"name": "bug"}]),
+            merged(5, ["README.md"], 5, body="- README에는 설치 명령을 한 줄로 적는다 <!-- gate:lesson -->\n-  <!-- gate:lesson -->"),
+        ]))
+        fake.review_comments = []
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, cfg, 7)
+            lessons = learn.learn("o/r", 90, None, 100)["lessons"]
+        rows = {row["number"]: row for row in report["rows"]}
+        self.assertEqual((rows[1]["tier"], rows[1]["named_by"]), ("auto", 2))
+        self.assertEqual(report["tiers"]["auto"]["named"], 1)
+        self.assertEqual(rows[3]["tier"], "review")
+        self.assertEqual(report["declared"], [{"number": 3, "title": "PR 3", "tier": "review",
+                                               "declared": ["내보내는 파일에 무엇이 담기는지를 바꾼다"], "paths": ["src/export.py"]}])
+        self.assertEqual([(item["number"], item["tier"], item["labels"]) for item in report["feedback"]],
+                         [(4, "critical", ["gate:too-strict"])])
+        text = learn.render_audit(report, cfg)
+        self.assertIn("**사람이 등급이 틀렸다고 표시한 PR**", text)
+        self.assertIn("- #4 PR 4 · 지금 설정에서 `critical` · `gate:too-strict`", text)
+        self.assertIn("**작성자가 민감하다고 표시했는데 민감 경로에는 없던 PR**", text)
+        self.assertIn("`src/export.py`", text)
+        self.assertEqual(lessons, [{"number": 5, "title": "PR 5", "text": "README에는 설치 명령을 한 줄로 적는다"}])
+
+    def merged_history(self):
+        """작은 코드+테스트 PR, 낱말만 민감한 PR, 봇의 버전 올림이 섞인 기록."""
+        def merged(number, files, day, **extra):
+            return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
+                          updated_at=f"2026-11-{day:02d}T00:00:00Z", **extra)
+        signed = {"author": {"login": "dependabot[bot]"}, "committer": {"login": "web-flow"},
+                  "commit": {"verification": {"verified": True}}, "parents": [{}]}
+        mine = {"author": {"login": "me"}, "committer": {"login": "me"},
+                "commit": {"verification": {"verified": False}}, "parents": [{}]}
+        bot = {"user": {"login": "dependabot[bot]"}, "author_association": "CONTRIBUTOR"}
+        return FakeGitHub([
+            merged(1, ["ops/run.py", "tests/test_run.py"], 1),
+            merged(2, ["ops/run.py", "tests/test_run.py"], 2, title="fix: 실행 순서"),
+            merged(3, ["ops/schemas/report.schema.json"], 3),
+            merged(4, ["ops/schemas/report.schema.json", "ops/report.py"], 4),
+            merged(5, ["uv.lock"], 5, _commits=[signed], **bot),
+            merged(6, ["uv.lock", "ops/pins.py"], 6, _commits=[signed, mine], **bot),
+            merged(7, ["web/app.py"], 7),
+        ])
+
+    def test_audit_shows_what_made_prs_critical_and_what_each_lane_would_let_through(self):
+        fake = self.use(self.merged_history())
+        with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            report = learn.audit("o/r", 90, 200, CFG, 7)
+        self.assertEqual(len(fake.did("GET", "/commits?per_page=100")), 2)  # 봇 PR에서만 커밋을 받는다
+        self.assertEqual({tier: stats["prs"] for tier, stats in report["tiers"].items()},
+                         {"auto": 0, "review": 3, "critical": 4})
+        rules = {item["rule"]: item for item in report["critical_rules"]}
+        self.assertEqual((rules["키워드 `schema`"]["prs"], rules["키워드 `schema`"]["sole"]), (2, 2))
+        self.assertEqual(rules["키워드 `schema`"]["samples"], [{"path": "ops/schemas/report.schema.json", "prs": 2}])
+        self.assertEqual((rules["경로 규칙 `**/uv.lock`"]["prs"], rules["경로 규칙 `**/uv.lock`"]["sole"]), (2, 2))
+        self.assertEqual(report["review_blockers"], [("허용 목록 밖 파일", 3)])
+        # 가짜 트리에는 ops가 없어서 후보가 안 나온다. 있는 폴더만 넓힐 후보다.
+        self.assertEqual(report["lanes"], [])
+        self.assertEqual(report["bots"], [{"author": "dependabot[bot]", "prs": 2, "bot_only": 1, "in_auto_bots": False,
+                                          "paths": ["uv.lock"]}])
+        text = learn.render_audit(report, CFG)
+        self.assertIn("| 키워드 `schema` | 2 | 2 | 1 | `ops/schemas/report.schema.json` 2건 |", text)
+        self.assertIn("dependabot[bot]의 PR 2건 중 1건은 커밋이 전부 봇의 것", text)
+
+    def test_audit_lanes_and_compare_name_the_prs_that_would_skip_review(self):
+        fake = self.use(self.merged_history())
+        fake.tree = ["ops/run.py", "ops/schemas/report.schema.json", "tests/test_run.py", "web/app.py"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+            clock.now.return_value = learn.datetime(2026, 12, 1, tzinfo=learn.timezone.utc)
+            cache = Path(tmp) / "prs.json"
+            prs = learn.cached_prs("o/r", 90, 200, cache)
+            calls = len(fake.calls)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(learn.cached_prs("o/r", 90, 200, cache), prs)  # 두 번째는 파일에서
+                self.assertEqual(len(fake.calls), calls)
+                with self.assertRaises(gate.GateError):
+                    learn.cached_prs("o/other", 90, 200, cache)
+            before = learn.audit("o/r", 90, 200, CFG, 7, prs)
+            # ops를 열면 #1, #2가 넘어온다. #2가 #1의 파일을 곧 고쳤지만 #1을 가리키지 않아서 어림으로만 센다.
+            self.assertEqual(before["lanes"], [{"globs": ["ops/**"], "auto": 2, "bad": [], "maybe": [1], "numbers": [2, 1]}])
+            self.assertEqual(before["lane_ceiling"]["auto"], 2)
+            self.assertIn("| `ops/**` | 2 | 0건, 어림 1건 (#1) |", learn.render_audit(before, CFG))
+            tuned = gate.Config({
+                "authors": {"auto_bots": ["dependabot[bot]"]},
+                "paths": {"critical_keywords": ["auth"], "safe_with_tests": ["ops/**"], "bot_updates": ["uv.lock"]},
+            }, source="후보")
+            after = learn.audit("o/r", 90, 200, tuned, 7, prs)
+        self.assertEqual({tier: stats["prs"] for tier, stats in after["tiers"].items()},
+                         {"auto": 3, "review": 3, "critical": 1})
+        text = learn.render_compare(before, after, CFG, tuned)
+        self.assertIn("| 🟢 auto | 0 (0%) | 3 (42%) | 0 | 0 | 1 |", text)
+        self.assertIn("새로 auto가 되는 PR: 3건", text)
+        self.assertIn("- #1 PR 1 · 6줄 · me · 같은 파일을 곧 고침(어림) → #2", text)
+        self.assertIn("- #5 PR 5 · 3줄 · dependabot[bot]", text)
+        self.assertNotIn("- #6 ", text.split("critical → review")[0])  # 사람이 커밋을 얹은 봇 PR은 auto가 아니다
+        self.assertIn("**critical → review: 2건**", text)
 
     def test_revert_targets_come_only_from_the_phrase_that_says_revert(self):
         self.assertEqual(learn.reverted_numbers('Revert "합계 계산"', "Reverts o/r#12"), (True, {12}))

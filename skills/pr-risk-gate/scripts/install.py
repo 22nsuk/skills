@@ -170,7 +170,7 @@ def main():
             if dest.is_symlink():
                 sys.exit(f"심볼릭 링크에는 쓰지 않아요: {relative}")
             if relative.endswith("pull_request_template.md") and has_template and not dest.is_file():
-                lines.append(f"SKIP   {relative} (다른 위치에 PR 템플릿이 있음. Summary·Test plan 칸만 맞춰 주세요)")
+                lines.append(f"SKIP   {relative} (다른 위치에 PR 템플릿이 있음. 스킬의 템플릿에서 '이어지는 PR'·'민감한 곳'·'다음에도 지킬 것' 칸을 줄 끝의 표식째 옮겨 주세요)")
             elif not dest.exists():
                 pending.append((dest, content))
                 lines.append(f"WRITE  {relative}")

@@ -13,7 +13,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.5.0"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
 # Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이다.
@@ -38,6 +38,8 @@ DEFAULTS = {
             "**/package.json", "**/package-lock.json", "**/pnpm-lock.yaml", "**/yarn.lock",
             "**/requirements*.txt", "**/pyproject.toml", "**/poetry.lock", "**/uv.lock",
             "**/go.mod", "**/go.sum", "**/Cargo.toml", "**/Cargo.lock", "**/Gemfile*",
+            "**/Pipfile*", "**/setup.py", "**/pom.xml", "**/build.gradle*", "**/*.csproj",
+            "**/composer.json", "**/composer.lock", "**/CMakeLists.txt", "**/*.cmake",
         ],
         "critical_keywords": [
             "auth", "oauth", "login", "signin", "signup", "sso", "saml", "jwt", "session", "password",
@@ -50,10 +52,13 @@ DEFAULTS = {
         "keyword_exempt": ["**/*.md", "**/*.mdx", "**/*.rst",
                            "**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.gif", "**/*.webp"],
         # 에이전트가 읽고 따르는 글. 형식은 문서지만 바뀌면 에이전트의 동작이 바뀐다.
-        "review": ["**/CLAUDE.md", "**/AGENTS.md", "**/SKILL.md", "**/skills/**", "**/prompts/**"],
+        "review": ["**/CLAUDE.md", "**/AGENTS.md", "**/SKILL.md", "**/skills/**", "**/prompts/**",
+                   ".agents/**", ".codex/**", ".cursor/**"],
         "safe": ["**/*.md", "**/*.mdx", "**/*.rst",
                  "docs/**/*.png", "docs/**/*.jpg", "docs/**/*.jpeg", "docs/**/*.gif", "docs/**/*.webp"],
         "safe_with_tests": [],
+        # authors.auto_bots의 봇이 올린 PR에서만 safe로 보는 파일. critical보다 먼저 본다.
+        "bot_updates": [],
         "hotspots": [],
     },
     "limits": {"auto_max_lines": 300, "auto_max_files": 15, "with_tests_max_lines": 120,
@@ -72,7 +77,8 @@ CONTENT_NOTES = [
     # 주석 머리에 오거나 콜론·괄호가 붙은 표시만. 설명문 속의 낱말 TODO는 잡지 않는다.
     (r"(#|//|/\*|<!--|--|;)\s*(TODO|FIXME|HACK|XXX)\b|\b(TODO|FIXME|HACK|XXX)\s*[:(]", "미완 표시"),
     (r"@ts-ignore|@ts-nocheck|eslint-disable|#\s*type:\s*ignore|#\s*noqa|//\s*nolint", "검사를 끔"),
-    (r"\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|@unittest\.skip|\bt\.Skip\(", "테스트를 건너뜀"),
+    (r"\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|@unittest\.skip|\bt\.Skip\(|@Disabled\b|@Ignore\b"
+     r"|\bassumeTrue\(\s*false|\bassumeFalse\(\s*true", "테스트를 건너뜀"),
     (r"--no-verify|verify\s*=\s*False|rejectUnauthorized\s*:\s*false", "검증을 끔"),
 ]
 CONTENT_NOTES = [(re.compile(pattern), label) for pattern, label in CONTENT_NOTES]
@@ -80,6 +86,27 @@ CONTENT_NOTES = [(re.compile(pattern), label) for pattern, label in CONTENT_NOTE
 PR_CREATE = re.compile(r"(?:^|[;&|(]\s*)(?:\w+=\S*\s+)*(?:\S*[\\/])?gh(?:\.exe)?\s+pr\s+create\b", re.MULTILINE)
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 TEST_TOKENS = {"test", "tests", "spec", "specs", "e2e"}
+# PR 본문의 표식. 템플릿(assets/pull_request_template.md)이 줄 끝에 주석으로 달아 두고, 사람은 그 줄만 채운다.
+#   - [x] 비밀값을 다룬다 <!-- gate:sensitive -->   작성자가 민감하다고 표시한 변경. auto가 되지 않는다
+#   - 후속 수정 대상: #12 <!-- gate:follows -->      앞선 PR의 문제를 고치는 PR. 백테스트가 그 PR의 신호로 센다
+#   - 다음에도 지킬 것 <!-- gate:lesson -->          learn이 REVIEW.md에 넣을 후보로 모은다
+MARKED = re.compile(r"^(.*?)<!--\s*gate:(sensitive|follows|lesson)\s*-->", re.MULTILINE)
+CHECKED = re.compile(r"^\s*[-*]\s*\[[xX]\]\s*(.+)$")
+ITEM = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.*)$")
+# 등급이 틀렸다고 사람이 알리는 라벨. 등급을 바꾸지 않는다. 백테스트(learn.py audit)가 모아서 보여 준다.
+FEEDBACK = {"gate:too-strict": "pr-risk-gate: 등급이 필요 이상으로 엄격했음",
+            "gate:too-loose": "pr-risk-gate: 등급이 더 엄격했어야 함"}
+# 조건부 허용 통로에 넣은 파일 가운데 사람이 한 번 열어 볼 것을 찾는 무늬(paths 명령). 이름만 보는 규칙이 놓치는 곳이다.
+LANE_CALLS = [(label, re.compile(pattern)) for label, pattern in (
+    ("프로세스 실행", r"ProcessBuilder|Runtime\.getRuntime\(\)\.exec|\bsubprocess\.|\bos\.(system|popen)\(|child_process"
+                r"|\bexecSync\(|exec\.Command\(|Process\.Start\(|\bsystem\(|\bpopen\(|CreateProcess"),
+    ("네트워크", r"HttpURLConnection|HttpClient|\bopenConnection\(|new (Server)?Socket\(|WebSocket(Client|Server)\b|new WebSocket\("
+             r"|\brequests\.(get|post|put|delete|Session)"
+             r"|\burllib\.request|\bhttpx\.|\bfetch\(|\baxios\b|http\.(Get|Post|NewRequest)\(|curl_easy"),
+    ("비밀값·암호", r"\bCipher\b|SecretKey|KeyStore|getPassword\(|\bcrypto\.(create|subtle|randomBytes)|\bhmac\.|\bbcrypt\b"
+               r"|private[_-]?key|api[_-]?key"),
+    ("압축 풀기·역직렬화", r"ZipInputStream|\bzipfile\.|\btarfile\.|ObjectInputStream|\bpickle\.loads?\(|yaml\.load\("),
+)]
 
 
 class GateError(Exception):
@@ -147,6 +174,7 @@ class Config:
         self.review = [(glob, glob_re(glob)) for glob in paths["review"]]
         self.safe = [(glob, glob_re(glob)) for glob in paths["safe"]]
         self.with_tests = [(glob, glob_re(glob)) for glob in paths["safe_with_tests"]]
+        self.bot_updates = [(glob, glob_re(glob)) for glob in paths["bot_updates"]]
         self.exempt = [glob_re(glob) for glob in paths["keyword_exempt"]]
         self.hotspots = [(glob, glob_re(glob)) for glob in paths["hotspots"]]
         self.keywords = [word.lower() for word in paths["critical_keywords"]]
@@ -203,9 +231,23 @@ def is_test(path):
     return bool(TEST_TOKENS & set(tokens(path)))
 
 
-def classify_path(path, cfg):
-    """(분류, 이유). critical, review, safe 순서로 본다."""
+def marked(body, kind):
+    """PR 본문에서 그 표식(<!-- gate:kind -->)이 달린 줄의 글. 목록 기호와 체크 칸은 뗀다."""
+    return [ITEM.match(line).group(1).strip() for line, found in MARKED.findall(body or "") if found == kind]
+
+
+def declared_sensitive(body):
+    """작성자가 체크한 '민감한 곳' 항목. 체크하지 않은 줄은 세지 않는다."""
+    return [match.group(1).strip() for line, found in MARKED.findall(body or "")
+            if found == "sensitive" and (match := CHECKED.match(line))]
+
+
+def classify_path(path, cfg, bot=False):
+    """(분류, 이유). critical, review, safe 순서로 본다. bot이면 봇 업데이트 통로를 맨 먼저 본다."""
     path = path.replace("\\", "/")
+    for glob, pattern in cfg.bot_updates if bot else ():
+        if pattern.match(path):
+            return "safe", f"봇 업데이트 `{glob}`"
     for glob, pattern in cfg.critical:
         if pattern.match(path):
             return "critical", f"경로 규칙 `{glob}`"
@@ -256,9 +298,12 @@ def classify(pr, cfg, *, local=False):
     """PR 하나의 등급과 근거. auto는 막는 이유가 하나도 없을 때만 나온다."""
     rank = {"safe": 0, "conditional": 1, "normal": 2, "review": 3, "critical": 4}
     rows, notes = [], []
+    # 봇 통로는 PR의 커밋이 전부 그 봇의 것일 때만 연다. 봇 브랜치에 사람이 얹은 커밋은 봇의 변경이 아니다.
+    by_bot = not local and pr.get("author") in cfg.auto_bots and pr.get("bot_only") is not False
     for file in pr["files"]:
         names = [file["filename"]] + ([file["previous_filename"]] if file.get("previous_filename") else [])
-        cls, why = max((classify_path(name, cfg) for name in names), key=lambda item: rank[item[0]])
+        cls, why = max((classify_path(name, cfg, by_bot and pr.get("bot_only") is True) for name in names),
+                       key=lambda item: rank[item[0]])
         hot = next((glob for name in names for glob, pattern in cfg.hotspots if pattern.match(name)), None)
         rows.append({"path": file["filename"], "class": cls, "why": why, "hotspot": hot,
                      "test": is_test(file["filename"]), "status": file.get("status", "modified"),
@@ -287,48 +332,65 @@ def classify(pr, cfg, *, local=False):
     test_del = sum(f["deletions"] for f in pr["files"] if is_test(f["filename"]))
     held = cfg.hold_label in pr.get("labels", [])
 
-    blockers, attention = [], []  # auto를 막는 이유 / 사람이 먼저 볼 곳
+    blockers, kinds, attention = [], [], []  # auto를 막는 이유 / 그 종류(집계용) / 사람이 먼저 볼 곳
+
+    def block(kind, text):
+        kinds.append(kind)
+        blockers.append(text)
+
     if not rows:
-        blockers.append("변경된 파일이 없음")
+        block("파일 목록", "변경된 파일이 없음")
     if pr.get("incomplete"):
-        blockers.append("GitHub이 준 파일 목록이 완전하지 않음")
+        block("파일 목록", "GitHub이 준 파일 목록이 완전하지 않음")
     if always:
-        blockers.append(f"항상 사람이 보는 파일 {len(always)}개: " + ", ".join(code(row["path"]) for row in always[:3])
+        block("항상 사람이 보는 파일", f"항상 사람이 보는 파일 {len(always)}개: " + ", ".join(code(row["path"]) for row in always[:3])
                         + (" 외" if len(always) > 3 else ""))
     if normal:
-        blockers.append(f"허용 목록 밖 파일 {len(normal)}개")
+        block("허용 목록 밖 파일", f"허용 목록 밖 파일 {len(normal)}개")
     if lines > limits["auto_max_lines"]:
-        blockers.append(f"변경 {lines}줄 (자동 한도 {limits['auto_max_lines']}줄)")
+        block("크기 한도", f"변경 {lines}줄 (자동 한도 {limits['auto_max_lines']}줄)")
     if len(rows) > limits["auto_max_files"]:
-        blockers.append(f"파일 {len(rows)}개 (자동 한도 {limits['auto_max_files']}개)")
+        block("크기 한도", f"파일 {len(rows)}개 (자동 한도 {limits['auto_max_files']}개)")
     if not local:
         if pr.get("fork"):
-            blockers.append("포크에서 온 PR")
-        if pr.get("association") not in cfg.trusted and pr.get("author") not in cfg.auto_bots:
-            blockers.append(f"작성자 {pr.get('author')}가 신뢰 목록에 없음 ({pr.get('association')})")
+            block("작성자", "포크에서 온 PR")
+        if pr.get("author") in cfg.auto_bots and not by_bot:
+            block("작성자", f"{pr.get('author')}의 PR에 다른 커밋이 섞여 있음 (봇 통로를 쓰지 않음)")
+        elif pr.get("association") not in cfg.trusted and not by_bot:
+            block("작성자", f"작성자 {pr.get('author')}가 신뢰 목록에 없음 ({pr.get('association')})")
     if hot:
         text = f"최근 되돌림·수정 이력이 있는 파일 {len(hot)}개"
-        blockers.append(text)
+        block("hotspot", text)
         attention.append(text + ": " + ", ".join(code(row["path"]) for row in hot[:5]))
     removed_tests = [row for row in tests if row["status"] == "removed"]
     if removed_tests:
         text = f"테스트 파일 삭제 {len(removed_tests)}개"
-        blockers.append(text)
+        block("테스트 감소", text)
         attention.append(text + ": " + ", ".join(code(row["path"]) for row in removed_tests[:5]))
     elif test_del >= 10 and test_del > 2 * test_add:
         text = f"테스트가 줄어듦 (-{test_del} / +{test_add}줄)"
-        blockers.append(text)
+        block("테스트 감소", text)
+        attention.append(text)
+    # 경로 규칙은 이름만 본다. 평범한 이름의 파일에서 비밀값이나 외부 실행을 건드렸는지는 작성자가 안다.
+    # 표시는 등급을 올리기만 한다(auto를 막는다). 내리는 표시는 없다.
+    declared = [] if local else declared_sensitive(pr.get("body"))
+    if declared:
+        text = "작성자가 민감한 변경이라고 표시함: " + ", ".join(code(item, 60) for item in declared[:4])
+        block("작성자 표시", text)
         attention.append(text)
     if conditional:
         unmet = []
         if not test_add:
             unmet.append("테스트 추가 없음")
-        if lines > limits["with_tests_max_lines"]:
-            unmet.append(f"{lines}줄 (조건부 한도 {limits['with_tests_max_lines']}줄)")
+        # 테스트 줄은 세지 않는다. 테스트는 이 통로의 근거라서, 그것까지 세면 테스트를 충실히 쓴 PR이 먼저 떨어진다.
+        # 전체 크기는 위의 auto_max_lines가 따로 막는다.
+        code_lines = sum(row["lines"] for row in conditional if not row["test"])
+        if code_lines > limits["with_tests_max_lines"]:
+            unmet.append(f"테스트를 뺀 코드 {code_lines}줄 (조건부 한도 {limits['with_tests_max_lines']}줄)")
         if notes:
             unmet.append(f"임시 처리로 보이는 줄 {len(notes)}곳")
         if unmet:
-            blockers.append("조건부 허용의 조건을 못 채움: " + ", ".join(unmet))
+            block("조건부 허용의 조건", "조건부 허용의 조건을 못 채움: " + ", ".join(unmet))
     if lines > limits["large_lines"] or len(rows) > limits["large_files"]:
         attention.append(f"큰 변경: {len(rows)}개 파일 {lines}줄. 나눌 수 있는지 먼저 확인")
     # 글과 그림 형식(keyword_exempt)만 바뀐 PR에는 테스트를 묻지 않는다.
@@ -344,9 +406,12 @@ def classify(pr, cfg, *, local=False):
     tier = "critical" if critical or held else "review" if blockers else "auto"
     if tier == "auto":
         reasons.append("코드는 조건부 허용 경로 안이고 테스트가 함께 바뀌었으며 크기 한도 안" if conditional
+                       else f"커밋이 전부 {pr.get('author')}의 것이고 파일이 봇 업데이트 경로 안, 크기 한도 안"
+                       if any(row["why"].startswith("봇 업데이트") for row in rows)
                        else "모든 파일이 허용 목록 안이고 크기 한도 안")
     return {
-        "tier": tier, "reasons": reasons, "blockers": blockers, "attention": attention,
+        "tier": tier, "reasons": reasons, "blockers": blockers, "blocked_by": sorted(set(kinds)),
+        "attention": attention, "declared": declared,
         "notes": notes, "files": rows, "stats": {"files": len(rows), "lines": lines},
         "mode": cfg.mode, "config": cfg.source,
     }
@@ -374,7 +439,9 @@ def render(result, *, merge_note=None):
     if len(result["files"]) > 100:
         out.append(f"| 외 {len(result['files']) - 100}개 | | | |")
     out += ["", "</details>", "",
-            f"<sub>pr-risk-gate {VERSION} · 설정 {result['config']} · 경로와 크기만 본 분류이고, 코드가 맞는지는 판단하지 않아요.</sub>"]
+            f"<sub>pr-risk-gate {VERSION} · 설정 {result['config']} · 경로와 크기만 본 분류이고, 코드가 맞는지는 판단하지 않아요.<br>"
+            "등급이 맞지 않았다면 <code>gate:too-strict</code>(필요 이상으로 엄격) 또는 <code>gate:too-loose</code>(더 엄격했어야 함) "
+            "라벨을 붙이고 이유를 코멘트로 한 줄 남겨 주세요. 등급은 바뀌지 않고, 다음에 설정을 조정할 때 근거로 모여요.</sub>"]
     return "\n".join(out)
 
 
@@ -454,9 +521,28 @@ def normalize(raw, files):
     }
 
 
-def fetch_pr(repo, number):
+def bot_only(commits, login):
+    """PR의 커밋이 전부 그 봇의 것인가. GitHub이 서명한 커밋만 믿는다(작성자 이름은 누구나 적을 수 있다).
+
+    '브랜치 업데이트' 버튼이 만든 병합 커밋(부모 둘, GitHub 서명)은 봇의 변경을 바꾸지 않으므로 허용한다.
+    """
+    def ok(item):
+        committer = (item.get("committer") or {}).get("login")
+        if not ((item.get("commit") or {}).get("verification") or {}).get("verified"):
+            return False
+        if (item.get("author") or {}).get("login") == login and committer in ("web-flow", login):
+            return True
+        return committer == "web-flow" and len(item.get("parents") or []) == 2
+    # GitHub은 PR의 커밋을 250개까지만 준다. 그보다 많으면 못 본 커밋이 있을 수 있어 봇의 것으로 치지 않는다.
+    return 0 < len(commits) < 250 and all(ok(item) for item in commits)
+
+
+def fetch_pr(repo, number, raw=None):
     endpoint = pull_endpoint(repo, number)
-    return normalize(gh(endpoint), gh(endpoint + "/files?per_page=100", paginate=True))
+    pr = normalize(raw or gh(endpoint), gh(endpoint + "/files?per_page=100", paginate=True))
+    if pr["author"].endswith("[bot]"):  # 봇 PR일 때만 한 번 더 부른다
+        pr["bot_only"] = bot_only(gh(endpoint + "/commits?per_page=100", paginate=True), pr["author"])
+    return pr
 
 
 def ci_status(repo, sha, ignore=("pr-risk-gate",)):
@@ -493,10 +579,13 @@ def set_labels(repo, number, tier, current):
     ours = {label for _, _, label, _ in TIERS.values()}
     if wanted not in current:
         existing = {item["name"] for item in gh(f"repos/{repo}/labels?per_page=100", paginate=True)}
-        if wanted not in existing:
+        # 피드백 라벨도 같이 만들어 둔다. 사람이 고르기만 하면 되게.
+        for name, color, about in [(wanted, TIERS[tier][3], "pr-risk-gate")] + [(name, "8b949e", about)
+                                                                                for name, about in FEEDBACK.items()]:
+            if name in existing:
+                continue
             try:
-                gh(f"repos/{repo}/labels", method="POST",
-                   data={"name": wanted, "color": TIERS[tier][3], "description": "pr-risk-gate"})
+                gh(f"repos/{repo}/labels", method="POST", data={"name": name, "color": color, "description": about})
             except GateError:
                 pass  # 다른 PR의 작업이 같은 라벨을 먼저 만들었을 수 있다. 아래 호출이 실패하면 그때 알린다.
         gh(f"repos/{repo}/issues/{number}/labels", method="POST", data={"labels": [wanted]})
@@ -622,6 +711,10 @@ def validate_review(raw, pr):
         problems.append("test_plan에 실제로 확인한 방법을 한 줄 이상 적어 주세요.")
     review["test_plan"] = plan
     review["evidence"] = [entry for entry in raw.get("evidence") or [] if isinstance(entry, str) and entry.strip()]
+    # 아래 셋은 없어도 된다. PR 본문의 표식 줄이 되어 게이트와 백테스트가 읽는다.
+    review["follows"] = [number for number in raw.get("follows") or [] if type(number) is int and number > 0]
+    for name in ("sensitive", "lessons"):
+        review[name] = [" ".join(entry.split())[:300] for entry in raw.get(name) or [] if isinstance(entry, str) and entry.strip()]
     blocked = [f"{STEPS[key]} 단계가 '막음'" for key, item in review["steps"].items() if item["verdict"] == "block"]
     blocked += [f"풀리지 않은 '막음' 지적: {item['path']}" + (f":{item['line']}" if item["line"] else "")
                 + f" · {item['body'][:60]}" for item in review["findings"]
@@ -694,6 +787,12 @@ def pr_body(repo):
     out += [f"- [x] {entry}" for entry in review.get("test_plan", [])]
     out += [f"- [{'x' if not check['exit'] else ' '}] `{check['command']}` (exit {check['exit']})" for check in record["checks"]]
     out += ["", "## 증거", ""] + ([f"- {entry}" for entry in review.get("evidence", [])] or ["- 없음"])
+    follows = ", ".join(f"#{number}" for number in review.get("follows", [])) or "없음"
+    out += ["", "## 이어지는 PR", "", f"- 후속 수정 대상: {follows} <!-- gate:follows -->"]
+    out += ["", "## 민감한 곳", ""] + ([f"- [x] {entry} <!-- gate:sensitive -->" for entry in review.get("sensitive", [])]
+                                     or ["- [x] 해당 없음"])
+    if review.get("lessons"):
+        out += ["", "## 다음에도 지킬 것", ""] + [f"- {entry} <!-- gate:lesson -->" for entry in review["lessons"]]
     if review:
         out += ["", "## 사전 리뷰", "", "| 단계 | 판정 | 메모 |", "| --- | --- | --- |"]
         out += [f"| {STEPS[key]} | {VERDICTS.get(item['verdict'], '?')} | {item['note'].replace('|', '/')} |"
@@ -721,6 +820,26 @@ def paths_report(repo, cfg):
         count = sum(len(names) for (kind, _), names in groups.items() if kind == cls)
         print(f"- {cls}: {count}개 ({count * 100 // total}%)")
     print("파일 하나의 분류예요. PR 등급은 그 PR이 건드린 파일 전부와 크기로 정해져요.")
+    data = (".properties", ".json", ".csv", ".txt", ".xml", ".yml", ".yaml", ".toml", ".lock", ".svg")  # 코드가 아닌 것
+    lane = [name for (cls, _), names in groups.items() if cls == "conditional" for name in names
+            if not is_test(name) and not name.lower().endswith(data)]
+    found = []
+    for name in lane:
+        path = Path(repo, name)
+        if path.is_file() and path.stat().st_size <= 4_000_000:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            hits = {label: len(pattern.findall(text)) for label, pattern in LANE_CALLS if pattern.search(text)}
+            if hits:
+                found.append((name, hits))
+    if found:
+        print("", f"**조건부 허용 통로 안에서 열어 볼 파일: {len(found)}개** (통로의 테스트 아닌 파일 {len(lane)}개 중)", "",
+              "| 파일 | 걸린 것 |", "| --- | --- |", sep="\n")
+        for name, hits in sorted(found, key=lambda item: (-sum(item[1].values()), item[0]))[:60]:
+            print(f"| {code(name, 90)} | {', '.join(f'{label} {count}곳' for label, count in hits.items())} |")
+        if len(found) > 60:
+            print(f"| 외 {len(found) - 60}개 | |")
+        print("이 파일들은 작은 변경이 테스트와 함께 오면 사람 눈 없이 머지돼요. 그래도 되는지 파일을 열어 보고, 아니면 "
+              "`paths.review`(항상 사람이 봄)나 `paths.critical`에 넣으세요. 글자 무늬로 찾은 실마리라서, 여기 없다고 안전한 것은 아니에요.")
 
 
 def hook():

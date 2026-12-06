@@ -22,6 +22,37 @@ REVERTS_REF = re.compile(r"\breverts?\s+(?:pr\s+)?(?:[\w.-]+/[\w.-]+)?#(\d+)", r
 REF_REVERTED = re.compile(r"#(\d+)\s*(?:을|를|의\s*변경을?)?\s*(?:되돌|롤백)")
 
 
+# 뒤 PR이 앞 PR을 번호로 가리킨 자리. owner/repo#12 와 "upstream #12"는 다른 저장소의 번호라 뺀다.
+FOLLOW_UP = re.compile(r"follow[- ]?ups?|후속", re.IGNORECASE)
+MENTION = re.compile(r"(?<![\w/])#(\d+)\b|\bPR\s+#?(\d+)\b", re.IGNORECASE)
+NAMING_CUE = re.compile(r"follow[- ]?ups?|review|introduced|caused by|후속|리뷰", re.IGNORECASE)
+
+
+def mentioned_numbers(text):
+    found = set()
+    for match in MENTION.finditer(text):
+        if "upstream" not in text[max(0, match.start() - 16):match.start()].lower():
+            found.add(int(match.group(1) or match.group(2)))
+    return found
+
+
+def named_numbers(title, body):
+    """고치는 PR이 '이 PR의 후속'이라고 가리킨 번호. 제목의 번호와, 본문에서 후속·리뷰를 말한 문장의 번호만 읽는다.
+
+    본문의 아무 번호나 읽으면 "#34가 병합된 master 기준"처럼 배경으로 든 PR이 걸린다.
+    """
+    found = mentioned_numbers(title)
+    for sentence in re.split(r"(?<=[.!?。])\s+|\n", body):
+        if NAMING_CUE.search(sentence):
+            found |= mentioned_numbers(sentence)
+    return found
+
+
+def follows_numbers(body):
+    """PR 템플릿의 '후속 수정 대상' 줄(<!-- gate:follows -->)에 적힌 번호. 작성자가 직접 적은 것이라 제목과 상관없이 믿는다."""
+    return {number for line in gate.marked(body, "follows") for number in mentioned_numbers(line)}
+
+
 def reverted_numbers(title, body):
     """(되돌림 PR인가, 되돌린 PR 번호들)."""
     numbers = {int(n) for n in REVERTS_REF.findall(title + "\n" + body) + REF_REVERTED.findall(title + "\n" + body)}
@@ -40,23 +71,64 @@ def area(path, depth=2):
     return "/".join(parts[:depth]) if len(parts) > depth else "/".join(parts[:-1]) or "(루트)"
 
 
+def narrower(name, paths):
+    """넓은 영역 아래에서 처음 갈라지는 폴더들. src/main → src/main/java/com/acme/{api,ui}.
+
+    폴더가 하나뿐인 단계(java/com/acme)는 건너뛴다. 갈라지는 곳이 없으면 빈 목록.
+    """
+    prefix = name
+    while True:
+        below = [path[len(prefix) + 1:] for path in paths if path.startswith(prefix + "/")]
+        children = {rest.split("/")[0] for rest in below if "/" in rest}
+        direct = any("/" not in rest for rest in below)
+        if len(children) == 1 and not direct:
+            prefix += "/" + children.pop()
+            continue
+        return sorted(f"{prefix}/{child}" for child in children)
+
+
 def merged_prs(repo, days, limit):
-    """기간 안에 머지된 PR을 최근 것부터. 파일 목록까지 붙인다."""
+    """기간 안에 기본 브랜치로 머지된 PR을 최근 것부터. 파일 목록까지 붙인다."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     root = gate.pull_endpoint(repo, 1).rsplit("/", 1)[0]
-    found, page = [], 1
+    # 게이트는 기본 브랜치로 가는 PR에만 돈다(workflow.yml). 다른 브랜치로 머지된 PR을 세면 실제와 다른 숫자가 나온다.
+    default = gate.gh(root.rsplit("/", 1)[0]).get("default_branch")
+    found, page, elsewhere = [], 1, 0
     while len(found) < limit:
         batch = gate.gh(f"{root}?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
         recent = [item for item in batch if when(item["updated_at"]) >= cutoff]
-        found += [item for item in recent if item.get("merged_at") and when(item["merged_at"]) >= cutoff]
+        merged = [item for item in recent if item.get("merged_at") and when(item["merged_at"]) >= cutoff]
+        kept = [item for item in merged if not default or item["base"].get("ref", default) == default]
+        found += kept
+        elsewhere += len(merged) - len(kept)
         if len(batch) < 100 or len(recent) < len(batch):
             break
         page += 1
-    result = []
-    for item in sorted(found, key=lambda item: item["merged_at"], reverse=True)[:limit]:
-        files = gate.gh(gate.pull_endpoint(repo, item["number"]) + "/files?per_page=100", paginate=True)
-        result.append(gate.normalize(item, files))
-    return result
+    if elsewhere:
+        print(f"기본 브랜치({default})가 아닌 곳으로 머지된 PR {elsewhere}건은 뺐어요 (게이트가 돌지 않는 PR)", file=sys.stderr)
+    recent = sorted(found, key=lambda item: item["merged_at"], reverse=True)[:limit]
+    return [gate.fetch_pr(repo, item["number"], raw=item) for item in recent]
+
+
+def cached_prs(repo, days, limit, path):
+    """설정을 바꿔 가며 여러 번 돌릴 때 PR을 다시 받지 않게 파일에 둔다. 파일이 있으면 그것을 읽는다."""
+    if path and path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved.get("repo") != repo:
+            raise gate.GateError(f"{path.name}은 {saved.get('repo')}의 기록이에요. 다른 파일 이름을 쓰거나 지우세요.")
+        print(f"PR {len(saved['prs'])}건을 {path.name}에서 읽음 (새로 받으려면 이 파일을 지우세요)", file=sys.stderr)
+        return saved["prs"]
+    prs = merged_prs(repo, days, limit)
+    if path:
+        path.write_text(json.dumps({"repo": repo, "days": days, "prs": prs}, ensure_ascii=False), encoding="utf-8")
+    return prs
+
+
+def with_paths(cfg, **paths):
+    """paths의 목록 몇 개만 바꾼 설정. '이렇게 했다면'을 세는 데 쓴다."""
+    data = json.loads(json.dumps(cfg.data))
+    data["paths"].update(paths)
+    return gate.Config(data, source=cfg.source)
 
 
 def learn(repo, days, git_dir, limit):
@@ -93,49 +165,96 @@ def learn(repo, days, git_dir, limit):
     alive = set(gate.git(git_dir, "ls-files", "-z").split("\0")) if git_dir else set()
     hotspots = [{"path": name, "fix_commits": count, "reverted": name in reverted}
                 for name, count in per_file.most_common() if name in alive and (count >= 2 or name in reverted)][:40]
-    return {"repo": repo, "days": days, "review_comments": sum(len(v) for v in areas.values()),
+    # PR 템플릿의 '다음에도 지킬 것' 줄. 작성자가 작업하면서 적어 둔 규칙 후보다.
+    lessons = []
+    for item in gate.gh(f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100"):
+        if item.get("merged_at") and item["merged_at"] >= since:
+            lessons += [{"number": item["number"], "title": item["title"], "text": text}
+                        for text in gate.marked(item.get("body"), "lesson") if text]
+    return {"repo": repo, "days": days, "review_comments": sum(len(v) for v in areas.values()), "lessons": lessons[:60],
             "review_areas": review_areas[:25], "fix_commits": fixes[:60], "hotspot_candidates": hotspots}
 
 
-def audit(repo, days, limit, cfg, fix_days):
-    prs = merged_prs(repo, days, limit)
+def audit(repo, days, limit, cfg, fix_days, prs=None):
+    prs = merged_prs(repo, days, limit) if prs is None else prs
     rows = []
+    rules = defaultdict(lambda: {"prs": 0, "sole": 0, "paths": Counter()})
+    busy = defaultdict(lambda: {"prs": 0, "sole": 0, "lines": []})  # 민감 파일 하나하나
     for pr in prs:
         result = gate.classify(pr, cfg)
         rows.append({"number": pr["number"], "title": pr["title"], "merged_at": pr["merged_at"],
                      "tier": result["tier"], "why": (result["reasons"] + result["blockers"])[:2],
+                     "lines": result["stats"]["lines"], "author": pr.get("author", ""),
+                     "blocked_by": result["blocked_by"], "declared": result["declared"],
+                     "feedback": sorted(set(pr.get("labels", [])) & set(gate.FEEDBACK)),
+                     "open": [f["path"] for f in result["files"] if f["class"] != "critical"],
                      "files": {f["filename"] for f in pr["files"]}, "body": pr["body"],
                      "normal": [f["path"] for f in result["files"] if f["class"] == "normal"],
-                     "reverted_by": None, "fixed_by": None})
+                     "reverted_by": None, "named_by": None, "fixed_by": None})
+        hit = defaultdict(list)
+        sensitive = [file for file in result["files"] if file["class"] == "critical"]
+        # 민감 파일의 테스트는 그 파일을 따라다닌다(run_ci.py와 test_run_ci.py). 테스트는 빼고 "혼자"인지 본다.
+        core = [file for file in sensitive if not file["test"]] or sensitive
+        for file in sensitive:
+            hit[file["why"]].append(file["path"])
+        for file in core:
+            busy[file["path"]]["prs"] += 1
+            busy[file["path"]]["sole"] += len(core) == 1  # 이 파일만 아니면 critical이 아니었을 PR
+            busy[file["path"]]["lines"].append(file["lines"])
+        for why, paths in hit.items():
+            rules[why]["prs"] += 1
+            rules[why]["sole"] += len(hit) == 1  # 이 규칙 하나만 고치면 critical에서 내려올 PR
+            rules[why]["paths"].update(paths)
     by_number = {row["number"]: row for row in rows}
     ordered = sorted(rows, key=lambda row: row["merged_at"])
+    # 여러 PR이 함께 고치는 파일(테스트 목록, CI 워크플로, 진입점)은 겹쳐도 앞 PR의 결함이라는 근거가 못 된다.
+    touched = Counter(path for row in rows for path in row["files"])
+    hub = {path for path, count in touched.items() if count >= max(5, len(rows) / 10)}
+
+    def telling(path):
+        return path not in hub and not gate.is_test(path) and not any(pattern.match(path) for pattern in cfg.exempt)
+
     for index, later in enumerate(ordered):
+        for number in follows_numbers(later["body"]):
+            earlier = by_number.get(number)
+            if earlier and earlier["merged_at"] < later["merged_at"] and not earlier["named_by"]:
+                earlier["named_by"] = later["number"]
         is_revert, numbers = reverted_numbers(later["title"], later["body"])
         if is_revert:
             for number in numbers:
                 if number in by_number and number != later["number"]:
                     by_number[number]["reverted_by"] = later["number"]
             continue  # 되돌림 PR은 되돌린 대상만 가리킨다. 같은 파일을 건드린 다른 PR의 "수정"으로 세지 않는다
-        if not FIX.search(later["title"]):
+        fix = bool(FIX.search(later["title"]))
+        if fix or FOLLOW_UP.search(later["title"]):
+            # 강한 신호: 고치는 PR이 앞 PR을 번호로 가리켰다.
+            for number in named_numbers(later["title"], later["body"]):
+                earlier = by_number.get(number)
+                if earlier and earlier["merged_at"] < later["merged_at"] and not earlier["named_by"]:
+                    earlier["named_by"] = later["number"]
+        if not fix:
             continue
-        for earlier in ordered[:index]:
-            close = when(later["merged_at"]) - when(earlier["merged_at"]) <= timedelta(days=fix_days)
-            if close and earlier["files"] & later["files"] and not earlier["fixed_by"]:
-                earlier["fixed_by"] = later["number"]
+        # 약한 신호: 고친 파일마다, 그 파일을 며칠 안에 마지막으로 건드린 PR 하나.
+        for path in filter(telling, later["files"]):
+            last = next((row for row in reversed(ordered[:index]) if path in row["files"]), None)
+            if (last and when(later["merged_at"]) - when(last["merged_at"]) <= timedelta(days=fix_days)
+                    and not last["fixed_by"] and last["named_by"] != later["number"]):
+                last["fixed_by"] = later["number"]
 
-    tiers = {tier: {"prs": 0, "reverted": 0, "fixed_soon": 0} for tier in gate.TIERS}
+    tiers = {tier: {"prs": 0, "reverted": 0, "named": 0, "fixed_soon": 0} for tier in gate.TIERS}
     areas = defaultdict(lambda: {"prs": 0, "bad": 0})
     auto_areas = Counter()
     for row in rows:
         bucket = tiers[row["tier"]]
         bucket["prs"] += 1
         bucket["reverted"] += bool(row["reverted_by"])
-        bucket["fixed_soon"] += bool(row["fixed_by"]) and not row["reverted_by"]
+        bucket["named"] += bool(row["named_by"]) and not row["reverted_by"]
+        bucket["fixed_soon"] += bool(row["fixed_by"]) and not (row["reverted_by"] or row["named_by"])
         if row["tier"] == "auto":
             auto_areas.update({area(path) for path in row["files"]})
         for name in {area(path) for path in row["normal"]}:
             areas[name]["prs"] += 1
-            areas[name]["bad"] += bool(row["reverted_by"] or row["fixed_by"])
+            areas[name]["bad"] += bool(row["reverted_by"] or row["named_by"])
     try:  # 그 뒤에 없어진 폴더를 넓힐 후보로 내지 않으려고 지금의 파일 목록을 본다
         tree = [item["path"] for item in gate.gh(f"repos/{repo}/git/trees/HEAD?recursive=1")["tree"]]
     except (gate.GateError, KeyError, TypeError):
@@ -144,26 +263,116 @@ def audit(repo, days, limit, cfg, fix_days):
     def exists(name):
         return tree is None or name == "(루트)" or any(path.startswith(name + "/") for path in tree)
 
+    # "이 폴더를 조건부 허용(safe_with_tests)에 넣었다면" auto가 됐을 PR. 작고 테스트가 함께 바뀐 것만 넘어온다.
+    bad = {row["number"]: row["reverted_by"] or row["named_by"] for row in rows}
+    maybe = {row["number"]: row["fixed_by"] for row in rows}
+    # 통로를 열어도 critical은 내려오지 않는다(민감 경로를 먼저 본다). review였던 PR만 다시 분류하면 된다.
+    in_review = {row["number"] for row in rows if row["tier"] == "review"}
+    open_areas = [name for name in areas if name != "(루트)" and exists(name)]
+
+    def gained(globs):
+        trial = with_paths(cfg, safe_with_tests=cfg.data["paths"]["safe_with_tests"] + globs)
+        new = [pr["number"] for pr in prs
+               if pr["number"] in in_review and gate.classify(pr, trial)["tier"] == "auto"]
+        return {"globs": globs, "auto": len(new), "bad": [n for n in new if bad[n]],
+                "maybe": [n for n in new if maybe[n] and not bad[n]], "numbers": new}
+
+    # PR의 4분의 1 이상이 지나는 영역은 한 폴더로 묶기에 너무 넓다(src/main 등). 그 아래 갈림길도 후보로 낸다.
+    normal_paths = {path for row in rows for path in row["normal"]}
+
+    def wide(name):
+        passing = sum(any(path.startswith(name + "/") for path in row["normal"]) for row in rows)
+        return passing * 4 >= len(rows) and passing >= 8
+
+    inner, queue = [], [name for name in open_areas if wide(name)]
+    while queue:
+        for child in narrower(queue.pop(), normal_paths):
+            if exists(child):
+                inner.append(child)
+            if wide(child):
+                queue.append(child)  # 아직 넓다. 그 아래도 본다
+    # 같은 PR들을 통과시키는 후보가 둘이면(src/main과 src/main/java) 좁은 쪽만 남긴다.
+    lanes, seen = [], set()
+    for item in sorted((gained([name + "/**"]) for name in open_areas + inner),
+                       key=lambda item: (-item["auto"], -len(item["globs"][0]))):
+        if item["auto"] and tuple(item["numbers"]) not in seen:
+            seen.add(tuple(item["numbers"]))
+            lanes.append(item)
+    lanes = lanes[:10]
+    ceiling = gained([name + "/**" for name in open_areas]) if open_areas else None
+
+    bots = defaultdict(lambda: {"prs": 0, "bot_only": 0, "paths": Counter()})
+    for pr in prs:
+        if pr.get("author", "").endswith("[bot]"):
+            entry = bots[pr["author"]]
+            entry["prs"] += 1
+            if pr.get("bot_only"):
+                entry["bot_only"] += 1
+                entry["paths"].update(f["filename"] for f in pr["files"])
+
     return {
         "repo": repo, "days": days, "prs": len(rows), "tiers": tiers,
-        "auto_misses": [{k: row[k] for k in ("number", "title", "reverted_by", "fixed_by")}
-                        for row in rows if row["tier"] == "auto" and (row["reverted_by"] or row["fixed_by"])],
+        "fix_titles": sum(bool(FIX.search(row["title"])) for row in rows),
+        "critical_rules": [{"rule": why, "prs": item["prs"], "sole": item["sole"], "paths": len(item["paths"]),
+                            "samples": [{"path": path, "prs": count} for path, count in item["paths"].most_common(3)]}
+                           for why, item in sorted(rules.items(), key=lambda kv: (-kv[1]["sole"], -kv[1]["prs"]))],
+        # 여러 PR이 조금씩 고치는 민감 파일. 규칙을 빼는 대신 저장소 구조를 바꿀 후보다.
+        "busy_critical": [{"path": path, "prs": item["prs"], "sole": item["sole"],
+                           "median_lines": sorted(item["lines"])[len(item["lines"]) // 2]}
+                          for path, item in sorted(busy.items(), key=lambda kv: -kv[1]["sole"])
+                          if item["sole"] >= 3 and item["sole"] * 5 >= tiers["critical"]["prs"]][:5],
+        "review_blockers": Counter(kind for row in rows if row["tier"] == "review"
+                                   for kind in row["blocked_by"]).most_common(),
+        "lanes": lanes, "lane_ceiling": ceiling,
+        # 사람이 남긴 피드백. 라벨은 리뷰어가, 표시는 작성자가 남긴다. 설정을 고칠 가장 직접적인 근거다.
+        "feedback": [{"number": row["number"], "title": row["title"], "tier": row["tier"], "labels": row["feedback"],
+                      "why": row["why"][:1]} for row in rows if row["feedback"]],
+        "declared": [{"number": row["number"], "title": row["title"], "tier": row["tier"], "declared": row["declared"],
+                      "paths": [path for path in row["open"] if not gate.is_test(path)][:5]}
+                     for row in rows if row["declared"] and row["tier"] != "critical"],
+        "bots": [{"author": name, "prs": item["prs"], "bot_only": item["bot_only"],
+                  "in_auto_bots": name in cfg.auto_bots, "paths": [path for path, _ in item["paths"].most_common(8)]}
+                 for name, item in sorted(bots.items(), key=lambda kv: -kv[1]["prs"])],
+        "auto_misses": [{k: row[k] for k in ("number", "title", "reverted_by", "named_by", "fixed_by")}
+                        for row in rows if row["tier"] == "auto" and (row["reverted_by"] or row["named_by"] or row["fixed_by"])],
         "areas": [{"area": name, **stats, "exists": exists(name)}
                   for name, stats in sorted(areas.items(), key=lambda kv: -kv[1]["prs"])][:20],
         "auto_areas": [{"area": name, "prs": count} for name, count in auto_areas.most_common(10)],
-        "rows": [{k: row[k] for k in ("number", "title", "tier", "why", "reverted_by", "fixed_by")} for row in rows],
+        "rows": [{k: row[k] for k in ("number", "title", "tier", "why", "lines", "author",
+                                      "reverted_by", "named_by", "fixed_by")} for row in rows],
     }
+
+
+def bad_note(numbers, maybe=()):
+    """'2건 (#4, #9), 어림 1건 (#7)'. 앞은 되돌려졌거나 후속 수정이 가리킨 PR, 뒤는 파일만 겹친 PR."""
+    def part(found):
+        return f"{len(found)}건 ({', '.join('#' + str(n) for n in found[:5])})" if found else "0건"
+    return part(numbers) + (f", 어림 {part(list(maybe))}" if maybe else "")
+
+
+def after_merge(row):
+    """PR 한 줄에 붙이는 머지 뒤 이력. 없으면 빈 문자열."""
+    if row["reverted_by"]:
+        return f" · **되돌려짐 → #{row['reverted_by']}**"
+    if row["named_by"]:
+        return f" · **후속 수정이 가리킴 → #{row['named_by']}**"
+    return f" · 같은 파일을 곧 고침(어림) → #{row['fixed_by']}" if row["fixed_by"] else ""
 
 
 def render_audit(report, cfg):
     total = report["prs"] or 1
     out = [f"## 백테스트: {report['repo']} · 최근 {report['days']}일 · 머지된 PR {report['prs']}건", "",
            f"지금 설정({cfg.source})을 그때 썼다면 어떻게 나뉘었을지 본 것이에요.", "",
-           "| 등급 | PR | 비율 | 되돌려짐 | 곧 수정됨 |", "| --- | --- | --- | --- | --- |"]
+           "| 등급 | PR | 비율 | 되돌려짐 | 후속 수정이 가리킴 | 같은 파일 곧 수정(어림) |", "| --- | --- | --- | --- | --- | --- |"]
     for tier, stats in report["tiers"].items():
         out.append(f"| {gate.TIERS[tier][0]} {tier} | {stats['prs']} | {stats['prs'] * 100 // total}% "
-                   f"| {stats['reverted']} | {stats['fixed_soon']} |")
-    out += ["", "'곧 수정됨'은 같은 파일을 건드린 fix 제목의 PR이 며칠 안에 머지됐다는 뜻이에요. 의심 신호이고 확정은 아니에요."]
+                   f"| {stats['reverted']} | {stats['named']} | {stats['fixed_soon']} |")
+    out += ["", "'후속 수정이 가리킴'은 뒤에 머지된 fix·follow-up 제목의 PR이 그 PR을 번호로 언급했다는 뜻이에요. "
+            "'같은 파일 곧 수정'은 fix 제목의 PR이 며칠 안에 같은 파일을 고쳤고 그 파일을 마지막으로 건드린 것이 그 PR이었다는 "
+            "어림이에요(테스트, 문서, 여러 PR이 함께 고치는 파일은 빼고 봐요). 둘 다 확정이 아니니 PR을 열어 확인하세요."]
+    if report["fix_titles"] * 4 >= total:
+        out += [f"이 저장소는 제목이 fix로 시작하는 PR이 {report['fix_titles']}건이에요. 앞 PR의 수정이 아니라 원래 있던 버그를 "
+                "고치는 PR일 수 있어서 어림 쪽은 근거로 쓰기 어려워요."]
     if report["auto_areas"]:
         # 되돌림 0건은 "안전했다"가 아니라 "아직 안 터졌다"일 수 있다. 무엇이 자동으로 지나갔을지 직접 보게 한다.
         out += ["", "**auto였을 PR이 건드린 곳**"]
@@ -171,15 +380,94 @@ def render_audit(report, cfg):
         out += ["사람이 보지 않아도 되는 곳인지 확인하세요. 제품이 글인 저장소(스킬, 프롬프트 등)라면 "
                 "그 폴더를 `paths.review`에 넣어야 해요."]
     if report["auto_misses"]:
-        out += ["", "**auto였을 PR 중 사고가 의심되는 것 (허용 목록을 좁힐 후보)**"]
-        out += [f"- #{row['number']} {row['title']} → #{row['reverted_by'] or row['fixed_by']}" for row in report["auto_misses"]]
-    promote = [item for item in report["areas"] if item["prs"] >= 5 and not item["bad"] and item["exists"]]
-    if promote:
-        out += ["", "**허용 목록을 넓힐 후보 (PR 5건 이상, 사고 의심 0건)**"]
-        out += [f"- `{item['area']}/`: {item['prs']}건" for item in promote]
-        out += ["표본이 작아요. 넓히기 전에 그 폴더가 무엇을 하는지 직접 확인하고, 실행되지 않는 형식부터 넓히세요."]
+        out += ["", "**auto였을 PR 중 머지 뒤에 손본 것 (허용 목록을 좁힐 후보)**"]
+        out += [f"- #{row['number']} {row['title']}{after_merge(row)}" for row in report["auto_misses"]]
+    if report["critical_rules"]:
+        out += ["", "**critical을 만든 규칙**", "", "| 규칙 | PR | 이 규칙만으로 critical | 걸린 파일 | 예 |",
+                "| --- | --- | --- | --- | --- |"]
+        out += [f"| {item['rule']} | {item['prs']} | {item['sole']} | {item['paths']} | "
+                + ", ".join(f"{gate.code(sample['path'], 60)} {sample['prs']}건" for sample in item["samples"]) + " |"
+                for item in report["critical_rules"][:12]]
+        out += ["예로 나온 파일이 그 규칙이 겨냥한 것(인증, 결제, DB 스키마 등)이 맞는지 보세요. 낱말만 같고 뜻이 다르면 "
+                "`critical_keywords`에서 그 말을 빼거나 `ignore_tokens`에 걸린 낱말을 넣어요. 건수가 많다는 것은 뺄 이유가 아니에요."]
+    if report["busy_critical"]:
+        out += ["", "**여러 PR이 조금씩 고치는 민감 파일**"]
+        out += [f"- {gate.code(item['path'], 70)}: PR {item['prs']}건, 그중 {item['sole']}건은 이 파일 하나 때문에 critical "
+                f"(한 번에 고친 줄의 중앙값 {item['median_lines']}줄)" for item in report["busy_critical"]]
+        out += ["일상적인 변경(테스트 추가, 버전 표기 등)이 매번 이 파일을 건드린다는 뜻일 수 있어요. 규칙을 빼지 말고, "
+                "그 변경이 이 파일을 건드리지 않아도 되게 저장소 구조를 바꿀 수 있는지 보세요"
+                "(예: 워크플로가 테스트 목록을 직접 적는 대신 목록 파일이나 탐색 규칙을 읽게)."]
+    if report["feedback"]:
+        out += ["", "**사람이 등급이 틀렸다고 표시한 PR**"]
+        out += [f"- #{item['number']} {item['title']} · 지금 설정에서 `{item['tier']}` · " + ", ".join(f"`{name}`" for name in item["labels"])
+                + (f" · {item['why'][0]}" if item["why"] else "") for item in report["feedback"]]
+        out += ["`gate:too-strict`가 같은 규칙에 모이면 그 규칙을 좁힐 후보이고, `gate:too-loose`는 그 PR이 건드린 파일을 "
+                "`critical`이나 `review`에 넣을 후보예요. PR의 코멘트에서 이유를 읽고 정하세요. 표시 한두 건으로 규칙을 풀지는 않아요."]
+    if report["declared"]:
+        out += ["", "**작성자가 민감하다고 표시했는데 민감 경로에는 없던 PR**"]
+        out += [f"- #{item['number']} {item['title']} · " + ", ".join(gate.code(text, 50) for text in item["declared"][:2])
+                + " · " + ", ".join(gate.code(path, 60) for path in item["paths"]) for item in report["declared"]]
+        out += ["경로 규칙이 이름만으로는 알아보지 못한 민감 코드예요. 이 파일들을 `critical`(또는 `review`)에 넣을지 보세요."]
+    if report["review_blockers"]:
+        reviewed = report["tiers"]["review"]["prs"]
+        out += ["", f"**review {reviewed}건을 auto에서 막은 것** (한 PR에 여럿일 수 있어요)"]
+        out += [f"- {kind}: {count}건" for kind, count in report["review_blockers"]]
+    if report["lanes"]:
+        out += ["", "**조건부 허용(`safe_with_tests`)에 넣었다면 auto가 됐을 PR**", "",
+                "| 넣을 곳 | auto가 될 PR | 그중 머지 뒤에 손본 것 |", "| --- | --- | --- |"]
+        out += [f"| `{item['globs'][0]}` | {item['auto']} | {bad_note(item['bad'], item['maybe'])} |" for item in report["lanes"]]
+        top = report["lane_ceiling"]
+        if top and len(top["globs"]) > 1:
+            out.append(f"| 허용 목록 밖 폴더 전부 ({len(top['globs'])}곳) | {top['auto']} | {bad_note(top['bad'], top['maybe'])} |")
+        out += [f"조건을 채운 PR만 센 거예요: 테스트가 함께 늘었고, 테스트를 뺀 코드가 {cfg.limits['with_tests_max_lines']}줄 이하이고, "
+                f"전체가 {cfg.limits['auto_max_lines']}줄 이하이고, 민감 파일이 없어요. 여러 폴더를 함께 건드린 PR은 그 폴더들이 "
+                "모두 들어가야 넘어오니 '전부' 줄이 상한이에요. 넓은 폴더는 그 아래 폴더도 따로 셌어요(좁게 열 후보). "
+                "넣기 전에 그 폴더가 무엇을 하는지, 그 테스트를 CI가 실제로 돌리는지, 손본 PR이 무엇이었는지 직접 확인하세요."]
+    for bot in report["bots"]:
+        if bot["bot_only"] and not bot["in_auto_bots"]:
+            out += ["", f"**{bot['author']}의 PR {bot['prs']}건 중 {bot['bot_only']}건은 커밋이 전부 봇의 것**",
+                    "건드린 파일: " + ", ".join(gate.code(path, 60) for path in bot["paths"]),
+                    "이 파일들은 민감 경로라 지금은 전부 critical이에요. 봇의 버전 올림을 CI에 맡기려면 "
+                    "`authors.auto_bots`에 봇을, `paths.bot_updates`에 위 경로를 적고 `--compare`로 확인하세요."]
     if report["prs"] < 20:
         out += ["", f"PR이 {report['prs']}건뿐이라 비율을 믿기 어려워요. 등급 조정 근거로 쓰기엔 부족해요."]
+    return "\n".join(out)
+
+
+def render_compare(before, after, cfg, other):
+    """같은 PR에 두 설정을 적용한 결과. 무엇이 사람 눈을 거치지 않게 되는지 PR 단위로 보인다."""
+    total = before["prs"] or 1
+    out = [f"## 설정 비교: {before['repo']} · 머지된 PR {before['prs']}건", "",
+           f"- 지금: {cfg.source}", f"- 후보: {other.source}", "",
+           "| 등급 | 지금 | 후보 | 후보: 되돌려짐 | 후보: 후속 수정이 가리킴 | 후보: 같은 파일 곧 수정(어림) |",
+           "| --- | --- | --- | --- | --- | --- |"]
+    for tier in gate.TIERS:
+        old, new = before["tiers"][tier], after["tiers"][tier]
+        out.append(f"| {gate.TIERS[tier][0]} {tier} | {old['prs']} ({old['prs'] * 100 // total}%) "
+                   f"| {new['prs']} ({new['prs'] * 100 // total}%) | {new['reverted']} | {new['named']} | {new['fixed_soon']} |")
+    was = {row["number"]: row["tier"] for row in before["rows"]}
+    moved = defaultdict(list)
+    for row in after["rows"]:
+        if was[row["number"]] != row["tier"]:
+            moved[(was[row["number"]], row["tier"])].append(row)
+
+    def lines(rows):
+        return [f"- #{row['number']} {row['title'][:70]} · {row['lines']}줄 · {row['author']}"
+                + after_merge(row)
+                for row in rows[:40]] + ([f"- 외 {len(rows) - 40}건"] if len(rows) > 40 else [])
+
+    to_auto = [row for (old, new), rows in moved.items() if new == "auto" for row in rows]
+    out += ["", f"**후보 설정에서 새로 auto가 되는 PR: {len(to_auto)}건**"]
+    out += lines(to_auto) or ["- 없음"]
+    if to_auto:
+        out.append("이 PR들은 사람이 보지 않고 머지됐을 거예요. 목록을 사용자에게 그대로 보이고, 그래도 되는지 사용자가 정해요.")
+    for (old, new), rows in sorted(moved.items()):
+        if new == "auto":
+            continue
+        risky = [row["number"] for row in rows if row["reverted_by"] or row["named_by"]]
+        maybe = [row["number"] for row in rows if row["fixed_by"] and row["number"] not in risky]
+        out += ["", f"**{old} → {new}: {len(rows)}건** (머지 뒤에 손본 것 {bad_note(risky, maybe)})"]
+        out += lines(rows) if (old, new) == ("auto", "review") or len(rows) <= 8 else []
     return "\n".join(out)
 
 
@@ -204,17 +492,29 @@ def main(argv=None):
     two.add_argument("--max", type=int, default=200)
     two.add_argument("--fix-days", type=int, default=7)
     two.add_argument("--json", action="store_true")
+    two.add_argument("--prs", type=Path, help="받은 PR을 이 파일에 두고 다음부터 다시 받지 않는다 (설정을 바꿔 가며 볼 때)")
+    two.add_argument("--compare", type=Path, help="후보 설정 파일. 같은 PR에 두 설정을 적용해 달라지는 PR을 보인다")
     args = parser.parse_args(argv)
     try:
         if args.action == "learn":
             data = learn(args.repo, args.days, args.git, args.max_comments)
             args.out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"리뷰 댓글 {data['review_comments']}개(폴더 {len(data['review_areas'])}곳), "
-                  f"수정·되돌림 커밋 {len(data['fix_commits'])}개, hotspot 후보 {len(data['hotspot_candidates'])}개 → {args.out}")
+                  f"수정·되돌림 커밋 {len(data['fix_commits'])}개, hotspot 후보 {len(data['hotspot_candidates'])}개, "
+                  f"PR에 적힌 규칙 후보 {len(data['lessons'])}개 → {args.out}")
         else:
             cfg = gate.load_config(args.config)
-            report = audit(args.repo, args.days, args.max, cfg, args.fix_days)
-            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_audit(report, cfg))
+            prs = cached_prs(args.repo, args.days, args.max, args.prs)
+            report = audit(args.repo, args.days, args.max, cfg, args.fix_days, prs)
+            if args.compare:
+                if not args.compare.is_file():
+                    raise gate.GateError(f"후보 설정 파일이 없어요: {args.compare}")
+                other = gate.load_config(args.compare)
+                after = audit(args.repo, args.days, args.max, other, args.fix_days, prs)
+                print(json.dumps({"before": report, "after": after}, ensure_ascii=False, indent=2) if args.json
+                      else render_compare(report, after, cfg, other))
+            else:
+                print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_audit(report, cfg))
     except gate.GateError as error:
         print(f"pr-risk-gate: {error}", file=sys.stderr)
         return 1

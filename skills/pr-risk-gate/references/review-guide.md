@@ -40,7 +40,10 @@
     {"severity": "fix", "path": "src/cart.py", "line": 12, "rule": "R-03", "body": "금액 비교에 float를 씀. 이 저장소는 정수 센트만 씀", "resolved": true}
   ],
   "test_plan": ["pytest tests/test_cart.py -q → 14 passed", "환불 > 합계인 주문을 로컬 서버에 넣어 0원으로 나오는 것 확인"],
-  "evidence": ["docs/img/cart-zero-total.png"]
+  "evidence": ["docs/img/cart-zero-total.png"],
+  "follows": [38],
+  "sensitive": ["합계가 결제 금액으로 그대로 넘어간다"],
+  "lessons": ["금액을 고치면 환불이 합계보다 큰 경우를 테스트에 넣는다"]
 }
 ```
 
@@ -49,6 +52,10 @@
 - `test_plan`은 실제로 한 확인만. 한 줄 이상 필요하다.
 - `block` 단계가 있거나 `resolved`가 아닌 `block` 지적이 있으면 preflight는 기록을 남기지 않는다.
 - `resolved: true`는 고친 커밋이 있을 때만 쓴다.
+- `follows`, `sensitive`, `lessons`는 없어도 된다. `pr-body`가 PR 본문의 표식 줄(`<!-- gate:follows -->` 등)로 옮긴다.
+  - `follows`: 이 변경이 앞서 머지된 PR이 만든 문제를 고치거나 그 리뷰의 후속일 때 그 PR 번호. 주제가 같을 뿐이면 적지 않는다. 백테스트가 그 PR을 "후속 수정이 가리킴"으로 센다.
+  - `sensitive`: 파일 이름으로는 드러나지 않지만 비밀값, 외부 실행, 밖으로 나가는 데이터, 저장 형식, CI·릴리스 범위를 건드릴 때 무엇을 건드리는지 한 줄. 적으면 그 PR은 auto가 되지 않는다. 등급을 낮추려고 비워 두지 않는다.
+  - `lessons`: 이 작업에서 알게 된, 다음 변경에도 적용할 이 저장소의 규칙. 일반론은 적지 않는다.
 
 ## REVIEW.md 규칙
 

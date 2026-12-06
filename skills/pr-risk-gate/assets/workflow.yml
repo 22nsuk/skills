@@ -1,8 +1,9 @@
 name: PR Risk Gate
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled, edited]
 
+# edited는 본문 수정이에요. 작성자가 PR 템플릿의 "민감한 곳"을 나중에 체크하면 다시 분류해요.
 # 이벤트는 install.py가 골라요(바꾸려면 install.py --event).
 #   pull_request_target  기본 브랜치의 워크플로로 돌아요. PR이 이 파일을 고쳐도 그 PR의 판정에 쓰이지 않아요.
 #                        공개 저장소에서는 GitHub이 기본으로 막아요(2026-12-02부터). Settings → Actions → Policies에서 허용해야 해요.
