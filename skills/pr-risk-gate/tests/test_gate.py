@@ -2,13 +2,16 @@
 
 실행: python -m unittest discover -s tests -v
 """
+import base64
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from pathlib import Path
@@ -110,6 +113,17 @@ class Tiers(unittest.TestCase):
         product = gate.Config({"paths": {"review": ["docs/pricing/**"]}})
         self.assertEqual(tier(file("docs/pricing/plans.md"), cfg=product), "review")
         self.assertEqual(tier(file("skills/x/SKILL.md"), cfg=product), "auto")  # 목록을 바꾸면 기본값은 사라진다
+
+    def test_project_policy_protects_evaluation_and_instruction_documents(self):
+        # 글이라는 이유만으로 제품의 검증 기준이나 사용 계약까지 auto로 보내지 않는다.
+        cfg = gate.Config({"paths": {"review": CFG.data["paths"]["review"] + [
+            "docs/cases/**", "docs/evaluation.md", "docs/evaluation-record.md", "README.md"]}})
+        for name in ("docs/cases/example.md", "docs/evaluation.md",
+                     "docs/evaluation-record.md", "README.md", "skills/example/SKILL.md"):
+            with self.subTest(path=name):
+                self.assertEqual(tier(file(name), cfg=cfg), "review")
+        self.assertEqual(tier(file("docs/ordinary.md"), cfg=cfg), "auto")
+        self.assertEqual(tier(file(".github/workflows/ci.yml"), cfg=cfg), "critical")
 
     def test_auto_blockers(self):
         self.assertEqual(tier(file("README.md", additions=400)), "review")
@@ -423,6 +437,94 @@ class Local(unittest.TestCase):
         self.assertIn("`critical`", text)
         self.assertIn("config.toml@main", text)
 
+    def test_installed_base_missing_config_does_not_use_pr_copy(self):
+        self.repo.write(".github/pr-risk-gate/gate.py", "# installed\n")
+        self.repo.commit("install without config")
+        self.branch()
+        self.repo.write(".github/pr-risk-gate/config.toml", "[checks]\ncommands = []\n")
+        self.repo.commit("config only on PR branch")
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = out(gate.main, ["local", str(self.repo.root), "--base", "main"])
+        self.assertNotEqual(code, 0, "설치된 기준 브랜치의 설정 오류가 PR 사본으로 가려지면 안 된다")
+
+    def pass_preflight(self, *extra):
+        args = ["preflight", str(self.repo.root), "--base", "main", "--review", str(self.review), *extra]
+        code, printed = out(gate.main, args)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(self.repo.hook("gh pr create").returncode, 0)
+        self.assertEqual(out(gate.main, ["pr-body", str(self.repo.root)])[0], 0)
+        return args
+
+    def assert_record_rejected(self):
+        hook = self.repo.hook("gh pr create")
+        body = subprocess.run([sys.executable, str(GATE), "pr-body", str(self.repo.root)],
+                              capture_output=True)
+        self.assertEqual((hook.returncode, body.returncode), (2, 1),
+                         "훅과 pr-body 모두 오래되거나 깨진 기록을 거절해야 한다")
+
+    def test_failed_review_rerun_invalidates_previous_pass_for_same_head(self):
+        self.branch()
+        args = self.pass_preflight()
+        bad = REVIEW | {"findings": [{"severity": "block", "path": "src/cart.py", "body": "버그"}]}
+        self.review.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        code, printed = out(gate.main, args)
+        self.assertEqual(code, 1, printed)
+        self.assert_record_rejected()
+
+    def test_failed_check_rerun_invalidates_previous_pass_for_same_head(self):
+        # 검사 명령은 기준 설정에 고정하고, 외부 검사 결과만 바뀌게 한다.
+        flag = Path(self.tmp.name) / "fail"
+        command = f'"{sys.executable}" -c "import pathlib,sys; sys.exit(int(pathlib.Path(sys.argv[1]).exists()))" "{flag}"'
+        config = Path(self.tmp.name) / "config.toml"
+        config.write_text("[checks]\ncommands = [" + json.dumps(command) + "]\n", encoding="utf-8")
+        self.branch()
+        args = self.pass_preflight("--config", str(config))
+        flag.touch()
+        code, printed = out(gate.main, args)
+        self.assertEqual(code, 1, printed)
+        self.assertIn("exit 1", printed)
+        self.assert_record_rejected()
+
+    def test_invalid_config_on_rerun_invalidates_previous_pass(self):
+        config = Path(self.tmp.name) / "config.toml"
+        config.write_text("version = 1\n", encoding="utf-8")
+        self.branch()
+        args = self.pass_preflight("--config", str(config))
+        config.write_text("version = [\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = out(gate.main, args)
+        self.assertEqual(code, 1)
+        self.assert_record_rejected()
+        # 설정을 복원해도 실패한 재검사 이전의 통과 기록이 되살아나면 안 된다.
+        config.write_text("version = 1\n", encoding="utf-8")
+        self.assert_record_rejected()
+
+    def test_pass_record_expires_when_base_advances_without_head_change(self):
+        self.branch()
+        self.pass_preflight()
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("README.md", "# new base\n")
+        self.repo.commit("advance base")
+        self.repo.git("checkout", "-q", "feat/cart")
+        self.assertEqual(self.repo.git("rev-parse", "HEAD").strip(), head)
+        self.assert_record_rejected()
+
+    def test_pass_record_expires_when_selected_config_changes(self):
+        config = Path(self.tmp.name) / "config.toml"
+        config.write_text("version = 1\n", encoding="utf-8")
+        self.branch()
+        self.pass_preflight("--config", str(config))
+        config.write_text('[checks]\ncommands = ["exit 3"]\n', encoding="utf-8")
+        self.assert_record_rejected()
+
+    def test_corrupt_record_does_not_bypass_hook(self):
+        self.branch()
+        self.pass_preflight()
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        gate.record_path(self.repo.root, head).write_text("{", encoding="utf-8")
+        self.assert_record_rejected()
+
     def test_review_validation(self):
         changed = pr(file("src/cart.py"))
         self.assertTrue(gate.validate_review(REVIEW, changed)[0])
@@ -445,6 +547,10 @@ class FakeGitHub:
         self.read_only = False
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
+        self.remote_config = 'mode = "enforce"\n'
+        self.protection = {"required_status_checks": {"strict": True, "contexts": ["ci"],
+                                                     "checks": [{"context": "ci", "app_id": 15368}]},
+                           "enforce_admins": {"enabled": True}}
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
@@ -473,6 +579,17 @@ class FakeGitHub:
                 return [item for item in self.pulls.values() if item["state"] == "open"]
             if "pulls?state=closed" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "closed"]
+            if endpoint == f"repos/o/r/commits/{self.default_branch}":
+                return {"sha": "base"}
+            if endpoint == "repos/o/r/contents/.github/pr-risk-gate/config.toml?ref=base":
+                return {"encoding": "base64",
+                        "content": base64.b64encode(self.remote_config.encode("utf-8")).decode("ascii")}
+            if endpoint == f"repos/o/r/branches/{self.default_branch}/protection":
+                if self.protection is None:
+                    raise gate.GateError("gh: Branch not protected (HTTP 404)")
+                return self.protection
+            if endpoint == f"repos/o/r/rules/branches/{self.default_branch}":
+                return []
             if endpoint.count("/") == 2:  # repos/o/r
                 return {"default_branch": self.default_branch}
             return self.pulls[number]
@@ -488,6 +605,7 @@ class FakeGitHub:
         elif method == "PATCH":
             self.comments[0]["body"] = data["body"]
         elif method == "PUT":
+            # 관리자 계정의 직접 머지를 가정한다. 잘못된 요청은 서버가 막아 준다고 가정하지 않는다.
             self.pulls[number]["state"] = "closed"
             return {"merged": True}
         return None
@@ -512,6 +630,12 @@ def raw_pr(number, files, **extra):
 
 
 class GitHubSide(unittest.TestCase):
+    def setUp(self):
+        # 실제 테스트 러너의 이벤트가 가짜 GitHub 상황을 바꾸지 않게 한다.
+        self.enterContext(mock.patch.object(gate, "UNTRUSTED_EVENT", False))
+        self.enterContext(mock.patch.dict(gate.os.environ, {
+            "GITHUB_ACTIONS": "false", "GITHUB_STEP_SUMMARY": "", "PR_GATE_REF": ""}))
+
     def use(self, fake):
         for name in ("gh", "graphql"):
             patcher = mock.patch.object(gate, name, getattr(fake, name))
@@ -604,12 +728,84 @@ class GitHubSide(unittest.TestCase):
     def test_sweep_merges_only_auto_with_passed_ci(self):
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"]), raw_pr(2, ["docs/a.md"]), raw_pr(3, ["src/cart.py"]),
                                     raw_pr(4, ["README.md"], draft=True)], checks={"head2": "failure"}))
+        enforce = gate.Config({"mode": "enforce"})
         _, listing = out(gate.sweep, "o/r", CFG, merge=False)
         self.assertFalse(fake.did("PUT"))
         self.assertIn("머지 가능", listing)
-        _, text = out(gate.sweep, "o/r", CFG, merge=True)
+        _, text = out(gate.sweep, "o/r", enforce, merge=True)
         self.assertEqual([call[1] for call in fake.did("PUT")], ["repos/o/r/pulls/1/merge"])
         self.assertIn("CI failed", text)
+
+    def assert_sweep_does_not_merge(self, fake, cfg):
+        try:
+            out(gate.sweep, "o/r", cfg, merge=True)
+        except gate.GateError:
+            pass  # 거절하거나 건너뛰어도 된다. 머지 요청을 보내지 않는 것이 조건이다.
+        self.assertFalse(fake.did("PUT", "/merge"), fake.calls)
+        self.assertEqual(fake.pulls[1]["state"], "open")
+
+    def test_sweep_observe_never_merges_even_when_ci_passes(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+        fake.remote_config = 'mode = "observe"\n'
+        self.assert_sweep_does_not_merge(fake, CFG)
+
+    def test_sweep_never_merges_into_non_default_branch(self):
+        pull = raw_pr(1, ["README.md"])
+        pull["base"]["ref"] = "release"
+        fake = self.use(FakeGitHub([pull]))
+        self.assert_sweep_does_not_merge(fake, gate.Config({"mode": "enforce"}))
+
+    def test_sweep_needs_confirmed_required_checks_not_just_a_successful_check(self):
+        for protection in (None, {"required_status_checks": None, "enforce_admins": {"enabled": True}}):
+            with self.subTest(protection=protection):
+                fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+                fake.protection = protection
+                self.assertEqual(gate.ci_status("o/r", "head1"), "passed")
+                self.assert_sweep_does_not_merge(fake, gate.Config({"mode": "enforce"}))
+
+    def test_sweep_rechecks_hold_and_sensitive_body_after_observing_ci(self):
+        # head SHA는 그대로 두고, CI를 읽는 동안 사람이 머지를 보류한다.
+        for changes in ({"labels": [{"name": "gate:hold"}]},
+                        {"body": "- [x] 민감한 변경 <!-- gate:sensitive -->"}):
+            with self.subTest(changes=changes):
+                fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+
+                def changed_gh(endpoint, **kwargs):
+                    if "/check-runs" in endpoint:
+                        fake.pulls[1].update(changes)
+                    return fake.gh(endpoint, **kwargs)
+
+                with mock.patch.object(gate, "gh", side_effect=changed_gh):
+                    self.assert_sweep_does_not_merge(fake, gate.Config({"mode": "enforce"}))
+                self.assertTrue(fake.did("GET", "/check-runs"), "PR이 바뀌는 시점을 실제로 거쳐야 한다")
+
+    def test_ci_does_not_publish_old_auto_after_hold_is_added(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+        reads = 0
+
+        def changed_gh(endpoint, **kwargs):
+            nonlocal reads
+            if endpoint == "repos/o/r/pulls/1" and kwargs.get("method", "GET") == "GET":
+                reads += 1
+                if reads == 2:
+                    fake.pulls[1]["labels"] = [{"name": "gate:hold"}]
+            return fake.gh(endpoint, **kwargs)
+
+        with mock.patch.object(gate, "gh", side_effect=changed_gh):
+            out(gate.run_ci, "o/r", 1, "head1", gate.Config({"mode": "enforce"}), post=True)
+        self.assertGreaterEqual(reads, 2)
+        self.assertFalse(fake.did("GRAPHQL", "enable"))
+        self.assertNotIn("gate:auto", [label["name"] for label in fake.pulls[1]["labels"]])
+
+    def test_ci_post_without_base_config_is_an_error_and_does_not_publish(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(gate, "__file__", str(Path(tmp) / "gate.py")), \
+                    mock.patch.dict(gate.os.environ, {"PR_GATE_REF": "base"}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code, _ = out(gate.main, ["ci", "o/r", "1", "--head", "head1", "--post"])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(any(method != "GET" for method, _ in fake.calls), fake.calls)
 
     def test_audit_counts_reverts_and_quick_fixes(self):
         def merged(number, files, day, **extra):
@@ -943,6 +1139,60 @@ class Install(unittest.TestCase):
         self.assertLess(text.index('if ! problem="$(fetch gate.py 2>&1)"; then'), missing)
         self.assertLess(missing, text.index("exit 0 ;;"))
         self.assertLess(text.index("exit 0 ;;"), text.index('*) echo "$problem" >&2; exit 1 ;;'))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "배포 워크플로의 실행 환경은 ubuntu-latest")
+class WorkflowExecution(unittest.TestCase):
+    def run_workflow(self, gate_http="200", config_http="200"):
+        # 실제 템플릿의 run 블록을 실행한다. 외부 API와 게이트 실행만 가짜 함수로 대신한다.
+        text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")
+        script = textwrap.dedent(text.split("        run: |\n", 1)[1])
+        stub = """
+gh() {
+    case "$*" in
+        *"/commits/main"*) printf 'base\\n'; return 0 ;;
+        *"/gate.py?ref=base"*) code="$GATE_HTTP" ;;
+        *"/config.toml?ref=base"*) code="$CONFIG_HTTP" ;;
+        *) echo "unexpected gh invocation: $*" >&2; return 92 ;;
+    esac
+    if [ "$code" != "200" ]; then
+        echo "gh: simulated failure (HTTP $code)" >&2
+        return 1
+    fi
+    printf '# fixture\\n'
+}
+python3() {
+    echo "GATE_INVOKED"
+    test "$PR_GATE_REF" = base
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp,
+                   "GITHUB_REPOSITORY": "o/r", "DEFAULT_BRANCH": "main", "PR_NUMBER": "1",
+                   "PR_HEAD": "head1", "GATE_HTTP": gate_http, "CONFIG_HTTP": config_http}
+            return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", stub + script],
+                                  env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
+
+    def test_workflow_invokes_gate_only_after_successful_downloads(self):
+        done = self.run_workflow()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("GATE_INVOKED", done.stdout)
+
+    def test_workflow_preserves_install_exception_and_reports_other_gate_errors(self):
+        missing = self.run_workflow(gate_http="404")
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("::notice::", missing.stdout)
+        self.assertNotIn("GATE_INVOKED", missing.stdout)
+        unavailable = self.run_workflow(gate_http="500")
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertNotIn("GATE_INVOKED", unavailable.stdout)
+
+    def test_workflow_fails_closed_if_installed_config_cannot_be_downloaded(self):
+        for status in ("404", "403", "500"):
+            with self.subTest(http=status):
+                done = self.run_workflow(config_http=status)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertNotIn("GATE_INVOKED", done.stdout)
 
 
 if __name__ == "__main__":
