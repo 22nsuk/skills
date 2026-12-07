@@ -1,6 +1,6 @@
 # Skills
 
-직접 만들어 쓰는 에이전트 스킬 모음입니다. 스킬 하나가 폴더 하나이고, 폴더를 통째로 복사하면 설치됩니다.
+직접 만들거나 고쳐 쓰는 에이전트 스킬과 Claude Code 모드 모음입니다. 스킬 하나, 모드 하나가 각각 폴더 하나입니다. 스킬은 폴더를 통째로 복사하면 설치되고, 모드는 Claude Code에 플러그인으로 불러옵니다.
 
 ## 스킬
 
@@ -12,7 +12,20 @@
 
 별도 저장소로 관리하는 스킬: [frontend-skill](https://github.com/22nsuk/frontend-skill) (웹페이지·제품 UI·보고서의 시각 설계와 검토).
 
+## 모드
+
+Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령, 설정, 확인한 범위와 한계는 각 모드의 README에 있습니다.
+
+| 모드 | 하는 일 | 버전 |
+| --- | --- | --- |
+| [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.4.4 |
+| [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
+
+`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 원본 업데이트를 받고 원본에 PR을 보내려면 포크가 남아 있어야 해서, 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+
 ## 설치
+
+### 스킬
 
 **폴더 복사.** 쓰려는 스킬의 폴더 전체를 호스트의 스킬 위치에 복사합니다. 복사한 경로 바로 아래에 `SKILL.md`가 있어야 합니다.
 
@@ -44,6 +57,14 @@ Copy-Item -Recurse skills\skills\pr-risk-gate "$HOME\.claude\skills\"
 
 플러그인 선언은 `claude plugin validate`로 형식만 확인했고, 실제 설치 경로는 아직 확인하지 않았습니다.
 
+### 모드
+
+모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다.
+
+- 체크아웃에서 바로 불러오기: `claude --plugin-dir mods/<모드 이름>`
+- 설치해 두고 쓰기: 각 README의 절차를 따릅니다. cache-tax README의 마켓플레이스 명령은 원본 배포본을 설치하므로, 포크를 쓰려면 `22nsuk/cache-tax`를 `github` 소스로 둔 마켓플레이스 항목으로 설치합니다. manual-handoff는 `tools/package.py`로 만든 ZIP을 플러그인 업로드로 가져옵니다.
+- 같은 모드를 두 곳에서 설치했다면(예: 원본 `cache-tax@claude-code-mods`와 포크 설치본) 하나만 켭니다. 명령과 훅이 겹칩니다.
+
 ## 구조
 
 ```text
@@ -55,8 +76,14 @@ skills/
     references/     필요할 때만 읽는 문서
     assets/         대상 저장소에 설치하거나 결과물에 쓰는 파일
     tests/          있으면 CI가 unittest로 실행
-scripts/check-skills.py   모든 스킬 폴더를 검사하고 테스트를 실행
+mods/
+  <모드 이름>/
+    .claude-plugin/plugin.json   필수. name은 폴더 이름과 같게
+    hooks/hooks.json             필수. modules에 불러올 모듈을 적음
+    README.md                    설치, 명령, 확인한 것과 못 한 것
+scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트를 실행
 .claude-plugin/           Claude Code 플러그인과 마켓플레이스 선언
+.gitmodules               서브모듈로 연결한 모드
 ```
 
 ## 스킬을 더할 때
@@ -68,6 +95,20 @@ scripts/check-skills.py   모든 스킬 폴더를 검사하고 테스트를 실�
 
 스킬 폴더는 복사만으로 동작해야 합니다. 폴더 밖의 파일에 기대지 않고, 링크를 두지 않습니다.
 
+## 모드를 더할 때
+
+1. 이 저장소에서 만드는 모드는 `mods/<이름>/`에 플러그인 루트를 둡니다. 다른 저장소(포크 포함)에서 개발하는 모드는 복사하지 않고 서브모듈로 연결합니다: `git submodule add -b main <저장소 URL> mods/<이름>`
+2. `.claude-plugin/plugin.json`의 `name`을 폴더 이름과 같게 합니다.
+3. 위 "모드" 표에 한 줄을 더하고, 표나 본문에 `mods/<이름>/` 경로를 적습니다.
+4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드의 자체 테스트는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
+
+## 서브모듈로 연결한 모드
+
+- 처음 받을 때: `git clone --recurse-submodules https://github.com/22nsuk/skills.git`. 이미 받았다면 `git submodule update --init`. GitHub의 ZIP 다운로드에는 서브모듈 내용이 빠집니다.
+- 모드를 고칠 때: `mods/cache-tax/`에서 커밋하고 포크에 push한 다음, 이 저장소에서 `git add mods/cache-tax`로 새 커밋을 기록하고 표의 버전을 맞춥니다.
+- 포크의 새 커밋을 가져올 때: `git -C mods/cache-tax pull` 후 `git add mods/cache-tax`.
+- 원본의 업데이트는 포크에서 받습니다. GitHub 포크 페이지의 Sync fork를 쓰거나, `mods/cache-tax/`에 원본을 `upstream` 리모트로 더해 병합합니다.
+
 ## 라이선스
 
-아직 별도 배포 라이선스를 지정하지 않았습니다.
+스킬에는 아직 별도 배포 라이선스를 지정하지 않았습니다. 모드는 각 폴더의 LICENSE를 따릅니다(cache-tax, manual-handoff 모두 MIT).

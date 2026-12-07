@@ -1,0 +1,8 @@
+
+> manual-handoff@0.1.2 check
+> node tests/check.mjs
+
+PASS: one root plugin manifest, matching versions, 4 modules, local imports, syntax and capability exclusions
+PASS: native claude plugin validate
+PASS: native claude plugin test
+NOT RUN: real Windows/Desktop session, live model/cache.

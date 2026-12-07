@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# manual-handoff's SHA256SUMS.txt covers this captured test output byte for byte, CRLF included.
+mods/manual-handoff/docs/package-tests.txt -text

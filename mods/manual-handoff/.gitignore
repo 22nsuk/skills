@@ -1,0 +1,5 @@
+node_modules/
+.claude/
+*.log
+__pycache__/
+*.pyc

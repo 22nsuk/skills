@@ -2,6 +2,10 @@ __pycache__/
 *.pyc
 # Packaged skills are build output.
 *.skill
+# Packaged mods too: manual-handoff's tools/package.py writes its ZIP beside the mod folder.
+mods/*.zip
+# Type declarations Claude Code writes into a plugin it loads with --plugin-dir.
+**/.claude-plugin/types/
 # Local Claude Code settings for one machine.
 .claude/settings.local.json
 # Candidates that pr-risk-gate's learn.py writes into the working folder.

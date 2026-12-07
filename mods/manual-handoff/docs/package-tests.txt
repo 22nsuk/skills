@@ -1,0 +1,17 @@
+test_builder_outputs_one_root_plugin_with_verified_checksums (__main__.ArchiveTests.test_builder_outputs_one_root_plugin_with_verified_checksums) ... ok
+test_duplicate_manifests_are_rejected (__main__.ArchiveTests.test_duplicate_manifests_are_rejected) ... ok
+test_missing_entry_is_rejected (__main__.ArchiveTests.test_missing_entry_is_rejected) ... ok
+test_missing_import_is_rejected (__main__.ArchiveTests.test_missing_import_is_rejected) ... ok
+test_missing_manifest_is_rejected (__main__.ArchiveTests.test_missing_manifest_is_rejected) ... ok
+test_old_marketplace_layout_is_rejected (__main__.ArchiveTests.test_old_marketplace_layout_is_rejected) ... ok
+test_one_wrapper_is_accepted_by_upload_rules (__main__.ArchiveTests.test_one_wrapper_is_accepted_by_upload_rules) ... ok
+test_root_plugin_is_accepted (__main__.ArchiveTests.test_root_plugin_is_accepted) ... ok
+test_symlink_is_rejected (__main__.ArchiveTests.test_symlink_is_rejected) ... ok
+test_traversal_is_rejected (__main__.ArchiveTests.test_traversal_is_rejected) ... ok
+test_unsupported_compression_is_rejected (__main__.ArchiveTests.test_unsupported_compression_is_rejected) ... ok
+test_wrong_checksum_inventory_is_rejected (__main__.ArchiveTests.test_wrong_checksum_inventory_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.102s
+
+OK
