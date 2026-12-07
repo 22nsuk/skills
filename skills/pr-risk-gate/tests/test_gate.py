@@ -512,6 +512,11 @@ def raw_pr(number, files, **extra):
 
 
 class GitHubSide(unittest.TestCase):
+    def setUp(self):
+        # UNTRUSTED_EVENT는 import 때 러너의 GITHUB_EVENT_NAME으로 정해진다. pull_request로 도는 CI에서도
+        # 결과가 같도록 False로 고정하고, pull_request 길을 보는 테스트만 True로 바꾼다.
+        self.enterContext(mock.patch.object(gate, "UNTRUSTED_EVENT", False))
+
     def use(self, fake):
         for name in ("gh", "graphql"):
             patcher = mock.patch.object(gate, name, getattr(fake, name))
