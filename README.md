@@ -18,7 +18,7 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 
 | 모드 | 하는 일 | 버전 |
 | --- | --- | --- |
-| [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.4.4 |
+| [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
 
 `mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 원본 업데이트를 받고 원본에 PR을 보내려면 포크가 남아 있어야 해서, 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
