@@ -423,6 +423,38 @@ class Local(unittest.TestCase):
         self.assertIn("`critical`", text)
         self.assertIn("config.toml@main", text)
 
+    def test_revision_evidence_and_stale_base(self):
+        self.branch()
+        pr_ = gate.local_pr(self.repo.root, "main")
+        revision = {key: pr_[key] for key in ("head", "base_sha")}
+        review = REVIEW | {"revision": revision, "contracts": ["consumer contract"],
+                           "verification_limits": ["GPU not run"], "integrations": ["engine abc / client def: CPU pass"]}
+        self.review.write_text(json.dumps(review), encoding="utf-8")
+        args = ["preflight", str(self.repo.root), "--base", "main", "--review", str(self.review), "--skip-checks"]
+        code, text = out(gate.main, args)
+        self.assertEqual(code, 0, text)
+        body = out(gate.main, ["pr-body", str(self.repo.root)])[1]
+        for expected in (*revision.values(), "consumer contract", "GPU not run", "engine abc / client def", "--skip-checks"):
+            self.assertIn(expected, body)
+        self.assertEqual(self.repo.hook("gh pr create").returncode, 0)
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("README.md", "# changed base\n")
+        self.repo.commit("advance base")
+        self.repo.git("checkout", "-q", "feat/cart")
+        self.assertEqual(self.repo.hook("gh pr create").returncode, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(out(gate.main, ["pr-body", str(self.repo.root)])[0], 1)
+        self.assertEqual(out(gate.main, args)[0], 1)  # old revision cannot be reused
+        self.assertEqual(self.repo.hook("gh pr create").returncode, 2)
+
+    def test_failed_retry_invalidates_old_pass(self):
+        self.branch()
+        args = ["preflight", str(self.repo.root), "--base", "main", "--review", str(self.review)]
+        self.assertEqual(out(gate.main, args)[0], 0)
+        self.review.write_text(json.dumps(REVIEW | {"verification_limits": "not a list"}), encoding="utf-8")
+        self.assertEqual(out(gate.main, args)[0], 1)
+        self.assertEqual(self.repo.hook("gh pr create").returncode, 2)
+
     def test_review_validation(self):
         changed = pr(file("src/cart.py"))
         self.assertTrue(gate.validate_review(REVIEW, changed)[0])
