@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Check every skill folder in this collection, then run the tests each one ships.
+"""Check every skill and mod folder in this collection, then run the tests each skill ships.
 
-A skill is a folder under skills/ with a SKILL.md. Standard library only.
+A skill is a folder under skills/ with a SKILL.md. A mod is a Claude Code plugin folder
+under mods/ whose hooks/hooks.json lists the modules it loads; mods bring their own
+test setups (Node, the claude CLI), so only their layout is checked here.
+Standard library only.
 """
+import json
 import re
 import subprocess
 import sys
@@ -10,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "skills"
+MODS = ROOT / "mods"
 NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 
 
@@ -47,6 +52,42 @@ def check(folder, readme):
     return problems
 
 
+def check_mod(folder, readme):
+    problems = []
+    if not NAME.fullmatch(folder.name):
+        problems.append("folder name must be lowercase words joined by hyphens")
+    if f"mods/{folder.name}/" not in readme:
+        problems.append("not listed in the root README.md")
+    if not any(folder.iterdir()):
+        return problems + ["folder is empty; a submodule needs: git submodule update --init"]
+    manifest = folder / ".claude-plugin" / "plugin.json"
+    if not manifest.is_file():
+        return problems + [".claude-plugin/plugin.json is missing"]
+    try:
+        fields = json.loads(manifest.read_text(encoding="utf-8"))
+    except ValueError as error:
+        return problems + [f".claude-plugin/plugin.json is not valid JSON: {error}"]
+    if not isinstance(fields, dict):
+        return problems + [".claude-plugin/plugin.json must be a JSON object"]
+    if fields.get("name") != folder.name:
+        problems.append(f"plugin name is {fields.get('name')!r}, expected {folder.name!r}")
+    for key in ("version", "description"):
+        if not fields.get(key):
+            problems.append(f"plugin {key} is missing")
+    hooks = folder / "hooks" / "hooks.json"
+    try:
+        modules = json.loads(hooks.read_text(encoding="utf-8")).get("modules")
+    except (OSError, ValueError, AttributeError):
+        modules = None
+    if not isinstance(modules, list) or not modules:
+        problems.append("hooks/hooks.json must list the modules the mod loads")
+    else:
+        for module in modules:
+            if not isinstance(module, str) or not (hooks.parent / module).is_file():
+                problems.append(f"hooks/hooks.json lists {module!r}, which is not a file under hooks/")
+    return problems
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
@@ -70,6 +111,14 @@ def main():
         for problem in problems:
             failed = True
             print(f"FAIL  {folder.name}: {problem}")
+    mods = sorted(path for path in MODS.iterdir() if path.is_dir()) if MODS.is_dir() else []
+    for folder in mods:
+        problems = check_mod(folder, readme)
+        if not problems:
+            print(f"ok    mods/{folder.name}: manifest and hook modules (its own tests are in its README)")
+        for problem in problems:
+            failed = True
+            print(f"FAIL  mods/{folder.name}: {problem}")
     return 1 if failed else 0
 
 

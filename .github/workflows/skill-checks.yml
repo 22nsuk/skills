@@ -20,6 +20,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          # mods/cache-tax is a submodule; the checker reads its manifest too.
+          submodules: true
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
