@@ -2,14 +2,17 @@
 
 ## 설치된 워크플로가 하는 일
 
-`pull_request_target` 또는 `pull_request`로 돈다(아래 "이벤트"). 어느 쪽이든 기본 브랜치의 한 커밋에서 `gate.py`와 `config.toml` 두 파일만 API로 받아 실행한다. 저장소를 체크아웃하지 않고 외부 액션도 쓰지 않으며, PR의 코드는 받지도 실행하지도 않는다. PR 정보는 API로 읽는다. 시크릿은 쓰지 않는다.
+분류 워크플로(`pr-risk-gate.yml`)는 `pull_request_target` 또는 `pull_request`로 돈다(아래 "이벤트"). enforce면 병합 워크플로(`pr-risk-gate-merge.yml`)가 `workflow_run`으로 따로 돈다. 어느 쪽이든 기본 브랜치의 한 커밋에서 `gate.py`와 `config.toml` 두 파일만 API로 받아 실행하고, 하나라도 못 받으면 기본값으로 판정하지 않고 실패한다. 저장소를 체크아웃하지 않고 외부 액션도 쓰지 않으며, PR의 코드는 받지도 실행하지도 않는다. PR 정보는 API로 읽는다. 시크릿은 쓰지 않는다.
 
 - 깨우는 일: PR 열기·다시 열기·새 커밋·draft 해제·라벨 변경·본문 수정. 본문 수정에도 도는 것은 작성자가 템플릿의 "민감한 곳"을 나중에 체크할 수 있어서다.
 - 저장소에 라벨을 만든다: 등급 라벨 셋과 피드백 라벨 둘(`gate:too-strict`, `gate:too-loose`). 피드백 라벨은 사람이 붙이고, 등급을 바꾸지 않는다.
 - observe: 라벨(`gate:auto`·`gate:review`·`gate:critical`)과 코멘트 하나(새 커밋마다 고쳐 쓴다). 같은 내용을 실행 요약에도 적는다.
-- enforce: 위에 더해 `auto` 등급 PR에 GitHub의 auto-merge를 켠다. 새 커밋으로 등급이 올라가면 자기가 켠 auto-merge를 끈다.
+- enforce: 위에 더해 병합 워크플로(`pr-risk-gate-merge.yml`)가 깔린다. 게이트나 CI 워크플로가 끝날 때마다 `workflow_run`으로 깨어나, head가 그 커밋인 PR을 기본 브랜치의 `gate.py`와 `config.toml`로 다시 분류한다. `auto`이고, 그 커밋의 CI가 모두 통과했고, 변경 요청 리뷰가 남아 있지 않으면 그 커밋을 머지한다. `review`와 `critical`은 머지하지 않고 라벨과 코멘트만 바로잡는다(observe와 같다). 코멘트의 "자동 머지" 줄에 기다리는 중인지, 왜 머지하지 않았는지, 머지했는지를 적는다.
 
-게이트는 **직접 머지하지 않는다.** 머지는 GitHub이 브랜치 규칙(필수 체크)을 확인한 뒤 한다. CI 통과 여부를 스크립트가 어림하지 않게 하려는 것이다.
+**머지는 판정한 커밋만 한다.** 머지 요청에 그 커밋의 SHA를 실어 보내서, 그 사이 새 커밋이 올라오면 GitHub이 거절한다. 새 커밋은 그 커밋의 실행이 다시 분류한다.
+- GitHub의 auto-merge를 켜 두는 방식(1.6까지)은 쓰지 않는다. auto-merge는 쓰기 권한이 **없는** 사람이 커밋을 올릴 때만 꺼진다([문서](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)). 에이전트처럼 쓰기 권한으로 올린 새 커밋에는 켜진 채로 남아서, 게이트가 다시 분류하기 전에 CI가 끝나면 등급이 올라갔을 새 커밋이 머지될 수 있다. 또 필수 체크가 걸린 브랜치에서만 켜진다. 1.6이 켜 둔 auto-merge는 병합 워크플로가 만나는 대로 끈다.
+- CI 통과는 그 커밋의 체크, 커밋 상태, Actions 실행 목록을 모두 보고 정한다. 하나라도 실패·취소면 머지하지 않고, 하나라도 도는 중이면 기다린다. 통과한 것이 하나도 없어도 머지하지 않는다. Actions 실행 목록까지 보는 것은, 막 시작해 아직 체크가 붙지 않은 워크플로를 놓치지 않으려는 것이다. 같은 워크플로가 같은 이벤트로 다시 돌았으면(PR을 닫았다 다시 열기 등) 마지막 실행만 센다. 체크도 GitHub이 이름마다 마지막 것만 준다(`filter=latest`). 게이트 자신의 실행은 세지 않는다.
+- 브랜치에 필수 체크를 걸어 두면 GitHub도 머지 요청을 한 번 더 확인한다. 걸려 있지 않아도 동작한다.
 
 ## 이벤트: pull_request_target과 pull_request
 
@@ -19,7 +22,7 @@
 | `gate.py`, `config.toml` | 기본 브랜치의 것 | 기본 브랜치의 것 |
 | 같은 저장소 브랜치의 PR | 라벨, 코멘트 | 라벨, 코멘트 |
 | 포크에서 온 PR | 라벨, 코멘트 | 토큰이 읽기 전용. 실행 요약에만 적는다 |
-| 자동 머지(enforce) | 켤 수 있다 | 켜지 않는다. `install.py`와 `gate.py`가 둘 다 거절한다 |
+| 자동 머지(enforce) | 병합 워크플로가 한다 | 병합 워크플로가 한다. 분류 워크플로에서는 `gate.py merge`가 거절한다 |
 | 공개 저장소 | 기본으로 막혀 있다 | 돈다 |
 | `install.py`가 고르는 곳 | 비공개 저장소 | 공개 저장소, 공개 범위를 알 수 없을 때 |
 
@@ -29,25 +32,28 @@
 - 지금 값 읽기: `gh api repos/OWNER/REPO/actions/policies`. 정책이 없으면 `{"total_count":0,"policies":[]}`가 온다(확인함). 정책을 만드는 API의 필드는 직접 확인하지 않았다. 화면에서 만들게 안내한다.
 - 이것은 저장소 설정이다. 사용자가 바꾼다. 바꾼 뒤 `install.py REPO --event pull_request_target --apply`로 워크플로의 이벤트 줄을 바꿔 기본 브랜치에 올린다.
 
-`pull_request`에서 자동 머지를 켜지 않는 이유: 워크플로 파일이 PR 쪽 사본이라, PR이 워크플로를 고쳐 자기 PR에 자동 머지를 켜게 만들 수 있다. 라벨과 코멘트는 참고 정보라 그 위험을 감수하지만 머지는 아니다. 그 PR은 `.github/**`를 건드렸으니 정직한 게이트라면 `critical`로 표시했을 PR이다.
+머지를 분류 워크플로에서 하지 않는 이유: `pull_request`로 돌면 워크플로 파일이 PR 쪽 사본이라, PR이 워크플로를 고쳐 자기 PR을 머지하게 만들 수 있다. 라벨과 코멘트는 참고 정보라 그 위험을 감수하지만 머지는 아니다. 그래서 머지 판정은 `workflow_run`으로 도는 병합 워크플로가 한다. `workflow_run`은 PR이 무엇을 고쳤든 기본 브랜치의 워크플로 파일로 돌고, 공개 저장소에서도 막혀 있지 않다. 병합 워크플로가 다시 분류하므로, 분류 워크플로가 PR 쪽 사본으로 붙인 라벨은 머지에 쓰이지 않고 바로잡힌다. 포크에서 온 PR은 머지하지 않는다.
 
 ## enforce를 켜기 전에
 
 순서대로 확인한다. 하나라도 아니면 observe에 둔다.
 
 1. **observe로 지켜본 기록이 있다.** `learn.py audit`에서 `auto` 등급에 되돌려진 PR과 후속 수정이 가리킨 PR이 0건이고 PR이 20건 이상. "같은 파일 곧 수정(어림)"이 있으면 그 PR을 열어 실제 후속 수정이 아닌지 확인한다.
-   - **워크플로가 `pull_request_target`으로 돈다.** `pull_request`면 위 "이벤트"부터 본다.
-2. **저장소 설정에서 auto-merge를 허용했다.** Settings → General → Pull Requests → Allow auto-merge.
-3. **기본 브랜치에 필수 상태 체크가 걸려 있다.** 브랜치 보호나 ruleset의 "Require status checks to pass"에 CI 체크를 넣는다. 필수 체크가 없으면 GitHub이 auto-merge 요청을 거절하고, 게이트는 코멘트에 "켜지 못함"이라고 적고 끝낸다(직접 머지로 넘어가지 않는다).
-   - 무료 플랜의 비공개 저장소는 브랜치 보호를 쓸 수 없다. 그때는 enforce 대신 `gate.py sweep --merge`를 사람이 돌린다.
-4. **사용자가 켜라고 했다.**
+2. **`auto`가 될 PR에도 CI가 돌고, 대개 통과한다.** 통과한 CI가 하나도 없는 커밋은 머지하지 않는다. CI 워크플로가 `paths-ignore`로 문서만 바뀐 PR을 건너뛰면 그런 PR은 머지되지 않는다. 늘 도는 요약 job(`ci-required` 같은)이 있으면 된다. 최근 PR의 CI가 코드와 상관없이 자주 실패하면(아래 "러너를 받지 못한 작업") auto PR도 그만큼 머지되지 않는다. 켜기 전에 사용자에게 그 비율을 말한다.
+3. **기본 브랜치 규칙이 머지 전 승인을 요구하지 않는다.** 요구하면 워크플로 토큰의 머지가 거절되고 코멘트에 그 오류가 적힌다. 게이트는 승인하지 않는다. 아래 "대안"의 Claude Approvals나 CODEOWNERS 조합을 본다. 대화 해결을 요구하는 규칙(Require conversation resolution)이 있으면, 풀리지 않은 리뷰 대화가 남은 PR도 GitHub이 거절하고 코멘트에 적힌다.
+4. **`merge.method`가 저장소에서 허용한 방식이다.** 평소 병합 커밋으로 머지하는 저장소면 `"merge"`. `install.py --enforce on`이 기본 브랜치의 최근 커밋을 보고 다르면 알린다.
+5. **사용자가 켜라고 했다.**
 
-켜기: `python scripts/install.py REPO --enforce on --apply`. `config.toml`의 `mode`와 워크플로의 `contents` 권한(read → write)을 같이 바꾼다. 두 파일을 기본 브랜치에 올려야 적용된다.
+켜기: `python scripts/install.py REPO --enforce on --apply`. `config.toml`의 `mode`를 바꾸고 `.github/workflows/pr-risk-gate-merge.yml`을 쓴다. 두 파일을 기본 브랜치에 올려야 적용된다. 이벤트(`pull_request`·`pull_request_target`)는 그대로 둬도 된다. 분류 워크플로의 권한도 바뀌지 않는다(읽기). 끄기는 `--enforce off`(mode를 되돌리고 병합 워크플로를 지운다).
+
+병합 워크플로를 깨우는 목록(`workflows:`)은 install이 저장소의 워크플로 가운데 `pull_request`나 `push`로 도는 것의 이름으로 채운다. `workflow_run`은 워크플로를 이름으로만 고를 수 있어서다. CI 워크플로를 더하거나 이름을 바꾸면 `--enforce on`을 다시 돌린다(`--update`도 목록을 다시 만든다).
 
 알아 둘 것:
+- **멈추는 법**: PR에 `gate:hold`를 붙이면 `critical`이 되어 머지되지 않는다. 머지 직전에 라벨과 본문을 다시 읽어 다시 분류하므로, CI를 기다리는 사이에 붙여도 된다. 리뷰어가 변경을 요청한 PR도 머지하지 않는다.
 - **워크플로 토큰이 한 머지는 다른 워크플로를 깨우지 않는다.** GitHub은 `GITHUB_TOKEN`이 일으킨 이벤트로 새 워크플로를 시작하지 않는다. 기본 브랜치 push에 배포를 걸어 둔 저장소는 자동 머지된 커밋이 배포되지 않을 수 있다. 배포가 필요하면 `sweep --merge`(사용자 계정으로 머지)를 쓰거나 배포를 다른 방식으로 트리거한다.
-- **승인 리뷰를 필수로 건 저장소**에서는 `auto` PR도 누군가 승인해야 머지된다. 게이트는 승인하지 않는다. 아래 "대안"의 Claude Approvals나 CODEOWNERS 조합을 본다.
-- **필수 체크는 이름만으로 걸면 위조할 수 있다.** 쓰기 권한이 있는 누구든 같은 이름의 상태를 올릴 수 있다. 체크를 필수로 걸 때 출처 앱(GitHub Actions)을 지정한다. 이 게이트의 등급 판정은 필수 체크에 기대지 않는다(기본 브랜치의 스크립트가 직접 판정한다).
+- **러너를 받지 못한 작업도 실패다.** macOS처럼 러너가 모자라면 작업이 "not acquired by Runner"로 취소되고, 요약 job이 있는 CI는 실패로 끝난다. 운영 중인 저장소 두 곳에서 최근 PR 24건 중 10건이 그랬고, 그 CI 실패는 모두 이 취소였다. 코드는 고칠 것이 없으니 실패한 작업만 다시 돌린다(Re-run failed jobs). 다시 돈 실행이 끝나면 병합 워크플로가 다시 볼 것으로 보지만, 문서에 직접 적혀 있지 않고 실제로 보지 못했다(아래 "확인하지 못한 것"). 다시 보지 않으면 `sweep --merge`를 쓴다. 이런 취소가 잦은 저장소에서는 그 작업을 CI의 통과 조건에서 뺄지 사용자가 정한다. 게이트가 취소를 통과로 치지는 않는다.
+- **Actions 밖의 CI**(외부 앱의 체크·상태)는 끝나도 병합 워크플로를 깨우지 않는다. 그런 체크가 가장 늦게 끝나는 저장소에서는 PR이 "CI를 기다려요"에 머문다. 그때는 `sweep --merge`를 사람이 돌린다.
+- **필수 체크는 이름만으로 걸면 위조할 수 있다.** 쓰기 권한이 있는 누구든 같은 이름의 상태를 올릴 수 있다. 체크를 필수로 걸 때 출처 앱(GitHub Actions)을 지정한다. 게이트의 판정은 필수 체크에 기대지 않는다. 등급은 기본 브랜치의 스크립트가 정하고, 실패나 대기가 하나라도 있으면 머지하지 않으므로 성공 상태를 하나 더 올려 실패를 덮을 수는 없다. CI가 아예 없는 커밋에 성공 상태를 올려 통과로 만드는 것은 쓰기 권한이 있어야 하고, 그런 사람은 게이트 없이도 머지할 수 있다.
 
 ## 봇의 버전 올림 (Dependabot 등)
 
@@ -73,14 +79,14 @@ auto_bots = ["dependabot[bot]"]
 
 게이트는 코드를 판단하지 않는다. 판단은 리뷰어가 한다. 리뷰어의 "막음"을 게이트에 전하는 통로는 라벨 하나다.
 
-- PR에 `gate:hold` 라벨이 붙으면 그 PR은 `critical`이 되고 auto-merge가 꺼진다.
+- PR에 `gate:hold` 라벨이 붙으면 그 PR은 `critical`이 되고 머지되지 않는다.
 - 사람이 붙여도 되고 리뷰 봇이 붙여도 된다.
 - 방향이 한쪽이다. 리뷰어는 **막을 수만 있고 통과시킬 수는 없다.** 모델이 프롬프트 주입에 속아도 결과는 "사람이 본다"다.
 
 리뷰어 선택지:
 - **Claude의 관리형 Code Review**: 저장소 루트의 `REVIEW.md`를 읽는다. 이 스킬이 만든 규칙을 그대로 쓴다.
 - **`anthropics/claude-code-action@v1`**: 같은 저장소 브랜치의 PR에서 `pull_request` 이벤트로 돌린다(포크 PR에는 시크릿이 가지 않는다). 프롬프트에 "REVIEW.md를 읽고 5단계로 리뷰하고, 막을 문제가 있으면 `gh api repos/OWNER/REPO/issues/번호/labels -f "labels[]=gate:hold"`"를 넣는다(`gh pr edit --add-label`은 토큰에 `read:org` 권한이 없으면 실패한다. 실제로 겪었다). 인증은 API 키나 구독 토큰(`claude setup-token`) 중 하나.
-- 리뷰 워크플로가 끝나기 전에 auto-merge가 먼저 되지 않게, 리뷰 job을 필수 체크에 넣는다.
+- 리뷰 워크플로도 그 커밋의 Actions 실행이라, 병합 워크플로는 리뷰가 끝날 때까지 기다린다. 리뷰 워크플로가 `pull_request`로 돌면 `--enforce on`이 깨울 목록에 넣고, 끝나면 다시 분류해서 `gate:hold`를 본다. 필수 체크에 넣으면 GitHub도 한 번 더 막는다.
 
 코드와 PR 내용이 모델 제공사로 나간다. 켜기 전에 사용자에게 그 점을 말한다.
 
@@ -92,15 +98,19 @@ Claude Team·Enterprise 플랜이고 저장소에 Claude GitHub App이 설치돼
 |---|---|---|
 | 필요한 것 | GitHub Actions | Team·Enterprise 플랜, Claude GitHub App |
 | 판정 근거 | 경로, 크기, 작성자 | 경로 규칙 + Code Review 등 분류기 결과 |
-| 승인 | 하지 않음(자동 머지만 켬) | Claude가 승인 자리를 채울 수 있음 |
+| 승인 | 하지 않음(auto PR을 CI 통과 뒤 머지만 함) | Claude가 승인 자리를 채울 수 있음 |
 | 로컬 리뷰·훅, 백테스트, REVIEW.md 학습 | 있음 | 범위 밖 |
 
 그 플랜이면 PR 쪽 판정은 Claude Approvals에 맡기고, 이 스킬은 로컬 리뷰(D), REVIEW.md 학습(C), 백테스트(A)에만 쓰는 조합이 맞다. 정책 파일을 만들 때는 `claude-approvals` 스킬을 먼저 읽는다.
 
 ## 실제 GitHub에서 확인하지 못한 것
 
-라벨과 코멘트는 실제 공개 저장소의 Actions 실행(`pull_request`, observe)으로 확인했다. auto-merge 켜고 끄기와 `sweep --merge`는 가짜 gh로만 시험했다. 읽기 경로(`audit`, `learn`, `sweep` 목록, `ci` 미리보기)는 실제 공개 저장소 세 곳으로 돌려 봤다. 처음 설치한 저장소에서는 observe로 PR 한두 개를 지나가게 해 라벨과 코멘트가 붙는지 본 뒤에 다음 단계로 간다.
+라벨과 코멘트는 실제 공개 저장소의 Actions 실행(`pull_request`, observe)으로 확인했다. 읽기 경로(`audit`, `learn`, `sweep` 목록, `ci` 미리보기)는 실제 공개 저장소 세 곳으로 돌려 봤다. 병합 워크플로가 읽는 API의 모양도 실제 저장소에서 확인했다. Actions 실행의 `path`는 `.github/workflows/이름.yml` 그대로이고, `commits/{sha}/pulls`는 head가 그 커밋인 PR을 주며, PR의 `base.repo.default_branch`가 있다. `pull_request`로 돈 실행의 `head_sha`는 PR의 head와 같다. CI 판정(`ci_status`)은 세 저장소의 최근 PR 36건의 커밋에 읽기로만 돌려 봤다. 상태(status)가 하나도 없는 커밋도 결합 상태는 `state: pending`으로 오므로(`total_count: 0`) 개수가 0이면 상태를 보지 않는다. 실행의 `pull_requests`는 PR이 돌린 실행에서도 비어 올 수 있어서, 같은 실행을 묶을 때 쓰지 않는다.
 
-문서로 확인하지 못해 실제 동작을 봐야 하는 것:
-- 워크플로의 `GITHUB_TOKEN`으로 GraphQL `enablePullRequestAutoMerge`가 되는지(공식 Dependabot 자동화 예시는 같은 토큰으로 `gh pr merge --auto`를 쓴다).
-- 필수 체크가 없을 때 그 요청이 어떤 오류로 거절되는지.
+처음 설치한 저장소에서는 observe로 PR 한두 개를 지나가게 해 라벨과 코멘트가 붙는지 본 뒤에 다음 단계로 간다. enforce를 켠 뒤에는 첫 `auto` PR 하나를 지켜본다.
+
+실제 동작을 봐야 하는 것(가짜 gh로만 시험했다):
+- `workflow_run`이 install이 채운 이름 목록으로 깨는지, 그때 `GITHUB_TOKEN`의 머지 요청(`PUT pulls/{n}/merge`, SHA 포함)이 저장소 규칙 아래에서 통과하는지.
+- 1.6이 켠 auto-merge를 끄는 GraphQL `disablePullRequestAutoMerge`가 같은 토큰으로 되는지.
+- 실패한 작업을 다시 돌린 실행이 끝날 때 `workflow_run`이 다시 깨는지. 이벤트 문서와 다시 돌리기 문서에서 이를 밝힌 곳을 찾지 못했다.
+- `sweep --merge`.
