@@ -6,7 +6,7 @@
 
 | 스킬 | 하는 일 | 버전 |
 | --- | --- | --- |
-| [pr-risk-gate](skills/pr-risk-gate/) | PR을 건드린 경로로 auto·review·critical로 나눠 사람이 봐야 할 PR을 골라냅니다. 과거 PR 백테스트, GitHub Actions 설치, PR 올리기 전 5단계 로컬 리뷰, REVIEW.md 규칙 학습, 등급 설정에 쓸 신호를 받는 PR 템플릿과 피드백 라벨을 다룹니다. | 1.5.1 |
+| [pr-risk-gate](skills/pr-risk-gate/) | PR을 건드린 경로로 auto·review·critical로 나눠 사람이 봐야 할 PR을 골라냅니다. 과거 PR 백테스트, GitHub Actions 설치, PR 올리기 전 5단계 로컬 리뷰, REVIEW.md 규칙 학습, 등급 설정에 쓸 신호를 받는 PR 템플릿과 피드백 라벨을 다룹니다. | 1.6.0 |
 
 각 스킬의 설계, 확인한 범위와 한계는 그 폴더의 README에 있습니다.
 

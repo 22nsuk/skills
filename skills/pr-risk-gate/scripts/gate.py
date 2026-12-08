@@ -13,7 +13,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
 # Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이다.
@@ -710,6 +710,23 @@ def validate_review(raw, pr):
     if not plan:
         problems.append("test_plan에 실제로 확인한 방법을 한 줄 이상 적어 주세요.")
     review["test_plan"] = plan
+    # 기존 JSON과 호환된다. 제공된 증거는 버리지 않고, 잘못된 형식은 통과시키지 않는다.
+    if "revision" in raw:
+        revision = raw["revision"]
+        if (not isinstance(revision, dict)
+                or not all(isinstance(revision.get(key), str) and revision[key] == pr.get(key)
+                           for key in ("head", "base_sha"))):
+            problems.append("revision의 head/base_sha가 실제 검토 대상과 달라요. 최신 SHA로 리뷰를 갱신하세요.")
+        else:
+            review["revision"] = {key: revision[key] for key in ("head", "base_sha")}
+    for name in ("contracts", "verification_limits", "integrations"):
+        if name not in raw:
+            continue
+        entries = raw[name]
+        if not isinstance(entries, list) or any(not isinstance(entry, str) or not entry.strip() for entry in entries):
+            problems.append(f"{name}은 비어 있지 않은 문자열의 배열이어야 해요.")
+        else:
+            review[name] = [entry.strip() for entry in entries]
     review["evidence"] = [entry for entry in raw.get("evidence") or [] if isinstance(entry, str) and entry.strip()]
     # 아래 셋은 없어도 된다. PR 본문의 표식 줄이 되어 게이트와 백테스트가 읽는다.
     review["follows"] = [number for number in raw.get("follows") or [] if type(number) is int and number > 0]
@@ -726,12 +743,24 @@ def record_path(repo, sha):
     return Path(repo, git(repo, "rev-parse", "--git-path", "pr-risk-gate").strip()) / f"{sha}.json"
 
 
+def record_matches_refs(repo, record):
+    """로컬 ref 일치만 확인한다. 원격 최신성이나 검사의 충분성은 판단하지 않는다."""
+    try:
+        return (git(repo, "rev-parse", "HEAD").strip() == record["head"]
+                and git(repo, "rev-parse", "--verify", "--end-of-options",
+                        f"{record['base']}^{{commit}}").strip() == record["base_sha"])
+    except (GateError, KeyError, TypeError):
+        return False
+
+
 def preflight(repo, base, cfg, *, review_file=None, waive=None, skip_checks=False, allow_dirty=False):
     pr = local_pr(repo, base)
-    if not allow_dirty and git(repo, "status", "--porcelain", "--untracked-files=no").strip():
+    dirty = bool(git(repo, "status", "--porcelain", "--untracked-files=no").strip())
+    if not allow_dirty and dirty:
         raise GateError("커밋하지 않은 변경이 있어요. 리뷰는 커밋된 내용만 봐요. 커밋하거나 --allow-dirty를 쓰세요.")
     result = classify(pr, cfg, local=True)
-    record = {"version": VERSION, "head": pr["head"], "base": base, "tier": result["tier"],
+    record = {"version": VERSION, "head": pr["head"], "base": base, "base_sha": pr["base_sha"],
+              "tier": result["tier"], "dirty": dirty, "skip_checks": skip_checks,
               "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": [], "passed": False}
     problems = []
     if not skip_checks:
@@ -758,6 +787,11 @@ def preflight(repo, base, cfg, *, review_file=None, waive=None, skip_checks=Fals
             raise GateError(f"리뷰 JSON을 읽지 못했어요: {error}") from error
         ok, review_problems, record["review"] = validate_review(raw, pr)
         problems += review_problems
+    # 검사 도중 ref가 바뀌면 시작 시점의 결과를 새 상태의 통과로 남기지 않는다.
+    if not record_matches_refs(repo, record):
+        problems.append("검사 중 head 또는 base가 바뀌었어요. 최신 상태에서 다시 확인하세요.")
+    if not allow_dirty and git(repo, "status", "--porcelain", "--untracked-files=no").strip():
+        problems.append("검사 중 커밋되지 않은 변경이 생겼어요.")
     record["passed"] = not problems
     out = [f"### 로컬 확인: {'통과' if record['passed'] else '보류'}", "",
            f"- 예상 등급: {TIERS[result['tier']][0]} `{result['tier']}` ({result['stats']['files']}개 파일, {result['stats']['lines']}줄)"]
@@ -767,11 +801,14 @@ def preflight(repo, base, cfg, *, review_file=None, waive=None, skip_checks=Fals
     if waive:
         out.append(f"- 리뷰 생략: {record['waived']}")
     out += [f"- 문제: {problem}" for problem in problems]
+    path = record_path(repo, pr["head"])
     if record["passed"]:
-        path = record_path(repo, pr["head"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        out.append(f"- 기록: {pr['head'][:12]} 커밋에 대해 저장함. 새 커밋을 올리면 다시 확인해야 해요.")
+        out.append(f"- 기록: {pr['head'][:12]} 커밋에 대해 저장함. head/base가 바뀌면 다시 확인해야 해요.")
+    elif path.is_file():
+        # 같은 head의 앞선 통과 기록도 이번 보류를 가리지 않게 한다.
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     print("\n".join(out))
     return record
 
@@ -782,10 +819,30 @@ def pr_body(repo):
     if not path.is_file():
         raise GateError("이 커밋의 확인 기록이 없어요. 먼저 preflight를 실행하세요.")
     record = json.loads(path.read_text(encoding="utf-8"))
+    if not record.get("passed") or not record_matches_refs(repo, record):
+        raise GateError("통과 기록이 없거나 head/base가 바뀌었어요. preflight를 다시 실행하세요.")
     review = record.get("review") or {}
     out = ["## Summary", "", review.get("summary") or f"(리뷰 생략: {record.get('waived', '')})", "", "## Test plan", ""]
     out += [f"- [x] {entry}" for entry in review.get("test_plan", [])]
     out += [f"- [{'x' if not check['exit'] else ' '}] `{check['command']}` (exit {check['exit']})" for check in record["checks"]]
+    if review.get("contracts"):
+        out += ["", "## 유지할 계약과 소비 경로", ""] + [f"- {entry}" for entry in review["contracts"]]
+    out += ["", "## 최종 검증 기록", "",
+            f"- 로컬 검토 head: `{record['head']}`",
+            f"- 로컬 대상 base (`{record['base']}`): `{record['base_sha']}`",
+            "- PR의 최신 head/base와 CI 결과는 병합 판단 전에 별도로 확인하세요."]
+    if not review.get("revision"):
+        out.append("- 리뷰 JSON의 SHA는 제공되지 않아 일치를 확인하지 않았어요.")
+    if record.get("dirty"):
+        out.append("- 추적 파일에 커밋되지 않은 변경이 있는 상태에서 확인했어요.")
+    if record.get("skip_checks"):
+        out.append("- 설정 검사 명령: 명시적으로 건너뜀 (--skip-checks)")
+    elif not record["checks"]:
+        out.append("- 설정 검사 명령: 없음 (checks.commands)")
+    out += ["- 남은 검증·제약:"]
+    out += [f"  - {entry}" for entry in review.get("verification_limits", [])] or ["  - 별도 한계 기록 없음 (전체 검증 완료를 뜻하지 않아요)."]
+    if review.get("integrations"):
+        out += ["- 연동 버전/환경/결과:"] + [f"  - {entry}" for entry in review["integrations"]]
     out += ["", "## 증거", ""] + ([f"- {entry}" for entry in review.get("evidence", [])] or ["- 없음"])
     follows = ", ".join(f"#{number}" for number in review.get("follows", [])) or "없음"
     out += ["", "## 이어지는 PR", "", f"- 후속 수정 대상: {follows} <!-- gate:follows -->"]
@@ -855,8 +912,10 @@ def hook():
     try:
         head = git(cwd, "rev-parse", "HEAD").strip()
         path = record_path(cwd, head)
-        if path.is_file() and json.loads(path.read_text(encoding="utf-8")).get("passed"):
-            return 0
+        if path.is_file():
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record.get("passed") and record_matches_refs(cwd, record):
+                return 0
     except (GateError, OSError, ValueError):
         return 0  # Git 저장소가 아니거나 기록을 읽을 수 없으면 막지 않는다.
     print(f"pr-risk-gate: 커밋 {head[:12]}의 로컬 확인 기록이 없어 PR 생성을 멈췄어요. "

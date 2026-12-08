@@ -3,7 +3,7 @@ name: pr-risk-gate
 description: PR을 위험도로 나눠 사람이 볼 것을 줄이는 게이트를 저장소에 들이고 운영한다. 허용 목록에 든 변경만 자동 머지 대상(auto)이고 민감 경로는 언제나 사람(critical), 나머지는 훑어보기(review)다. 과거 PR로 백테스트, GitHub Actions 설치, REVIEW.md 규칙 학습, PR 올리기 전 5단계 로컬 리뷰와 훅, 열린 PR 분류·일괄 머지를 다룬다. "PR 리뷰가 밀린다", "에이전트가 만든 PR을 다 못 본다", "자동 머지 걸어도 될까", "위험한 PR만 보고 싶다", "REVIEW.md 만들어 줘", "PR 올리기 전에 리뷰해 줘", "열린 PR 정리해 줘", "auto가 0건이다", "Dependabot PR을 자동으로", "risk-based auto-merge", "PR triage", "review bottleneck" 같은 말에 쓴다. 자동 머지나 리뷰 병목 이야기가 나오면 사용자가 스킬 이름을 말하지 않아도 쓴다. 이미 열린 PR 하나의 버그를 깊게 찾아 달라는 요청에는 쓰지 않는다(그건 일반 코드 리뷰다).
 compatibility: Python 3.11+ (표준 라이브러리만), Git. GitHub 명령에는 로그인된 gh. Windows·macOS·Linux.
 metadata:
-  version: "1.5.1"
+  version: "1.6.0"
 ---
 
 # PR Risk Gate
@@ -108,11 +108,13 @@ python "${CLAUDE_SKILL_DIR}/scripts/learn.py" learn --repo OWNER/REPO --git REPO
 - 초안을 사용자에게 보이고 확정받은 뒤에 `REPO/REVIEW.md`에 쓴다. `hotspot_candidates`는 `config.toml`의 `hotspots` 후보로 따로 보인다.
 - 완료: 규칙마다 근거가 있고, 사용자가 본 초안이 파일에 들어갔다.
 
-## D. PR 올리기 전 로컬 리뷰
+## D. 변경 전 계약 확인과 PR 올리기 전 로컬 리뷰
+
+수정도 맡았으면 중요한 구현에 들어가기 전에 요청한 결과, 유지할 계약, 실제 호출자·소비자와 완료 조건을 확인한다. 상태·외부 인터페이스·저장 형식·수명주기·검사 범위가 바뀌거나 반복 수정하는 문제에서 특히 필요하다. 기존 동작이나 테스트 기대값만으로 계약을 정하지 않는다. 관련 원문과 호출 경로를 확인하고, 어떤 관찰 가능한 결과로 검증할지 짧게 정한다. 단순한 변경에는 별도 문서나 승인 단계를 만들지 않는다. 이미 구현된 변경을 리뷰할 때는 같은 확인을 의도·설계 단계에서 한다.
 
 훅이 설치돼 있으면 `gh pr create`는 **지금 커밋의 통과 기록**이 있을 때만 나간다. 순서:
 
-1. `python "${CLAUDE_SKILL_DIR}/scripts/gate.py" local REPO --base main`으로 예상 등급과 "먼저 볼 곳"을 본다.
+1. 실제 PR 대상 브랜치를 확인하고 최신 ref를 가져온다. 아래 명령의 `main`은 예시이므로 실제 대상(예: `origin/master`)으로 바꾼다. `python "${CLAUDE_SKILL_DIR}/scripts/gate.py" local REPO --base main`으로 예상 등급과 "먼저 볼 곳"을 본다.
 2. `REVIEW.md`와 `git diff main...HEAD`를 읽고 **5단계(의도 → 필요성 → 설계 → 코드 → 테스트)**로 리뷰해 JSON을 쓴다. 방법과 형식은 [references/review-guide.md](references/review-guide.md). 리뷰 JSON은 저장소 밖(임시 폴더)에 둔다. 앞선 PR의 후속 수정이면 `follows`에 번호를, 경로로는 드러나지 않는 민감한 변경이면 `sensitive`에 한 줄을, 다음에도 지킬 규칙을 알게 됐으면 `lessons`에 적는다. `pr-body`가 이것을 본문의 표식 줄로 만든다.
 3. `막음` 지적이 있으면 4를 한 번 돌려 "보류"를 확인하고 사용자에게 보고한다. 고치는 방법이 하나뿐이고 사용자가 수정까지 맡겼으면 고치고 커밋한 뒤 2로 돌아간다. 고치는 데 사용자의 선택이 필요하거나(반올림 방식, 의도한 변경인지 등) 요청이 "리뷰"뿐이었으면 거기서 멈추고 정할 것을 묻는다. 고치지 않고 `resolved: true`로 바꾸지 않는다.
 4. `python "${CLAUDE_SKILL_DIR}/scripts/gate.py" preflight REPO --base main --review review.json`. 설정의 검사 명령을 실제로 돌리고 기록을 남긴다.
@@ -121,7 +123,9 @@ python "${CLAUDE_SKILL_DIR}/scripts/learn.py" learn --repo OWNER/REPO --git REPO
 - 이 세션에서 내가 쓴 코드라면, 내가 리뷰할 때 같은 곳을 놓친다. 그때 subagent를 쓸 수 있으면 2단계는 diff와 REVIEW.md만 준 새 에이전트에게 맡기고(내 결론은 주지 않는다), 돌아온 지적은 원문을 열어 확인한 뒤에 반영한다.
 - `--waive "이유"`는 사용자가 리뷰를 생략하라고 **직접 말했을 때만** 쓴다. 훅에 막혔다는 것은 이유가 아니다.
 - 이 기록은 작성자 쪽 확인이다. 독립 리뷰가 아니라는 점을 PR 본문이 스스로 밝힌다.
-- 완료: preflight의 "통과" 출력, 검사 명령의 exit 코드, 만든 PR 주소.
+- 최종 커밋에서 리뷰와 검사를 대조한다. 리뷰 JSON에 실제 검토한 `revision`(head/base SHA), 중요한 `contracts`(출처·소비자·검증), `verification_limits`(실패·생략·미실행·차단과 이유), 필요한 `integrations`(검증한 버전 조합·환경·결과)를 적는다. 기존 JSON과 호환되지만, 빠진 정보는 확인된 것으로 보지 않는다.
+- 리뷰나 수정으로 head/base가 바뀌면 영향받은 근거를 갱신하고 preflight와 PR 본문을 다시 만든다. 이미 올린 PR이면 최종 head와 대상 base, 실제 CI 결과·링크, 남은 검증과 연동 SHA를 기존 본문이나 최종 댓글에 갱신한다. 로컬 통과·분류 등급은 병합 준비나 CI 통과를 뜻하지 않는다. 필수 검사 실패·미실행은 기록만으로 면제되지 않는다.
+- 완료: preflight의 실제 결과와 검증한 SHA, 검사 결과(미검증 포함), 만든 PR 주소. 병합까지 맡았을 때만 현재 최종 head의 필수 검사와 병합 조건을 확인한다.
 
 ## E. 열린 PR 정리
 
