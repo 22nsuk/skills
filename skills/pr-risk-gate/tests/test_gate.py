@@ -191,9 +191,17 @@ class Tiers(unittest.TestCase):
         self.assertEqual(tier(code, cfg=cfg), "review")
         self.assertEqual(tier(code, file("tests/other.test.ts", additions=0, deletions=2), cfg=cfg), "review")
         self.assertEqual(tier(file("src/ui/button.tsx", additions=130), test, cfg=cfg), "review")
-        # 테스트 줄은 조건부 한도에 세지 않는다. 테스트를 충실히 쓴 PR이 먼저 떨어지면 안 된다. 전체 한도는 그대로다.
+        # 테스트 줄은 조건부 한도에 세지 않는다. 테스트를 충실히 쓴 PR이 먼저 떨어지면 안 된다.
+        # 전체 한도도 근거인 테스트 추가 줄은 빼고 센다. 지운 줄과 테스트 밖의 줄은 그대로 센다.
         self.assertEqual(tier(code, file("src/ui/button.test.tsx", additions=200), cfg=cfg), "auto")
-        self.assertEqual(tier(code, file("src/ui/button.test.tsx", additions=320), cfg=cfg), "review")
+        self.assertEqual(tier(code, file("src/ui/button.test.tsx", additions=320), cfg=cfg), "auto")
+        churn = gate.classify(pr(code, file("src/ui/button.test.tsx", additions=320, deletions=310)), cfg)
+        self.assertEqual(churn["tier"], "review")
+        self.assertIn("변경 314줄 (자동 한도 300줄, 조건부 통로의 테스트 추가 320줄은 빼고 셈)", churn["blockers"])
+        self.assertEqual(tier(file("README.md", additions=200), file("docs/b.md", additions=120)), "review")  # 통로 밖은 그대로
+        # 빼고 세는 것은 큰 변경 기준(large_lines) 안에서만. 테스트가 아무리 많아도 큰 변경은 사람이 먼저 본다.
+        huge = gate.classify(pr(code, file("src/ui/button.test.tsx", additions=597, deletions=0)), cfg)
+        self.assertEqual(huge["blockers"], ["변경 601줄 (큰 변경 600줄 넘음. 테스트 추가 줄을 빼고 세도 자동으로 보내지 않음)"])
         big = gate.classify(pr(file("src/ui/button.tsx", additions=130), test), cfg)
         self.assertIn("테스트를 뺀 코드 131줄 (조건부 한도 120줄)", big["blockers"][0])
         self.assertEqual(tier(code, test, file("src/api/client.ts"), cfg=cfg), "review")
@@ -201,6 +209,35 @@ class Tiers(unittest.TestCase):
         sloppy = file("src/ui/button.tsx", patch="@@ -1,0 +1,1 @@\n+// TODO: 나중에")
         self.assertEqual(tier(sloppy, test, cfg=cfg), "review")
         self.assertEqual(tier(file("src/cart.test.ts"), cfg=cfg), "review")
+
+    def test_docs_named_like_tests_are_not_tests(self):
+        # 테스트 목록을 설명하는 문서(KG_LOCAL_TESTS.md)를 고친 줄이 테스트 추가로 세어져 조건부 통로가 열릴 뻔했다.
+        for path in ("docs/KG_LOCAL_TESTS.md", "tests/README.md", "spec/guide.rst", "e2e/notes.mdx"):
+            self.assertFalse(gate.is_test(path), path)
+        cfg = gate.Config({"paths": {"safe_with_tests": ["src/ui/**"], "tests": ["docs/TESTING.md"]}})
+        self.assertFalse(gate.is_test("docs/TESTING.md", cfg))  # 설정에 적어도 문서는 테스트가 아니다
+        result = gate.classify(pr(file("src/ui/button.tsx"), file("docs/KG_LOCAL_TESTS.md")), cfg)
+        self.assertEqual(result["tier"], "review")
+        self.assertIn("조건부 허용의 조건을 못 채움: 테스트 추가 없음", result["blockers"])
+        self.assertIn("코드가 바뀌었는데 테스트 변경이 없음", result["attention"])
+
+    def test_new_test_file_counts_only_where_ci_finds_tests_by_name(self):
+        # 등록해야 도는 저장소에서는 새 테스트 파일을 더했다는 것이 그 테스트가 CI에서 돌았다는 근거가 못 된다.
+        lane = {"safe_with_tests": ["src/ui/**"]}
+        code = file("src/ui/button.tsx")
+        added = file("src/ui/button.test.tsx", status="added", deletions=0)
+        result = gate.classify(pr(code, added), gate.Config({"paths": lane}))
+        self.assertEqual(result["tier"], "review")
+        self.assertIn("밖이라 등록해야 돌아요. 근거로 세지 않음: `src/ui/button.test.tsx`", result["blockers"][0])
+        cfg = gate.Config({"paths": lane | {"discovered_tests": ["src/**/*.test.tsx"]}})
+        self.assertEqual(tier(code, added, cfg=cfg), "auto")
+        # 이미 있던 테스트 파일에 더한 줄은 어디에 있든 센다. 그 파일은 이미 돌고 있다. 옮긴 파일은 새 파일로 본다.
+        self.assertEqual(tier(code, file("e2e/button.spec.ts"), cfg=cfg), "auto")
+        self.assertEqual(tier(code, file("e2e/button.spec.ts", status="renamed", previous="e2e/old.spec.ts"), cfg=cfg), "review")
+        # 근거가 못 되는 새 테스트 줄은 전체 크기에서도 빼지 않는다.
+        big = gate.classify(pr(code, file("e2e/big.spec.ts", status="added", additions=320, deletions=0),
+                               file("src/ui/b.test.tsx")), cfg)
+        self.assertIn("변경 325줄 (자동 한도 300줄, 조건부 통로의 테스트 추가 3줄은 빼고 셈)", big["blockers"])
 
     def test_template_marks_are_the_ones_the_gate_reads(self):
         template = (KIT / "assets" / "pull_request_template.md").read_text(encoding="utf-8")
@@ -256,6 +293,60 @@ class Tiers(unittest.TestCase):
                                 "# TODO: 나중에", "raise NotImplementedError  # FIXME", "TODO(kim): 한도 확인"),
                          ["예외를 삼킬 수 있음"] * 3 + ["미완 표시"] * 3)
         self.assertEqual(labels("except:", "# TODO: x", name=".github/pr-risk-gate/gate.py"), [])
+
+    def test_skipped_test_note_is_for_test_frameworks_not_streams(self):
+        def labels(*lines):
+            patch = "@@ -1,0 +1,%d @@\n" % len(lines) + "\n".join("+" + line for line in lines)
+            return [note["label"] for note in gate.classify(pr(file("src/Reader.java", patch=patch)), CFG)["notes"]]
+        # Java 스트림과 입력의 skip(n)은 건너뛴 테스트가 아니다(운영 중인 저장소의 Java 코드에서 잘못 잡았다).
+        self.assertEqual(labels("lines.stream().skip(1).forEach(this::add);", "in.skip(header);", "iterator.skip(n);"), [])
+        self.assertEqual(labels("it.skip('x', () => {})", "describe.skip('y', fn)", "xit('z', fn)",
+                                't.Skip("later")', "@pytest.mark.skip(reason='x')", "@Ignore"), ["테스트를 건너뜀"] * 6)
+
+    def test_display_tests_that_skip_without_a_screen_are_noted(self):
+        # 화면 없는 CI에서는 건너뛰어 통과로 끝난다(Java 데스크톱 앱). 화면이 있는 작업에 등록됐는지는 사람이 본다.
+        def labels(*lines):
+            patch = "@@ -1,0 +1,%d @@\n" % len(lines) + "\n".join("+" + line for line in lines)
+            return [note["label"] for note in gate.classify(pr(file("src/test/java/a/ViewTest.java", patch=patch)), CFG)["notes"]]
+        self.assertEqual(labels("Assumptions.assumeFalse(GraphicsEnvironment.isHeadless());",
+                                'assumeTrue(!java.awt.GraphicsEnvironment.isHeadless(), "needs a display");',
+                                '@DisabledIfSystemProperty(named = "java.awt.headless", matches = "true")'),
+                         ["화면이 없으면 건너뜀"] * 3)
+        self.assertEqual(labels("if (GraphicsEnvironment.isHeadless()) { return null; }"), [])
+        cfg = gate.Config({"paths": {"safe_with_tests": ["src/main/java/**"],
+                                     "discovered_tests": ["src/test/java/**/*Test.java"]}})
+        view = file("src/test/java/a/ViewTest.java", status="added", deletions=0,
+                    patch="@@ -0,0 +1,1 @@\n+    Assumptions.assumeFalse(GraphicsEnvironment.isHeadless());")
+        result = gate.classify(pr(file("src/main/java/a/View.java"), view), cfg)
+        self.assertEqual(result["tier"], "review")
+        self.assertIn("조건부 허용의 조건을 못 채움: 먼저 볼 줄 1곳", result["blockers"])
+
+    def test_runner_files_listed_in_paths_tests_count_as_tests(self):
+        # C++ 포크의 PR: 테스트 실행기(runtests.cpp)를 고쳤는데 "테스트 변경이 없음"이라고 적었다. 낱말 규칙에 안 걸리는 이름이다.
+        files = (file("cpp/command/runtests.cpp", additions=40), file("cpp/runcmdtests.sh", additions=10),
+                 file("cpp/search/search.cpp"))
+        plain = gate.classify(pr(*files), CFG)
+        self.assertFalse(any(row["test"] for row in plain["files"]))
+        self.assertNotIn("코드가 바뀌었는데 테스트 변경이 없음", plain["attention"])
+        hint = next(item for item in plain["attention"] if "paths.tests" in item)
+        self.assertIn("이름에 test가 든 파일: `cpp/command/runtests.cpp`, `cpp/runcmdtests.sh`", hint)
+        cfg = gate.Config({"paths": {"tests": ["cpp/command/runtests.cpp", "cpp/runcmdtests.sh"]}})
+        listed = gate.classify(pr(*files), cfg)
+        self.assertEqual([row["test"] for row in listed["files"]], [True, True, False])
+        self.assertFalse(any("테스트" in item for item in listed["attention"]))
+        self.assertIn("| `cpp/command/runtests.cpp` | normal · 테스트 |", gate.render(listed))
+        # 이름에 test가 들었다고 테스트가 되지는 않는다. 조건부 통로를 넓히는 일이라 설정에 적은 것만 더한다.
+        self.assertFalse(gate.is_test("src/latest.py", cfg))
+        lane = {"safe_with_tests": ["cpp/search/**"]}
+        change = (file("cpp/search/search.cpp"), file("cpp/command/runtests.cpp"))
+        self.assertEqual(tier(*change, cfg=gate.Config({"paths": lane})), "review")
+        self.assertEqual(tier(*change, cfg=gate.Config({"paths": lane | {"tests": ["cpp/command/runtests.cpp"]}})), "auto")
+
+    def test_shrinking_tests_names_the_files(self):
+        # 건너뛰기 목록이 줄어든 PR에 "테스트가 줄었다"고만 적어 무엇을 볼지 몰랐다. 어느 파일인지 적는다.
+        result = gate.classify(pr(file("tests/test_cart.py", additions=2, deletions=30),
+                                  file("tests/test_ui.py", additions=5, deletions=1)), CFG)
+        self.assertIn("테스트로 보는 파일에서 줄이 줄어듦 (-31 / +7줄): `tests/test_cart.py` (-30 / +2)", result["blockers"])
 
 
 class Settings(unittest.TestCase):
@@ -402,6 +493,25 @@ class Local(unittest.TestCase):
         self.assertIn("**조건부 허용 통로 안에서 열어 볼 파일: 1개**", text)
         self.assertIn("| `src/run.py` | 프로세스 실행 1곳 |", text)
         self.assertNotIn("test_run.py` | 프로세스", text)
+        # 통로가 있으면 새 테스트 파일을 근거로 세는 범위(discovered_tests)를 보여 준다. 비어 있으면 새 테스트 파일은 근거가 못 된다.
+        self.assertIn("**새 테스트 파일을 조건부 통로의 근거로 세는 곳(`paths.discovered_tests`): 테스트 파일 1개 중 0개**", text)
+        self.assertIn("밖에 있는 테스트 파일 예: `src/test_run.py`", text)
+        lane.write_text('version = 1\n[paths]\nsafe_with_tests = ["src/**/*.py"]\ndiscovered_tests = ["src/test_*.py"]\n',
+                        encoding="utf-8")
+        text = out(gate.main, ["paths", str(self.repo.root), "--config", str(lane)])[1]
+        self.assertIn("테스트 파일 1개 중 1개**", text)
+        self.assertNotIn("밖에 있는 테스트 파일", text)
+        # 이름에 test가 들었지만 테스트로 세지 않는 코드를 짚는다. paths.tests에 적으면 빠진다. 문서는 짚지 않는다.
+        self.repo.write("cpp/runtests.cpp", "int main() {}\n")
+        self.repo.write("src/latest.json", "{}\n")
+        self.repo.write("docs/TESTING.rst", "테스트 목록\n")
+        self.repo.commit("실행기")
+        text = out(gate.main, ["paths", str(self.repo.root)])[1]
+        self.assertIn("**이름에 test가 들었지만 테스트로 보지 않는 파일: 1개**", text)
+        self.assertIn("- `cpp/runtests.cpp`", text)
+        listed = Path(self.tmp.name) / "tests.toml"
+        listed.write_text('version = 1\n[paths]\ntests = ["cpp/runtests.cpp"]\n', encoding="utf-8")
+        self.assertNotIn("테스트로 보지 않는 파일", out(gate.main, ["paths", str(self.repo.root), "--config", str(listed)])[1])
         with contextlib.redirect_stderr(io.StringIO()) as err:
             code, _ = out(gate.main, ["local", str(self.repo.root), "--base", "main"])
         self.assertEqual(code, 1)
@@ -436,6 +546,8 @@ class Local(unittest.TestCase):
         body = out(gate.main, ["pr-body", str(self.repo.root)])[1]
         for expected in (*revision.values(), "consumer contract", "GPU not run", "engine abc / client def", "--skip-checks"):
             self.assertIn(expected, body)
+        self.assertIn("| 설정 검사 명령 | 미실행: 명시적으로 건너뜀 (--skip-checks) |", body)
+        self.assertNotIn("SHA는 제공되지 않아", body)
         self.assertEqual(self.repo.hook("gh pr create").returncode, 0)
         self.repo.git("checkout", "-q", "main")
         self.repo.write("README.md", "# changed base\n")
@@ -446,6 +558,26 @@ class Local(unittest.TestCase):
             self.assertEqual(out(gate.main, ["pr-body", str(self.repo.root)])[0], 1)
         self.assertEqual(out(gate.main, args)[0], 1)  # old revision cannot be reused
         self.assertEqual(self.repo.hook("gh pr create").returncode, 2)
+
+    def test_pr_body_records_what_ran_on_which_commit_and_what_is_left(self):
+        # 로컬 통과, PR head의 CI, 병합 후 CI는 서로 다른 검증이다. 본문이 그 구분을 남겨야 다음 사람이 빈 검사부터 잇는다.
+        self.branch()
+        config = Path(self.tmp.name) / "checks.toml"
+        config.write_text('version = 1\n[checks]\ncommands = ["exit 0"]\n', encoding="utf-8")
+        args = ["preflight", str(self.repo.root), "--base", "main", "--review", str(self.review), "--config", str(config)]
+        code, text = out(gate.main, args)
+        self.assertEqual(code, 0, text)
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        body = out(gate.main, ["pr-body", str(self.repo.root)])[1]
+        self.assertIn("## 검증 기록\n\n| 검증한 커밋·패키지 | 실제로 실행한 검사 | 결과(통과·실패·미실행) |", body)
+        self.assertIn(f"| `{head}` 로컬 (base `main` `", body)
+        self.assertIn("| `exit 0` | 통과 |", body)
+        self.assertIn(f"| `{head}` PR head | CI | 미실행: PR을 올린 뒤 확인 |", body)
+        self.assertIn("- 남은 확인:\n  - 이 head의 PR CI, 병합 후 커밋의 CI.", body)
+        self.assertIn("SHA는 제공되지 않아", body)
+        # 검사 명령이 없으면 없다고 적는다. 빈칸은 통과로 읽힌다.
+        self.assertEqual(out(gate.main, args[:-2])[0], 0)
+        self.assertIn("| 설정 검사 명령 | 미실행: 설정에 없음 (checks.commands) |", out(gate.main, ["pr-body", str(self.repo.root)])[1])
 
     def test_failed_retry_invalidates_old_pass(self):
         self.branch()
@@ -472,14 +604,20 @@ class FakeGitHub:
 
     def __init__(self, pulls, checks=None):
         self.pulls = {item["number"]: item for item in pulls}
+        # 커밋별 CI: 결론("success", "failure"), "pending"(아직 도는 중), "none"(체크 없음). 기본은 success.
         self.checks = checks or {}
+        self.runs, self.reviews, self.before = {}, {}, []  # 커밋별 Actions 실행 / PR별 리뷰 / (경로 조각, 할 일)
         self.comments, self.calls, self.repo_labels, self.graphql_error = [], [], [], None
-        self.read_only = False
+        self.read_only, self.merge_error, self.merged = False, None, []
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
+        for fragment, action in list(self.before):  # 이 호출 직전에 누군가 PR을 바꾼 상황을 흉내 낸다
+            if fragment in endpoint:
+                self.before.remove((fragment, action))
+                action()
         if self.read_only and method != "GET":
             raise gate.GateError("gh 실패 (exit 1): gh: Resource not accessible by integration (HTTP 403)")
         number = int(match.group(1)) if (match := re.search(r"/(?:pulls|issues)/(\d+)", endpoint)) else None
@@ -490,11 +628,24 @@ class FakeGitHub:
                 return self.pulls[number].get("_commits", [])
             if "pulls/comments" in endpoint:
                 return self.review_comments
-            if "/comments" in endpoint:
-                return self.comments
-            if "/check-runs" in endpoint:
+            if "/comments" in endpoint:  # 게이트가 단 코멘트는 그 PR에서만 보인다
+                return [item for item in self.comments if item.get("issue", number) == number]
+            if "/reviews" in endpoint:
+                return self.reviews.get(number, [])
+            if "/actions/runs?head_sha=" in endpoint:
+                return self.runs.get(endpoint.split("head_sha=")[1].split("&")[0], [])
+            if re.search(r"/commits/\w+/pulls", endpoint):
                 sha = endpoint.split("/commits/")[1].split("/")[0]
-                return [{"name": "ci", "status": "completed", "conclusion": self.checks.get(sha, "success")}]
+                return [item for item in self.pulls.values() if item["head"]["sha"] == sha]
+            if "/check-runs" in endpoint:
+                state = self.checks.get(endpoint.split("/commits/")[1].split("/")[0], "success")
+                if isinstance(state, list):
+                    return state
+                if state == "none":
+                    return []
+                if state == "pending":
+                    return [{"name": "ci", "status": "in_progress", "conclusion": None}]
+                return [{"name": "ci", "status": "completed", "conclusion": state}]
             if endpoint.endswith("/status"):
                 return {"total_count": 0, "state": "pending"}
             if "/labels" in endpoint:
@@ -514,13 +665,22 @@ class FakeGitHub:
             self.pulls[number]["labels"] += [{"name": name} for name in data["labels"]]
         elif method == "DELETE":
             gone = endpoint.rsplit("/", 1)[1].replace("%3A", ":")
+            if gone not in [item["name"] for item in self.pulls[number]["labels"]]:
+                raise gate.GateError("gh 실패 (exit 1): gh: Label does not exist (HTTP 404)")
             self.pulls[number]["labels"] = [item for item in self.pulls[number]["labels"] if item["name"] != gone]
         elif method == "POST" and endpoint.endswith("/comments"):
-            self.comments.append({"id": len(self.comments) + 1, "user": {"login": gate.BOT}, "body": data["body"]})
+            self.comments.append({"id": len(self.comments) + 1, "issue": number, "user": {"login": gate.BOT},
+                                  "body": data["body"]})
         elif method == "PATCH":
-            self.comments[0]["body"] = data["body"]
+            comment_id = int(endpoint.rsplit("/", 1)[1])
+            next(item for item in self.comments if item["id"] == comment_id)["body"] = data["body"]
         elif method == "PUT":
+            if self.merge_error:
+                raise gate.GateError(self.merge_error)
+            if data["sha"] != self.pulls[number]["head"]["sha"]:  # GitHub도 head가 다르면 거절한다
+                raise gate.GateError("gh 실패 (exit 1): gh: Head branch was modified. Review and try the merge again. (HTTP 409)")
             self.pulls[number]["state"] = "closed"
+            self.merged.append((number, data["sha"], data["merge_method"]))
             return {"merged": True}
         return None
 
@@ -532,12 +692,28 @@ class FakeGitHub:
     def did(self, method, fragment=""):
         return [call for call in self.calls if call[0] == method and fragment in call[1]]
 
+    def comment(self, number):
+        return next(item["body"] for item in self.comments if item.get("issue") == number)
+
+
+def sha(number):
+    return f"{number:040x}"
+
+
+def headed(number, files, **extra):
+    """merge 명령이 받는 40자리 head SHA를 단 PR."""
+    return raw_pr(number, files, **({"head": {"sha": sha(number), "repo": {"full_name": "o/r"}}} | extra))
+
+
+ENFORCE = gate.Config({"mode": "enforce"})
+
 
 def raw_pr(number, files, **extra):
     base = {"number": number, "title": f"PR {number}", "body": "", "state": "open", "draft": False,
             "user": {"login": "me"}, "author_association": "OWNER", "labels": [], "node_id": f"PR_{number}",
             "head": {"sha": f"head{number}", "repo": {"full_name": "o/r"}},
-            "base": {"sha": "base", "ref": "main", "repo": {"full_name": "o/r"}}, "changed_files": len(files),
+            "base": {"sha": "base", "ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
+            "changed_files": len(files),
             "auto_merge": None, "updated_at": "2026-12-01T00:00:00Z", "merged_at": None,
             "_files": [{"filename": name, "status": "modified", "additions": 2, "deletions": 1, "patch": ""} for name in files]}
     return base | extra
@@ -570,32 +746,174 @@ class GitHubSide(unittest.TestCase):
         self.assertEqual(len(fake.comments), 1)
         self.assertFalse(fake.did("PATCH"))
 
-    def test_enforce_turns_auto_merge_on_only_for_auto_and_off_when_tier_rises(self):
-        enforce = gate.Config({"mode": "enforce"})
-        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"]), raw_pr(2, ["src/cart.py"]),
-                                    raw_pr(3, ["src/auth/x.py"], auto_merge={"enabled_by": {"login": gate.BOT}}),
-                                    raw_pr(4, ["src/cart.py"], auto_merge={"enabled_by": {"login": "a-human"}})]))
-        for number in (1, 2, 3, 4):
-            out(gate.run_ci, "o/r", number, f"head{number}", enforce, post=True)
-        self.assertEqual(fake.did("GRAPHQL"), [("GRAPHQL", "enable"), ("GRAPHQL", "disable")])
-        self.assertFalse(fake.did("PUT"))
-        self.assertEqual([item["name"] for item in fake.pulls[3]["labels"]], ["gate:critical"])
+    def test_ci_labels_and_comments_but_never_merges(self):
+        # 분류 워크플로는 enforce여도 머지하지 않는다. auto PR의 코멘트에는 병합 워크플로가 이어받는다고 적는다.
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"]), raw_pr(2, ["src/cart.py"]), raw_pr(3, ["src/auth/x.py"])]))
+        for number in (1, 2, 3):
+            out(gate.run_ci, "o/r", number, f"head{number}", ENFORCE, post=True)
+        self.assertFalse(fake.did("GRAPHQL") or fake.did("PUT"))
+        self.assertEqual([[item["name"] for item in fake.pulls[n]["labels"]] for n in (1, 2, 3)],
+                         [["gate:auto"], ["gate:review"], ["gate:critical"]])
+        self.assertIn(gate.MERGE_PENDING, fake.comment(1))
+        self.assertNotIn("자동 머지:", fake.comment(2) + fake.comment(3))
+        out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)  # observe면 머지 이야기를 하지 않는다
+        self.assertNotIn("자동 머지:", fake.comment(1))
 
-    def test_refused_auto_merge_is_reported_and_nothing_is_merged(self):
+    def test_ci_classifies_with_the_labels_read_right_before_writing(self):
+        # 파일을 받는 사이 사람이 보류 라벨을 붙였다. 쓰기 직전의 라벨로 분류해야 auto라고 적지 않는다.
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
-        fake.graphql_error = "gh 실패 (exit 1): Pull request is in clean status"
-        out(gate.run_ci, "o/r", 1, "head1", gate.Config({"mode": "enforce"}), post=True)
-        self.assertIn("켜지 못함", fake.comments[0]["body"])
-        self.assertFalse(fake.did("PUT"))
+        fake.before.append(("/files", lambda: fake.pulls[1]["labels"].append({"name": "gate:hold"})))
+        result, _ = out(gate.run_ci, "o/r", 1, "head1", ENFORCE, post=True)
+        self.assertEqual(result["tier"], "critical")
+        self.assertIn("gate:critical", [item["name"] for item in fake.pulls[1]["labels"]])
+        self.assertNotIn(gate.MERGE_PENDING, fake.comment(1))
 
-    def test_pull_request_event_labels_but_never_turns_merging_on(self):
-        # pull_request로 돌면 워크플로 파일이 PR 쪽 사본이다. enforce여도 라벨과 코멘트까지만 한다.
+    def test_merge_waits_for_ci_then_merges_the_commit_it_classified(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])], checks={sha(1): "pending"}))
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertFalse(fake.merged)
+        self.assertIn("CI를 기다려요", fake.comment(1))
+        self.assertEqual([item["name"] for item in fake.pulls[1]["labels"]], ["gate:auto"])
+        fake.checks[sha(1)] = "success"
+        _, printed = out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertEqual(fake.merged, [(1, sha(1), "squash")])
+        self.assertIn("CI가 모두 통과해서 머지했어요", fake.comment(1))
+        self.assertIn("머지함", printed)
+        # 머지된 뒤에 늦게 끝난 CI가 깨워도 할 일이 없다.
+        self.assertIn("열린 PR이 없음", out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)[1])
+        self.assertEqual(len(fake.merged), 1)
+
+    def test_merge_leaves_review_critical_and_observe_alone(self):
+        fake = self.use(FakeGitHub([headed(1, ["src/cart.py"]), headed(2, ["src/auth/x.py"]), headed(3, ["README.md"])]))
+        for number in (1, 2):
+            out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)
+        out(gate.run_merge, "o/r", sha(3), CFG, post=True)
+        self.assertFalse(fake.merged)
+        self.assertEqual([[item["name"] for item in fake.pulls[n]["labels"]] for n in (1, 2, 3)],
+                         [["gate:review"], ["gate:critical"], ["gate:auto"]])
+        self.assertNotIn("자동 머지:", fake.comment(1) + fake.comment(2) + fake.comment(3))
+        self.assertFalse(fake.did("GET", "/actions/runs"))  # auto가 아니거나 observe면 CI를 볼 일도 없다
+
+    def test_merge_needs_every_check_to_pass_and_no_change_request(self):
+        fake = self.use(FakeGitHub([headed(n, ["README.md"]) for n in (1, 2, 3, 4)],
+                                   checks={sha(1): "failure", sha(2): "none"}))
+        # 체크는 모두 통과했지만 아직 체크가 붙지 않은 워크플로가 있다. 그것도 기다린다.
+        fake.runs[sha(3)] = [{"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"},
+                             {"path": ".github/workflows/slow.yml", "status": "queued", "conclusion": None}]
+        fake.reviews[4] = [{"user": {"login": "kim"}, "state": "CHANGES_REQUESTED"},
+                           {"user": {"login": "lee"}, "state": "COMMENTED"}]
+        for number in (1, 2, 3, 4):
+            out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)
+        self.assertFalse(fake.merged)
+        self.assertIn("CI가 실패해서", fake.comment(1))
+        self.assertIn("통과한 CI가 없어서", fake.comment(2))
+        self.assertIn("CI를 기다려요", fake.comment(3))
+        self.assertIn("변경 요청 리뷰", fake.comment(4))
+        # 같은 사람이 나중에 승인하면 변경 요청은 풀린다.
+        fake.reviews[4].append({"user": {"login": "kim"}, "state": "APPROVED"})
+        out(gate.run_merge, "o/r", sha(4), ENFORCE, post=True)
+        self.assertEqual(fake.merged, [(4, sha(4), "squash")])
+
+    def test_ci_status_does_not_count_the_gate_itself(self):
+        fake = self.use(FakeGitHub([]))
+        fake.runs["s"] = [{"path": ".github/workflows/pr-risk-gate.yml", "status": "in_progress", "conclusion": None},
+                          {"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}]
+        self.assertEqual(gate.ci_status("o/r", "s"), "passed")
+        fake.runs["s"].append({"path": ".github/workflows/lint.yml", "status": "completed", "conclusion": "cancelled"})
+        self.assertEqual(gate.ci_status("o/r", "s"), "failed")
+        fake.checks["t"] = [{"name": "pr-risk-gate", "status": "completed", "conclusion": "failure"},
+                            {"name": "build", "status": "completed", "conclusion": "success"}]
+        self.assertEqual(gate.ci_status("o/r", "t"), "passed")
+
+    def test_ci_status_counts_only_the_newest_run_of_a_workflow(self):
+        # PR을 닫았다 다시 열어 CI가 다시 돌았다. 동시 실행 설정이 앞 실행을 취소했다. 마지막 실행이 통과했으면 통과다.
+        fake = self.use(FakeGitHub([]))
+        run = {"path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed"}
+        fake.runs["s"] = [run | {"id": 9, "conclusion": "success"}, run | {"id": 7, "conclusion": "cancelled"}]
+        self.assertEqual(gate.ci_status("o/r", "s"), "passed")
+        # 순서가 아니라 번호로 고른다. 더 새 실행이 실패했으면 실패다.
+        fake.runs["s"] = [run | {"id": 7, "conclusion": "success"}, run | {"id": 9, "conclusion": "failure"}]
+        self.assertEqual(gate.ci_status("o/r", "s"), "failed")
+        # 다른 이벤트로 돈 같은 워크플로는 따로 센다.
+        fake.runs["s"] = [run | {"id": 9, "conclusion": "success"},
+                          run | {"id": 8, "event": "push", "conclusion": "failure"}]
+        self.assertEqual(gate.ci_status("o/r", "s"), "failed")
+
+    def test_merge_rechecks_the_pr_right_before_merging(self):
+        # CI를 보는 사이 사람이 보류 라벨을 붙였다. 머지 직전에 다시 분류해서 멈춘다.
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+        fake.before.append(("/actions/runs", lambda: fake.pulls[1]["labels"].append({"name": "gate:hold"})))
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertFalse(fake.merged)
+        self.assertEqual([item["name"] for item in fake.pulls[1]["labels"]], ["gate:hold", "gate:critical"])
+        self.assertIn("`critical`", fake.comment(1))
+        # 그 사이 새 커밋이 올라왔다면 이 실행은 손을 뗀다. 새 커밋은 그 커밋의 실행이 다시 분류한다.
+        moved = self.use(FakeGitHub([headed(2, ["README.md"])]))
+        moved.before.append(("/reviews", lambda: moved.pulls[2]["head"].update(sha="f" * 40)))
+        self.assertEqual(out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)[0], [None])
+        self.assertFalse(moved.merged or moved.comments)
+
+    def test_merge_skips_prs_it_must_not_touch(self):
+        fake = self.use(FakeGitHub([
+            headed(1, ["README.md"], draft=True),
+            headed(2, ["README.md"], head={"sha": sha(2), "repo": {"full_name": "someone/r"}}),
+            headed(3, ["README.md"], base={"sha": "base", "ref": "develop",
+                                           "repo": {"full_name": "o/r", "default_branch": "main"}}),
+            headed(4, ["README.md"]),
+        ]))
+        for number in (1, 2, 3):
+            self.assertEqual(out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)[0], [None])
+        # 병합 워크플로가 받은 커밋이 이미 head가 아니면 그 PR을 머지하지 않는다.
+        self.assertIsNone(out(gate.merge_pr, "o/r", 4, "e" * 40, ENFORCE, post=True)[0])
+        self.assertFalse(fake.merged or fake.comments or fake.did("POST"))
+
+    def test_merge_reports_a_refused_merge_and_turns_off_old_auto_merge(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"], auto_merge={"enabled_by": {"login": gate.BOT}}),
+                                    headed(2, ["src/cart.py"], auto_merge={"enabled_by": {"login": "a-human"}})]))
+        fake.merge_error = "gh 실패 (exit 1): gh: Pull Request is not mergeable (HTTP 405)"
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
+        self.assertEqual(fake.did("GRAPHQL"), [("GRAPHQL", "disable")])  # 사람이 켠 자동 머지는 그대로 둔다
+        self.assertIn("예전 판이 켠 GitHub 자동 머지를 껐어요", fake.comment(1))
+        self.assertIn("머지하지 못했어요. (gh 실패 (exit 1): gh: Pull Request is not mergeable (HTTP 405))", fake.comment(1))
+        self.assertEqual(fake.pulls[1]["state"], "open")
+
+    def test_merge_refuses_untrusted_runs_and_bad_input(self):
+        # pull_request로 돌면 워크플로 파일이 PR 쪽 사본이다. 거기서는 분류만 하고 merge 명령은 거절한다.
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
         with mock.patch.object(gate, "UNTRUSTED_EVENT", True):
-            out(gate.run_ci, "o/r", 1, "head1", gate.Config({"mode": "enforce"}), post=True)
-        self.assertFalse(fake.did("GRAPHQL") or fake.did("PUT"))
+            out(gate.run_ci, "o/r", 1, "head1", ENFORCE, post=True)
+            with self.assertRaises(gate.GateError):
+                gate.run_merge("o/r", sha(1), ENFORCE, post=True)
         self.assertEqual([item["name"] for item in fake.pulls[1]["labels"]], ["gate:auto"])
-        self.assertIn("켜지 않음", fake.comments[0]["body"])
+        for repo, head in (("o/r", "head1"), ("o/r", "A" * 40), ("o/r/../x", sha(1))):
+            with self.assertRaises(gate.GateError):
+                gate.run_merge(repo, head, ENFORCE, post=True)
+        self.assertFalse(fake.did("GRAPHQL") or fake.did("PUT") or fake.did("GET", "/commits/"))
+
+    def test_merge_command_reads_the_fetched_config_and_stops_without_it(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "gate.py").write_bytes(GATE.read_bytes())
+            with mock.patch.object(gate, "__file__", str(Path(tmp) / "gate.py")), \
+                    mock.patch.dict(gate.os.environ, {"PR_GATE_REF": "53f0f61f0a1b2c3d"}):
+                # 워크플로가 설정을 받지 못했다. 기본값(observe, 기본 경로 규칙)으로 분류하지 않고 멈춘다.
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    codes = [gate.main(["ci", "o/r", "1", "--head", sha(1), "--post"]),
+                             gate.main(["merge", "o/r", "--head", sha(1), "--post"])]
+                self.assertEqual(codes, [1, 1])
+                self.assertIn("config.toml이 없어요", err.getvalue())
+                self.assertFalse(fake.did("POST"))
+                (Path(tmp) / "config.toml").write_text('version = 1\nmode = "enforce"\n[merge]\nmethod = "merge"\n',
+                                                       encoding="utf-8")
+                self.assertEqual(out(gate.main, ["merge", "o/r", "--head", sha(1), "--post"])[0], 0)
+        self.assertEqual(fake.merged, [(1, sha(1), "merge")])
+        self.assertIn("설정 .github/pr-risk-gate/config.toml@53f0f61 ·", fake.comment(1))
+
+    def test_label_someone_already_removed_is_not_an_error(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])]))
+        gate.set_labels("o/r", 1, "auto", ["gate:review"])  # 다른 실행이 방금 뗀 라벨
+        self.assertEqual([item["name"] for item in fake.pulls[1]["labels"]], ["gate:auto"])
 
     def test_read_only_token_writes_the_run_summary_instead_of_failing(self):
         # 포크에서 온 PR을 pull_request로 받으면 토큰이 읽기 전용이다.
@@ -640,13 +958,19 @@ class GitHubSide(unittest.TestCase):
 
     def test_sweep_merges_only_auto_with_passed_ci(self):
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"]), raw_pr(2, ["docs/a.md"]), raw_pr(3, ["src/cart.py"]),
-                                    raw_pr(4, ["README.md"], draft=True)], checks={"head2": "failure"}))
+                                    raw_pr(4, ["README.md"], draft=True),
+                                    raw_pr(5, ["README.md"], base={"sha": "base", "ref": "release",
+                                                                   "repo": {"full_name": "o/r", "default_branch": "main"}}),
+                                    raw_pr(6, ["README.md"])], checks={"head2": "failure"}))
+        fake.reviews[6] = [{"user": {"login": "kim"}, "state": "CHANGES_REQUESTED"}]
         _, listing = out(gate.sweep, "o/r", CFG, merge=False)
         self.assertFalse(fake.did("PUT"))
         self.assertIn("머지 가능", listing)
         _, text = out(gate.sweep, "o/r", CFG, merge=True)
         self.assertEqual([call[1] for call in fake.did("PUT")], ["repos/o/r/pulls/1/merge"])
         self.assertIn("CI failed", text)
+        self.assertIn("| #5 PR 5 | 🟢 auto | passed | 모든 파일이 허용 목록 안이고 크기 한도 안 | 기본 브랜치로 가는 PR이 아님 |", text)
+        self.assertIn("변경 요청 있음 |", text)
 
     def test_audit_counts_reverts_and_quick_fixes(self):
         def merged(number, files, day, **extra):
@@ -927,24 +1251,71 @@ class Install(unittest.TestCase):
             self.assertIn("auto_max_lines = 50", config.read_text(encoding="utf-8"))
             self.assertEqual(len(json.loads((repo.root / ".claude/settings.local.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]), 1)
 
-            # 원격이 없어 공개 범위를 모르면 어디서나 도는 pull_request로 깔린다. 그 상태로는 자동 머지를 켤 수 없다.
-            self.assertIn("contents: read", workflow.read_text(encoding="utf-8"))
+            # 원격이 없어 공개 범위를 모르면 어디서나 도는 pull_request로 깔린다. 그 상태로도 자동 머지를 켤 수 있다.
+            # 머지는 기본 브랜치의 파일로 도는 병합 워크플로가 하고, 분류 워크플로의 권한은 그대로 읽기다.
             self.assertIn(EVENT_LINE.format("pull_request"), workflow.read_text(encoding="utf-8"))
-            refused = self.run_install(repo.root, "--enforce", "on", "--apply")
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("pull_request_target", refused.stderr)
-            self.assertEqual(gate.load_config(config).mode, "observe")
+            repo.write(".github/workflows/ci.yml", "name: CI\non: [push, pull_request]\njobs: {}\n")
+            repo.write(".github/workflows/nightly.yml", "name: Nightly\non:\n  schedule:\n    - cron: '0 0 * * *'\njobs: {}\n")
+            merge = repo.root / ".github/workflows/pr-risk-gate-merge.yml"
+            self.assertIn("WRITE  .github/workflows/pr-risk-gate-merge.yml", self.run_install(repo.root, "--enforce", "on").stdout)
+            self.assertFalse(merge.exists())
+            enforce = self.run_install(repo.root, "--enforce", "on", "--apply")
+            self.assertEqual(enforce.returncode, 0, enforce.stderr)
+            self.assertEqual(gate.load_config(config).mode, "enforce")
+            self.assertIn('    workflows: ["CI", "PR Risk Gate"]\n', merge.read_text(encoding="utf-8"))  # 예약 실행만 하는 것은 빼고
+            self.assertIn("  contents: read\n", workflow.read_text(encoding="utf-8"))
+            self.assertNotIn("contents: write", workflow.read_text(encoding="utf-8"))
+            # 분류 워크플로는 머지하지 않으니, enforce여도 이벤트를 바꿀 수 있다.
             self.assertIn("pull_request → pull_request_target",
                           self.run_install(repo.root, "--event", "pull_request_target", "--apply").stdout)
-            self.assertIn(EVENT_LINE.format("pull_request_target"), workflow.read_text(encoding="utf-8"))
-            self.assertEqual(self.run_install(repo.root, "--enforce", "on", "--apply").returncode, 0)
-            self.assertIn("contents: write", workflow.read_text(encoding="utf-8"))
-            self.assertEqual(gate.load_config(config).mode, "enforce")
-            self.assertNotEqual(self.run_install(repo.root, "--event", "pull_request", "--apply").returncode, 0)
-            self.assertIn(EVENT_LINE.format("pull_request_target"), workflow.read_text(encoding="utf-8"))
-            self.assertIn("KEEP   .github/workflows/pr-risk-gate.yml", self.run_install(repo.root, "--apply").stdout)
-            self.run_install(repo.root, "--enforce", "off", "--apply")
+            self.assertIn("pull_request_target → pull_request", self.run_install(repo.root, "--event", "pull_request", "--apply").stdout)
+            rerun = self.run_install(repo.root, "--apply").stdout
+            self.assertIn("KEEP   .github/workflows/pr-risk-gate.yml", rerun)
+            self.assertIn("KEEP   .github/workflows/pr-risk-gate-merge.yml", rerun)
+            # CI 워크플로가 늘면 깨울 목록도 다시 만든다.
+            repo.write(".github/workflows/lint.yaml", "name: 'Lint'  # 빠른 검사\non:\n  pull_request:\njobs: {}\n")
+            self.assertIn("DIFFER .github/workflows/pr-risk-gate-merge.yml", self.run_install(repo.root, "--apply").stdout)
+            self.assertIn("UPDATE .github/workflows/pr-risk-gate-merge.yml", self.run_install(repo.root, "--apply", "--update").stdout)
+            self.assertIn('    workflows: ["CI", "Lint", "PR Risk Gate"]\n', merge.read_text(encoding="utf-8"))
+            off = self.run_install(repo.root, "--enforce", "off", "--apply")
+            self.assertIn("DELETE .github/workflows/pr-risk-gate-merge.yml", off.stdout)
+            self.assertFalse(merge.exists())
             self.assertEqual(gate.load_config(config).mode, "observe")
+
+    def test_update_adds_the_merge_workflow_to_a_repo_already_in_enforce(self):
+        # 1.6까지의 enforce는 병합 워크플로 없이 GitHub의 auto-merge를 켰다. 그대로 올리면 코멘트는 머지한다는데 아무것도 머지되지 않는다.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            self.assertEqual(self.run_install(repo.root, "--apply", "--hook", "off").returncode, 0)
+            config = repo.root / ".github/pr-risk-gate/config.toml"
+            config.write_text(config.read_text(encoding="utf-8").replace('mode = "observe"', 'mode = "enforce"'), encoding="utf-8")
+            merge = repo.root / ".github/workflows/pr-risk-gate-merge.yml"
+            self.assertIn("MISSING .github/workflows/pr-risk-gate-merge.yml",
+                          self.run_install(repo.root, "--apply", "--hook", "off").stdout)
+            self.assertFalse(merge.exists())
+            self.assertIn("WRITE  .github/workflows/pr-risk-gate-merge.yml",
+                          self.run_install(repo.root, "--apply", "--update", "--hook", "off").stdout)
+            self.assertIn('    workflows: ["PR Risk Gate"]\n', merge.read_text(encoding="utf-8"))
+            # observe인 저장소에는 --update가 병합 워크플로를 더하지 않는다.
+            config.write_text(config.read_text(encoding="utf-8").replace('mode = "enforce"', 'mode = "observe"'), encoding="utf-8")
+            merge.unlink()
+            self.assertNotIn("pr-risk-gate-merge", self.run_install(repo.root, "--apply", "--update", "--hook", "off").stdout)
+            self.assertFalse(merge.exists())
+
+    def test_enforce_points_out_a_merge_method_that_differs_from_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            for name in ("a", "b"):  # 평소 병합 커밋으로 머지하는 저장소
+                repo.git("checkout", "-q", "-b", name)
+                repo.write(f"docs/{name}.md", name)
+                repo.commit(name)
+                repo.git("checkout", "-q", "main")
+                repo.git("merge", "-q", "--no-ff", "-m", f"Merge {name}", name)
+            self.assertEqual(self.run_install(repo.root, "--apply", "--hook", "off").returncode, 0)
+            self.assertIn('merge.method는 "squash"', self.run_install(repo.root, "--enforce", "on").stdout)
+            config = repo.root / ".github/pr-risk-gate/config.toml"
+            config.write_text(config.read_text(encoding="utf-8").replace('method = "squash"', 'method = "merge"'), encoding="utf-8")
+            self.assertNotIn("merge.method", self.run_install(repo.root, "--enforce", "on").stdout)
 
     def test_existing_files_are_respected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -980,6 +1351,28 @@ class Install(unittest.TestCase):
         self.assertLess(text.index('if ! problem="$(fetch gate.py 2>&1)"; then'), missing)
         self.assertLess(missing, text.index("exit 0 ;;"))
         self.assertLess(text.index("exit 0 ;;"), text.index('*) echo "$problem" >&2; exit 1 ;;'))
+        # 설정을 못 받으면 기본값으로 분류하지 않고 실패한다.
+        self.assertIn('fetch config.toml || { echo "::error::', text)
+        self.assertNotIn("기본값으로 분류해요", text)
+
+    def test_merge_workflow_runs_only_default_branch_code(self):
+        text = (KIT / "assets" / "merge-workflow.yml").read_text(encoding="utf-8")
+        self.assertIn("  workflow_run:\n", text)  # PR이 고친 사본이 아니라 기본 브랜치의 이 파일로 돈다
+        self.assertIn("    workflows: [PR Risk Gate]\n", text)  # install.py가 저장소의 워크플로 목록으로 바꾸는 줄
+        self.assertNotIn("pull_request:", text)
+        self.assertNotIn("pull_request_target", text)
+        self.assertIsNone(re.search(r"^\s*(?:-\s*)?uses:", text, re.MULTILINE))  # 체크아웃도, 외부 액션도 없다
+        self.assertNotIn("secrets.", text)
+        self.assertIn('commits/$DEFAULT_BRANCH" --jq .sha', text)
+        self.assertIn("?ref=$sha", text)
+        self.assertIn('python3 -I "$dir/gate.py" merge "$GITHUB_REPOSITORY" --head "$HEAD_SHA" --post', text)
+        self.assertNotIn("${{", text.split("run: |", 1)[1])  # 이벤트 값은 env로만 넘긴다
+        self.assertEqual([line.strip() for line in text.splitlines() if "head_branch" in line],
+                         ["if: github.event.workflow_run.head_branch != github.event.repository.default_branch"])
+        self.assertIn("  contents: write\n", text)
+        classify = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")
+        self.assertIn("  contents: read\n", classify)
+        self.assertNotIn("contents: write", classify)
 
 
 if __name__ == "__main__":

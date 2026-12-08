@@ -212,7 +212,7 @@ def audit(repo, days, limit, cfg, fix_days, prs=None):
     hub = {path for path, count in touched.items() if count >= max(5, len(rows) / 10)}
 
     def telling(path):
-        return path not in hub and not gate.is_test(path) and not any(pattern.match(path) for pattern in cfg.exempt)
+        return path not in hub and not gate.is_test(path, cfg) and not any(pattern.match(path) for pattern in cfg.exempt)
 
     for index, later in enumerate(ordered):
         for number in follows_numbers(later["body"]):
@@ -328,7 +328,7 @@ def audit(repo, days, limit, cfg, fix_days, prs=None):
         "feedback": [{"number": row["number"], "title": row["title"], "tier": row["tier"], "labels": row["feedback"],
                       "why": row["why"][:1]} for row in rows if row["feedback"]],
         "declared": [{"number": row["number"], "title": row["title"], "tier": row["tier"], "declared": row["declared"],
-                      "paths": [path for path in row["open"] if not gate.is_test(path)][:5]}
+                      "paths": [path for path in row["open"] if not gate.is_test(path, cfg)][:5]}
                      for row in rows if row["declared"] and row["tier"] != "critical"],
         "bots": [{"author": name, "prs": item["prs"], "bot_only": item["bot_only"],
                   "in_auto_bots": name in cfg.auto_bots, "paths": [path for path, _ in item["paths"].most_common(8)]}
@@ -419,8 +419,9 @@ def render_audit(report, cfg):
         top = report["lane_ceiling"]
         if top and len(top["globs"]) > 1:
             out.append(f"| 허용 목록 밖 폴더 전부 ({len(top['globs'])}곳) | {top['auto']} | {bad_note(top['bad'], top['maybe'])} |")
-        out += [f"조건을 채운 PR만 센 거예요: 테스트가 함께 늘었고, 테스트를 뺀 코드가 {cfg.limits['with_tests_max_lines']}줄 이하이고, "
-                f"전체가 {cfg.limits['auto_max_lines']}줄 이하이고, 민감 파일이 없어요. 여러 폴더를 함께 건드린 PR은 그 폴더들이 "
+        out += [f"조건을 채운 PR만 센 거예요: 테스트가 함께 늘었고(새 테스트 파일은 `paths.discovered_tests` 안일 때만), 테스트를 뺀 "
+                f"코드가 {cfg.limits['with_tests_max_lines']}줄 이하이고, 테스트 추가 줄을 뺀 전체가 {cfg.limits['auto_max_lines']}줄 "
+                f"이하(빼기 전은 {cfg.limits['large_lines']}줄 이하)이고, 민감 파일이 없어요. 여러 폴더를 함께 건드린 PR은 그 폴더들이 "
                 "모두 들어가야 넘어오니 '전부' 줄이 상한이에요. 넓은 폴더는 그 아래 폴더도 따로 셌어요(좁게 열 후보). "
                 "넣기 전에 그 폴더가 무엇을 하는지, 그 테스트를 CI가 실제로 돌리는지, 손본 PR이 무엇이었는지 직접 확인하세요."]
     for bot in report["bots"]:
