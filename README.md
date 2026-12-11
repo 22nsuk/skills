@@ -21,7 +21,7 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 | [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
 
-`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 원본 업데이트를 받고 원본에 PR을 보내려면 포크가 남아 있어야 해서, 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 필요한 변경만 골라 받습니다(원본 2.5.1까지 반영, guard limits는 뺌). 2026-12-12 기준으로 포크에서 원본에 보낸 PR은 없습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
 ## 설치
 
@@ -55,14 +55,46 @@ Copy-Item -Recurse skills\skills\pr-risk-gate "$HOME\.claude\skills\"
 /plugin install skills@22nsuk
 ```
 
-플러그인 선언은 `claude plugin validate`로 형식만 확인했고, 실제 설치 경로는 아직 확인하지 않았습니다.
+플러그인 선언은 `claude plugin validate`로 형식만 확인했고, 이 경로로 실제 설치해 본 적은 아직 없습니다. 지금까지 실제로 쓴 경로는 위의 폴더 복사입니다.
 
 ### 모드
 
-모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다.
+모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다. 설치 경로는 모드마다 다릅니다. 아래 두 경로는 실제로 설치해 쓰면서 확인한 것입니다.
 
-- 체크아웃에서 바로 불러오기: `claude --plugin-dir mods/<모드 이름>`
-- 설치해 두고 쓰기: 각 README의 절차를 따릅니다. cache-tax README의 마켓플레이스 명령은 원본 배포본을 설치하므로, 포크를 쓰려면 `22nsuk/cache-tax`를 `github` 소스로 둔 마켓플레이스 항목으로 설치합니다. manual-handoff는 `tools/package.py`로 만든 ZIP을 플러그인 업로드로 가져옵니다.
+**cache-tax (포크): 내 폴더 마켓플레이스.** cache-tax README의 "Install" 명령은 원본 배포본(`cache-tax@claude-code-mods`)을 설치합니다. 포크는 PC의 폴더 하나를 마켓플레이스로 등록해서 설치합니다. 폴더를 만들고 그 안의 `.claude-plugin/marketplace.json`에 포크를 `github` 소스로 적은 항목 하나를 둡니다. 마켓플레이스 이름은 정하기 나름이고, 아래는 `22nsuk-mods`로 쓴 예입니다.
+
+```json
+{
+  "name": "22nsuk-mods",
+  "owner": { "name": "22nsuk" },
+  "plugins": [
+    {
+      "name": "cache-tax",
+      "source": { "source": "github", "repo": "22nsuk/cache-tax" }
+    }
+  ]
+}
+```
+
+```text
+claude plugin marketplace add <그 폴더 경로>
+claude plugin install cache-tax@22nsuk-mods
+```
+
+업데이트는 마켓플레이스를 먼저 새로 읽고 플러그인을 올립니다. Claude Code를 다시 시작한 뒤에 적용됩니다.
+
+```text
+claude plugin marketplace update 22nsuk-mods
+claude plugin update cache-tax@22nsuk-mods
+```
+
+이렇게 설치한 사본은 포크의 기본 브랜치를 따릅니다. 이 저장소의 서브모듈이 가리키는 커밋과는 따로 움직이므로, 설치본의 버전은 `claude plugin list`나 포크의 `plugin.json`으로 확인합니다. 플러그인의 `version`이 그대로면 업데이트가 반영되지 않을 수 있어, 포크는 동작이 바뀌는 변경마다 버전을 올립니다.
+
+**manual-handoff: ZIP 업로드.** `mods/manual-handoff/`에서 `python tools/package.py build ../manual-handoff-v<버전>.zip`으로 ZIP을 만들고, Claude의 사용자 지정 메뉴에 있는 플러그인 업로드(가져오기)에서 그 ZIP 파일을 그대로 선택합니다. 가져온 뒤 Code 세션에서 `/handoff help`가 실행되는지 봅니다. 자세한 절차와 주의할 점은 [manual-handoff README](mods/manual-handoff/README.md)에 있습니다.
+
+그 밖에:
+
+- 체크아웃에서 바로 불러오기(개발·시험용): `claude --plugin-dir mods/<모드 이름>`. 그 세션에서만 적용됩니다.
 - 같은 모드를 두 곳에서 설치했다면(예: 원본 `cache-tax@claude-code-mods`와 포크 설치본) 하나만 켭니다. 명령과 훅이 겹칩니다.
 
 ## 구조
