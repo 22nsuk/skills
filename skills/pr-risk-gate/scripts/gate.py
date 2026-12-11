@@ -4,6 +4,7 @@
 Python 3.11+ (표준 라이브러리만). 로컬 명령은 Git, GitHub 명령은 로그인된 gh가 필요하다.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
 # Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이라 머지(merge 명령)는 하지 않는다.
@@ -22,6 +23,8 @@ BOT = os.environ.get("PR_GATE_BOT", "github-actions[bot]")
 # 분류 워크플로와 병합 워크플로의 job 이름과 파일. CI 통과를 볼 때 게이트 자신은 세지 않는다.
 OWN_CHECKS = ("pr-risk-gate", "pr-risk-gate-merge")
 OWN_WORKFLOWS = (".github/workflows/pr-risk-gate.yml", ".github/workflows/pr-risk-gate-merge.yml")
+# paths.critical_except로도 critical에서 뺄 수 없는 곳: 게이트 자신의 파일과, CI가 무엇을 돌릴지 정하는 워크플로.
+NO_EXCEPTION = (OWN_DIR, ".github/workflows/")
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # enforce에서 auto인 PR의 코멘트. 분류 워크플로는 머지하지 않고, 병합 워크플로가 곧 이 자리를 실제 상태로 바꾼다.
 MERGE_PENDING = "CI가 모두 통과하면 머지해요. 병합 워크플로(`pr-risk-gate-merge`)가 CI가 끝날 때마다 다시 분류해서 확인해요."
@@ -47,6 +50,9 @@ DEFAULTS = {
             "**/Pipfile*", "**/setup.py", "**/pom.xml", "**/build.gradle*", "**/*.csproj",
             "**/composer.json", "**/composer.lock", "**/CMakeLists.txt", "**/*.cmake",
         ],
+        # critical 경로 규칙 안에서 빼는 좁은 부분(이슈 양식, CI 스크립트의 테스트 등). 걸린 파일은 경로 규칙만 건너뛰고
+        # 키워드부터 나머지 규칙을 그대로 받는다. 허용 목록에 넣지 않았다면 review로 남는다.
+        "critical_except": [],
         "critical_keywords": [
             "auth", "oauth", "login", "signin", "signup", "sso", "saml", "jwt", "session", "password",
             "passwd", "credential", "secret", "token", "crypto", "security", "csrf", "cors",
@@ -78,6 +84,8 @@ DEFAULTS = {
     "checks": {"commands": [], "timeout_seconds": 900},
     "merge": {"method": "squash", "hold_label": "gate:hold"},
     "notes": {"content": True},
+    # 머지된 PR의 본문에 남은 "다음에도 지킬 것" 줄이 이만큼 쌓이면 코멘트 꼬리말에서 알린다. 0이면 알리지 않는다.
+    "upkeep": {"lessons": 5},
 }
 
 CONTENT_NOTES = [
@@ -110,6 +118,8 @@ NEW_FILE = ("added", "renamed", "copied")
 #   - 후속 수정 대상: #12 <!-- gate:follows -->      앞선 PR의 문제를 고치는 PR. 백테스트가 그 PR의 신호로 센다
 #   - 다음에도 지킬 것 <!-- gate:lesson -->          learn이 REVIEW.md에 넣을 후보로 모은다
 MARKED = re.compile(r"^(.*?)<!--\s*gate:(sensitive|follows|lesson)\s*-->", re.MULTILINE)
+# REVIEW.md에 적는 표식. 이 날짜(또는 시각)까지 머지된 PR의 "다음에도 지킬 것"은 규칙으로 넣었든 버렸든 검토를 마쳤다는 뜻이다.
+LESSONS_THROUGH = re.compile(r"<!--\s*gate:lessons-through\s+(\d{4}-\d{2}-\d{2}(?:T[\d:]+Z)?)\s*-->")
 CHECKED = re.compile(r"^\s*[-*]\s*\[[xX]\]\s*(.+)$")
 ITEM = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.*)$")
 # 등급이 틀렸다고 사람이 알리는 라벨. 등급을 바꾸지 않는다. 백테스트(learn.py audit)가 모아서 보여 준다.
@@ -190,6 +200,7 @@ class Config:
         paths = self.data["paths"]
         self.mode = self.data["mode"]
         self.critical = [(glob, glob_re(glob)) for glob in paths["critical"]]
+        self.critical_except = [(glob, glob_re(glob)) for glob in paths["critical_except"]]
         self.review = [(glob, glob_re(glob)) for glob in paths["review"]]
         self.safe = [(glob, glob_re(glob)) for glob in paths["safe"]]
         self.with_tests = [(glob, glob_re(glob)) for glob in paths["safe_with_tests"]]
@@ -207,6 +218,7 @@ class Config:
         self.method = self.data["merge"]["method"]
         self.hold_label = self.data["merge"]["hold_label"]
         self.content_notes = self.data["notes"]["content"]
+        self.remind_lessons = self.data["upkeep"]["lessons"]
 
 
 def load_config(path):
@@ -278,26 +290,33 @@ def classify_path(path, cfg, bot=False):
     for glob, pattern in cfg.bot_updates if bot else ():
         if pattern.match(path):
             return "safe", f"봇 업데이트 `{glob}`"
+    # 예외는 경로 규칙에만 듣는다. 예외로 빠진 파일의 근거에는 어느 예외였는지를 함께 적는다.
+    excepted = "" if path.lower().startswith(NO_EXCEPTION) else next(
+        (f"critical 예외 `{glob}` · " for glob, pattern in cfg.critical_except if pattern.match(path)), "")
     for glob, pattern in cfg.critical:
         if pattern.match(path):
+            if excepted:
+                break
             return "critical", f"경로 규칙 `{glob}`"
+    else:
+        excepted = ""  # 어느 경로 규칙에도 걸리지 않은 파일. 예외가 한 일이 없으니 근거에 적지 않는다
     if not any(pattern.match(path) for pattern in cfg.exempt):
         for token in tokens(path):
             if token in cfg.ignore:
                 continue
             for word in cfg.keywords:
                 if token.startswith(word):
-                    return "critical", f"키워드 `{word}`"
+                    return "critical", f"{excepted}키워드 `{word}`"
     for glob, pattern in cfg.review:
         if pattern.match(path):
-            return "review", f"항상 리뷰 `{glob}`"
+            return "review", f"{excepted}항상 리뷰 `{glob}`"
     for glob, pattern in cfg.safe:
         if pattern.match(path):
-            return "safe", f"허용 목록 `{glob}`"
+            return "safe", f"{excepted}허용 목록 `{glob}`"
     for glob, pattern in cfg.with_tests:
         if pattern.match(path):
-            return "conditional", f"조건부 허용 `{glob}`"
-    return "normal", "허용 목록에 없음"
+            return "conditional", f"{excepted}조건부 허용 `{glob}`"
+    return "normal", f"{excepted}허용 목록에 없음"
 
 
 def diff_rows(patch):
@@ -354,7 +373,7 @@ def classify(pr, cfg, *, local=False):
     conditional = [row for row in rows if row["class"] == "conditional"]
     for row in rows:  # 조건부 허용 코드와 함께 온 테스트 파일은 그 통로의 일부로 본다
         if conditional and row["class"] == "normal" and row["test"]:
-            row["class"], row["why"] = "conditional", "조건부 허용 코드의 테스트"
+            row["class"], row["why"] = "conditional", row["why"].replace("허용 목록에 없음", "조건부 허용 코드의 테스트")
     normal = [row for row in rows if row["class"] == "normal"]
     always = [row for row in rows if row["class"] == "review"]
     hot = [row for row in rows if row["hotspot"]]
@@ -470,32 +489,45 @@ def classify(pr, cfg, *, local=False):
     }
 
 
-def render(result, *, merge_note=None):
+def sensitive_summary(rows):
+    """민감 파일을 걸린 규칙별로 묶은 줄. 파일 하나하나는 접힌 표의 맨 위에 있다."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["why"], []).append(row["path"])
+    return [f"  - {why} {len(paths)}개: " + ", ".join(code(path) for path in paths[:3])
+            + (f" 외 {len(paths) - 3}개" if len(paths) > 3 else "") for why, paths in groups.items()]
+
+
+def render(result, *, merge_note=None, upkeep=None):
     icon, title, _, _ = TIERS[result["tier"]]
     stats = result["stats"]
     out = [MARKER, f"### {icon} {title} · `{result['tier']}`", "",
            f"파일 {stats['files']}개 · 변경 {stats['lines']}줄 · 모드 `{result['mode']}`"]
     if merge_note:
         out += ["", f"**자동 머지:** {merge_note}"]
-    out += ["", "**이 등급인 이유**"] + [f"- {reason}" for reason in result["reasons"]]
-    for row in [row for row in result["files"] if row["class"] == "critical"][:15]:
-        out.append(f"  - {code(row['path'])}: {row['why']}")
-    if result["tier"] != "auto":
-        out += [f"- 자동이 아닌 이유: {blocker}" for blocker in result["blockers"]]
+    # 사람이 실제로 읽는 것은 등급과 이 목록이다. 길어질 수 있는 근거보다 앞, 등급 바로 아래에 둔다.
     if result["attention"] or result["notes"]:
         out += ["", "**먼저 볼 곳**"] + [f"- {item}" for item in result["attention"]]
         out += [f"- {code(note['path'] + ':' + str(note['line']))} {note['label']}: {code(note['text'], 60)}"
                 for note in result["notes"]]
-    out += ["", "<details><summary>파일별 분류</summary>", "", "| 파일 | 분류 | 근거 | 줄 |", "| --- | --- | --- | --- |"]
+    out += ["", "**이 등급인 이유**"] + [f"- {reason}" for reason in result["reasons"]]
+    out += sensitive_summary([row for row in result["files"] if row["class"] == "critical"])
+    if result["tier"] != "auto":
+        out += [f"- 자동이 아닌 이유: {blocker}" for blocker in result["blockers"]]
+    # 표는 사람이 봐야 할 순서로: 민감 파일, 항상 리뷰, 허용 목록 밖, 조건부, 허용. 같은 분류 안에서는 PR의 순서 그대로.
+    order = {"critical": 0, "review": 1, "normal": 2, "conditional": 3, "safe": 4}
+    listed = sorted(result["files"], key=lambda row: order.get(row["class"], 2))
+    out += ["", "<details><summary>파일별 분류 (민감한 것부터)</summary>", "",
+            "| 파일 | 분류 | 근거 | 줄 |", "| --- | --- | --- | --- |"]
     # 테스트로 본 파일을 표시한다. 게이트가 무엇을 테스트로 셌는지 보여야 "테스트 없음" 같은 말을 사람이 검증할 수 있다.
     out += [f"| {code(row['path'])} | {row['class']}{' · 테스트' if row.get('test') else ''} | {row['why']} | {row['lines']} |"
-            for row in result["files"][:100]]
-    if len(result["files"]) > 100:
-        out.append(f"| 외 {len(result['files']) - 100}개 | | | |")
+            for row in listed[:100]]
+    if len(listed) > 100:
+        out.append(f"| 외 {len(listed) - 100}개 | | | |")
     out += ["", "</details>", "",
-            f"<sub>pr-risk-gate {VERSION} · 설정 {result['config']} · 경로와 크기만 본 분류이고, 코드가 맞는지는 판단하지 않아요.<br>"
-            "등급이 맞지 않았다면 <code>gate:too-strict</code>(필요 이상으로 엄격) 또는 <code>gate:too-loose</code>(더 엄격했어야 함) "
-            "라벨을 붙이고 이유를 코멘트로 한 줄 남겨 주세요. 등급은 바뀌지 않고, 다음에 설정을 조정할 때 근거로 모여요.</sub>"]
+            f"<sub>pr-risk-gate {VERSION} · 설정 {result['config']} · 경로와 크기만 본 분류이고, 코드가 맞는지는 판단하지 않아요. "
+            "등급이 맞지 않았다면 <code>gate:too-strict</code>나 <code>gate:too-loose</code> 라벨로 남길 수 있어요."
+            + (f"<br>{upkeep}" if upkeep else "") + "</sub>"]
     return "\n".join(out)
 
 
@@ -748,7 +780,7 @@ def run_ci(repo, number, head, cfg, *, post):
     result = classify(fresh, cfg)
     note = MERGE_PENDING if cfg.mode == "enforce" and result["tier"] == "auto" else None
     try:
-        publish(repo, number, result, fresh["labels"], merge_note=note)
+        publish(repo, number, result, fresh["labels"], merge_note=note, cfg=cfg)
     except GateError as error:
         if "HTTP 403" not in str(error):
             raise
@@ -760,10 +792,61 @@ def run_ci(repo, number, head, cfg, *, post):
     return result
 
 
-def publish(repo, number, result, labels, *, merge_note=None):
+def lessons_through(review_text):
+    """REVIEW.md의 표식에 적힌, 교훈 검토를 마친 날짜나 시각(ISO). 표식이 없으면 빈 문자열."""
+    found = LESSONS_THROUGH.findall(review_text or "")
+    return max(found) if found else ""
+
+
+def lessons_after(pulls, through):
+    """through 뒤에 머지된 PR의 본문에 남은 '다음에도 지킬 것' 줄. 오래된 것부터.
+
+    through가 날짜뿐이면 그날 머지된 PR까지 검토한 것으로 본다. 빈 문자열이면 받은 PR 전부를 본다.
+    """
+    rows = []
+    for item in pulls:
+        merged_at = item.get("merged_at") or ""
+        if not merged_at or (through and merged_at[:len(through)] <= through):
+            continue
+        rows += [{"number": item["number"], "title": item.get("title") or "", "merged_at": merged_at, "text": text}
+                 for text in marked(item.get("body"), "lesson") if text]
+    return sorted(rows, key=lambda row: (row["merged_at"], row["number"]))
+
+
+def recently_closed(repo):
+    """최근에 닫힌 PR 100건(본문 포함). 교훈을 세는 데는 이 한 번의 호출로 충분하다."""
+    return gh(f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100")
+
+
+def upkeep_note(repo, cfg):
+    """REVIEW.md로 옮기지 않은 교훈이 쌓였으면 코멘트 꼬리말에 붙일 한 줄, 아니면 None.
+
+    알림일 뿐이다. 읽지 못하면 조용히 건너뛰고 분류는 그대로 간다.
+    """
+    if cfg.remind_lessons < 1:
+        return None
+    ref = os.environ.get("PR_GATE_REF", "")
+    try:
+        try:
+            found = gh(f"repos/{repo}/contents/REVIEW.md" + (f"?ref={ref}" if ref else ""))
+            review = base64.b64decode((found or {}).get("content") or "").decode("utf-8", "replace")
+        except GateError as error:
+            if "HTTP 404" not in str(error):
+                return None
+            review = ""  # REVIEW.md가 아직 없는 저장소. 교훈은 하나도 옮겨지지 않았다.
+        rows = lessons_after(recently_closed(repo), lessons_through(review))
+    except (GateError, ValueError):
+        return None
+    if len(rows) < cfg.remind_lessons:
+        return None
+    return (f"머지된 PR {len({row['number'] for row in rows})}건에 적힌 '다음에도 지킬 것' {len(rows)}줄이 아직 REVIEW.md로 옮겨지지 않았어요. "
+            f"모아 보기: <code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
+
+
+def publish(repo, number, result, labels, *, merge_note=None, cfg=None):
     """라벨과 코멘트를 쓴다. labels는 지금 PR에 붙은 라벨 이름들."""
     set_labels(repo, number, result["tier"], labels)
-    body = render(result, merge_note=merge_note)
+    body = render(result, merge_note=merge_note, upkeep=upkeep_note(repo, cfg) if cfg else None)
     upsert_comment(repo, number, body)
     step_summary(body)
 
@@ -835,7 +918,7 @@ def merge_pr(repo, number, head, cfg, *, post):
     if not post:
         print(render(result, merge_note=merge_note))
         return result
-    publish(repo, number, result, pr["labels"], merge_note=merge_note)
+    publish(repo, number, result, pr["labels"], merge_note=merge_note, cfg=cfg)
     print(f"PR #{number}: {result['tier']}" + (" · 머지함" if merged else "") + (f" · {merge_note}" if merge_note else ""))
     return result
 
@@ -1151,6 +1234,9 @@ def sweep(repo, cfg, *, merge):
         print(f"| #{number} {title.replace('|', '/')[:60]} | {TIERS[tier][0]} {tier} | {ci} | {why} | {action} |")
     if not rows:
         print("| 열린 PR 없음 | | | | |")
+    note = upkeep_note(repo, cfg)
+    if note:
+        print("", re.sub(r"</?code>", "`", note), sep="\n")
 
 
 # ---------------------------------------------------------------- CLI

@@ -2,6 +2,7 @@
 
 실행: python -m unittest discover -s tests -v
 """
+import base64
 import contextlib
 import io
 import json
@@ -83,6 +84,32 @@ class Paths(unittest.TestCase):
         # 다른 에이전트 호스트의 설정 폴더도 같다. 그 안의 .md가 문서 허용 목록으로 새지 않는다.
         for path in (".codex/agents/reviewer.md", ".codex/agents/reviewer.toml", ".agents/notes/plan.md", ".cursor/rules/x.mdc"):
             self.assertEqual(gate.classify_path(path, CFG)[0], "review", path)
+
+    def test_critical_except_carves_a_narrow_part_out_of_a_path_rule(self):
+        cfg = gate.Config({"paths": {"critical": gate.DEFAULTS["paths"]["critical"] + ["scripts/**"],
+                                     "critical_except": [".github/ISSUE_TEMPLATE/**", "scripts/test_*.py", ".github/**", "src/**"]}})
+        # 예외에 걸린 파일은 경로 규칙만 건너뛴다. 허용 목록에 없으면 normal(등급은 review)이고 근거에 예외가 남는다.
+        self.assertEqual(gate.classify_path(".github/ISSUE_TEMPLATE/bug.yml", cfg),
+                         ("normal", "critical 예외 `.github/ISSUE_TEMPLATE/**` · 허용 목록에 없음"))
+        self.assertEqual(gate.classify_path("scripts/test_release.py", cfg),
+                         ("normal", "critical 예외 `scripts/test_*.py` · 허용 목록에 없음"))
+        self.assertEqual(gate.classify_path("scripts/release.py", cfg), ("critical", "경로 규칙 `scripts/**`"))
+        self.assertEqual(gate.classify_path("scripts/fixtures/test_data.py", cfg)[0], "critical")  # *는 폴더를 넘지 않는다
+        # 키워드는 예외와 상관없이 본다.
+        self.assertEqual(gate.classify_path("scripts/test_deploy.py", cfg),
+                         ("critical", "critical 예외 `scripts/test_*.py` · 키워드 `deploy`"))
+        # 게이트 자신의 파일과 워크플로는 아무리 넓은 예외로도 빠지지 않는다.
+        for path in (".github/pr-risk-gate/config.toml", ".github/pr-risk-gate/gate.py", ".github/workflows/ci.yml",
+                     ".GitHub/Workflows/ci.yml"):
+            self.assertEqual(gate.classify_path(path, cfg), ("critical", "경로 규칙 `.github/**`"), path)
+        # 경로 규칙에 걸리지 않는 파일에는 예외가 한 일이 없으니 근거에 적지 않는다.
+        self.assertEqual(gate.classify_path("src/cart.py", cfg), ("normal", "허용 목록에 없음"))
+        # 등급: 이슈 양식과 스크립트 테스트만 고친 PR은 critical이 아니라 review다. 문서 허용 목록에는 여전히 듣는다.
+        self.assertEqual(tier(file(".github/ISSUE_TEMPLATE/bug.yml"), file("scripts/test_release.py", 30), file("README.md"), cfg=cfg), "review")
+        self.assertEqual(tier(file(".github/ISSUE_TEMPLATE/bug.yml"), file("scripts/release.py"), cfg=cfg), "critical")
+        self.assertEqual(tier(file(".github/ISSUE_TEMPLATE/guide.md"), cfg=cfg), "auto")
+        # 기본값은 예외가 없다.
+        self.assertEqual(gate.classify_path(".github/ISSUE_TEMPLATE/bug.yml", CFG)[0], "critical")
 
     def test_tokens(self):
         self.assertIn("auth", gate.tokens("src/OAuth2Client.ts"))
@@ -281,6 +308,33 @@ class Tiers(unittest.TestCase):
         self.assertIn("`src/cart.py:13`", text)
         self.assertIn("테스트 변경이 없음", text)
         self.assertNotIn("@", gate.code("ping `@team`").replace("@team", ""))
+
+    def test_comment_puts_where_to_look_right_under_the_tier(self):
+        # 사람이 읽는 것은 등급과 "먼저 볼 곳"이다. 민감 파일이 많아도 그 목록이 밀려 내려가지 않는다.
+        workflows = [file(f".github/workflows/w{n}.yml") for n in range(5)]
+        result = gate.classify(pr(file("README.md"), file("src/cart.py"), *workflows, file("src/auth/login.py")), CFG)
+        text = gate.render(result)
+        lines = text.splitlines()
+        self.assertEqual(result["tier"], "critical")
+        self.assertLess(lines.index("**먼저 볼 곳**"), lines.index("**이 등급인 이유**"))
+        self.assertLess(lines.index("**먼저 볼 곳**"), 8)
+        # 민감 파일은 걸린 규칙별로 한 줄씩 묶고, 파일 하나하나는 접힌 표로 보낸다.
+        self.assertIn("- 민감 파일 6개", lines)
+        self.assertIn("  - 경로 규칙 `.github/**` 5개: `.github/workflows/w0.yml`, `.github/workflows/w1.yml`, "
+                      "`.github/workflows/w2.yml` 외 2개", lines)
+        self.assertIn("  - 키워드 `auth` 1개: `src/auth/login.py`", lines)
+        self.assertNotIn("  - `.github/workflows/w4.yml`: 경로 규칙 `.github/**`", lines)
+        # 접힌 표는 민감한 것부터. 같은 분류 안에서는 PR의 순서 그대로다.
+        table = [line.split(" | ")[0].strip("| `") for line in lines if line.startswith("| `")]
+        self.assertEqual(table[:6], [f".github/workflows/w{n}.yml" for n in range(5)] + ["src/auth/login.py"])
+        self.assertEqual(table[6:], ["src/cart.py", "README.md"])
+        # 꼬리말은 짧게. 라벨은 남길 수 있다고만 하고, 알릴 일이 있을 때만 한 줄이 더 붙는다.
+        footer = lines[-1]
+        self.assertIn("gate:too-strict", footer)
+        self.assertNotIn("<br>", footer)
+        self.assertIn("<br>쌓인 일</sub>", gate.render(result, upkeep="쌓인 일"))
+        # 먼저 볼 것이 없는 PR에는 그 제목도 없다.
+        self.assertNotIn("**먼저 볼 곳**", gate.render(gate.classify(pr(file("README.md")), CFG)))
 
     def test_content_notes_skip_ordinary_lines(self):
         def labels(*lines, name="src/cart.py"):
@@ -611,6 +665,8 @@ class FakeGitHub:
         self.read_only, self.merge_error, self.merged = False, None, []
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
+        self.review_md = None  # 기본 브랜치의 REVIEW.md 내용. None이면 파일이 없다(404)
+        self.config_changed = None  # 기본 브랜치에서 config.toml을 마지막으로 바꾼 때 (ISO 문자열)
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
@@ -652,6 +708,14 @@ class FakeGitHub:
                 return [{"name": name} for name in self.repo_labels]
             if "/git/trees/" in endpoint:
                 return {"tree": [{"path": path} for path in self.tree]}
+            if "/commits?path=" in endpoint:
+                return [{"sha": "c0ffee1234567", "commit": {"committer": {"date": self.config_changed}}}] if self.config_changed else []
+            if "/contents/REVIEW.md" in endpoint:
+                if self.review_md is None:
+                    raise gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")
+                if isinstance(self.review_md, Exception):
+                    raise self.review_md
+                return {"content": base64.b64encode(self.review_md.encode("utf-8")).decode("ascii")}
             if "pulls?state=open" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "open"]
             if "pulls?state=closed" in endpoint:
@@ -972,6 +1036,87 @@ class GitHubSide(unittest.TestCase):
         self.assertIn("| #5 PR 5 | 🟢 auto | passed | 모든 파일이 허용 목록 안이고 크기 한도 안 | 기본 브랜치로 가는 PR이 아님 |", text)
         self.assertIn("변경 요청 있음 |", text)
 
+    def lesson_prs(self, count, day=1):
+        return [raw_pr(100 + n, ["README.md"], state="closed", merged_at=f"2026-11-{day + n:02d}T10:00:00Z",
+                       body=f"## 다음에도 지킬 것\n- 교훈 {n} <!-- gate:lesson -->\n-  <!-- gate:lesson -->")
+                for n in range(count)]
+
+    def test_lessons_are_pending_until_review_md_says_they_were_looked_at(self):
+        pulls = self.lesson_prs(3) + [raw_pr(200, ["README.md"], state="closed", body="- 머지 안 됨 <!-- gate:lesson -->")]
+        self.assertEqual([row["text"] for row in gate.lessons_after(pulls, "")], ["교훈 0", "교훈 1", "교훈 2"])
+        # 날짜만 적으면 그날 머지된 PR까지, 시각을 적으면 그 시각까지 검토한 것이다.
+        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, "2026-11-01")], [101, 102])
+        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, "2026-11-02T10:00:00Z")], [102])
+        self.assertEqual(gate.lessons_through("# REVIEW\n<!-- gate:lessons-through 2026-11-02 -->\n"
+                                              "<!-- gate:lessons-through 2026-11-05T01:02:03Z -->"), "2026-11-05T01:02:03Z")
+        self.assertEqual(gate.lessons_through("표식 없음 <!-- gate:lessons-through 어제 -->"), "")
+
+    def test_comment_reminds_once_enough_lessons_wait_outside_review_md(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])] + self.lesson_prs(5)))
+        out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
+        self.assertIn("머지된 PR 5건에 적힌 '다음에도 지킬 것' 5줄이 아직 REVIEW.md로 옮겨지지 않았어요", fake.comment(1))
+        self.assertIn("python .github/pr-risk-gate/learn.py upkeep --repo o/r --git .", fake.comment(1))
+        # REVIEW.md의 표식이 앞의 둘을 검토했다고 하면 셋만 남아 기준(5줄)에 못 미친다.
+        fake.review_md = "# REVIEW.md\n<!-- gate:lessons-through 2026-11-02 -->\n"
+        out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
+        self.assertNotIn("REVIEW.md로 옮겨지지", fake.comment(1))
+        self.assertIsNone(gate.upkeep_note("o/r", CFG))
+        self.assertIn("3줄", gate.upkeep_note("o/r", gate.Config({"upkeep": {"lessons": 3}})))
+        # 0이면 끈다. 그때는 읽으러 가지도 않는다.
+        fake.review_md, fake.calls = None, []
+        self.assertIsNone(gate.upkeep_note("o/r", gate.Config({"upkeep": {"lessons": 0}})))
+        self.assertEqual(fake.calls, [])
+        # 알림은 분류를 막지 않는다. REVIEW.md를 읽다가 404가 아닌 오류가 나면 "하나도 안 옮김"으로 치지 않고 건너뛴다.
+        fake.review_md = gate.GateError("gh 실패 (exit 1): gh: API rate limit exceeded (HTTP 403)")
+        self.assertIsNone(gate.upkeep_note("o/r", CFG))
+        result, _ = out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
+        self.assertEqual(result["tier"], "auto")
+        # 열린 PR 정리(sweep)의 끝에도 같은 말이 나온다.
+        fake.review_md = None
+        self.assertIn("5줄이 아직 REVIEW.md로", out(gate.sweep, "o/r", CFG, merge=False)[1])
+
+    def test_upkeep_lists_waiting_lessons_and_says_when_to_backtest_again(self):
+        fake = self.use(FakeGitHub(self.lesson_prs(3, day=20)))
+        fake.config_changed = "2026-11-21T00:00:00Z"
+        changed = learn.when(fake.config_changed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "REVIEW.md").write_text("# REVIEW.md\n<!-- gate:lessons-through 2026-11-20 -->\n", encoding="utf-8")
+            report = learn.upkeep("o/r", root, now=changed + learn.timedelta(days=3))
+            self.assertEqual(([row["number"] for row in report["lessons"]], report["mark"]),
+                             ([101, 102], "2026-11-22T10:00:00Z"))
+            self.assertEqual(report["config_changed"], {"date": "2026-11-21", "commit": "c0ffee1", "days": 3,
+                                                        "merged_since": 2, "due": False})
+            text = learn.render_upkeep(report)
+            self.assertIn("- #101 PR 101 (머지 2026-11-21)\n  - 교훈 1", text)
+            self.assertIn("<!-- gate:lessons-through 2026-11-22T10:00:00Z -->", text)
+            self.assertIn("아직 일러요", text)
+            # 그 표식을 REVIEW.md에 적으면 남은 줄이 없다. 2주가 지나면 백테스트를 다시 보라고 한다.
+            (root / "REVIEW.md").write_text("# REVIEW.md\n<!-- gate:lessons-through 2026-11-22T10:00:00Z -->\n", encoding="utf-8")
+            later = learn.upkeep("o/r", root, now=changed + learn.timedelta(days=15))
+            self.assertEqual((later["lessons"], later["config_changed"]["due"]), ([], True))
+            text = learn.render_upkeep(later)
+            self.assertIn("그 뒤에 남은 줄이 없어요.", text)
+            self.assertIn("python .github/pr-risk-gate/learn.py audit --repo o/r --days 15", text)
+            # 명령으로도 돈다. 게이트가 아직 기본 브랜치에 없으면 보정 절은 그렇게 말한다.
+            fake.config_changed = None
+            code, printed = out(learn.main, ["upkeep", "--repo", "o/r", "--git", str(root)])
+            self.assertEqual(code, 0)
+            self.assertIn("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요", printed)
+            # --repo를 생략하면 origin에서 읽는다. origin이 GitHub이 아니면 --repo를 달라고 한다.
+            repo = Repo(root / "clone")
+            repo.git("remote", "add", "origin", "git@github.com:o/r.git")
+            self.assertEqual(learn.origin_repo(repo.root), "o/r")
+            repo.git("remote", "set-url", "origin", "https://github.com/o/r.name/")
+            self.assertEqual(learn.origin_repo(repo.root), "o/r.name")
+            repo.git("remote", "set-url", "origin", "https://example.com/o/r.git")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                code, _ = out(learn.main, ["upkeep", "--git", str(repo.root)])
+            self.assertEqual(code, 1)
+            self.assertIn("--repo OWNER/REPO를 주세요", errors.getvalue())
+        self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
+
     def test_audit_counts_reverts_and_quick_fixes(self):
         def merged(number, files, day, **extra):
             return raw_pr(number, files, state="closed", merged_at=f"2026-11-{day:02d}T00:00:00Z",
@@ -1240,6 +1385,13 @@ class Install(unittest.TestCase):
             workflow = repo.root / ".github/workflows/pr-risk-gate.yml"
             self.assertEqual((repo.root / ".github/pr-risk-gate/gate.py").read_bytes().replace(b"\r\n", b"\n"),
                              GATE.read_bytes().replace(b"\r\n", b"\n"))
+            # learn.py도 옆에 깐다. 템플릿과 코멘트가 안내하는 명령이 그 저장소에서 바로 돌아야 한다.
+            self.assertEqual((repo.root / ".github/pr-risk-gate/learn.py").read_bytes().replace(b"\r\n", b"\n"),
+                             (KIT / "scripts" / "learn.py").read_bytes().replace(b"\r\n", b"\n"))
+            listed = subprocess.run([sys.executable, str(repo.root / ".github/pr-risk-gate/learn.py"), "--help"],
+                                    capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("upkeep", listed.stdout)
             settings = json.loads((repo.root / ".claude/settings.local.json").read_text(encoding="utf-8"))
             command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             self.assertIn("pr-risk-gate/gate.py", command)

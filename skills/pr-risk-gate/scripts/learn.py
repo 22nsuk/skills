@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""pr-risk-gate의 학습 도구: 과거 기록에서 규칙 후보를 모으고(learn), 분류가 맞았는지 되짚는다(audit).
+"""pr-risk-gate의 학습 도구: 과거 기록에서 규칙 후보를 모으고(learn), 분류가 맞았는지 되짚고(audit),
+밀린 일을 알려 준다(upkeep: REVIEW.md로 옮기지 않은 교훈, 설정을 바꾼 뒤 지난 시간).
 
-둘 다 읽기만 한다. Python 3.11+, 로그인된 gh. learn의 --git은 로컬 Git 기록도 본다.
+모두 읽기만 한다. Python 3.11+, 로그인된 gh. learn의 --git은 로컬 Git 기록도 보고, upkeep의 --git은 그 폴더의 REVIEW.md를 읽는다.
+gate.py 옆에 두고 쓴다(스킬 폴더의 scripts/, 설치된 저장소의 .github/pr-risk-gate/).
 """
 import argparse
 import json
@@ -173,6 +175,79 @@ def learn(repo, days, git_dir, limit):
                         for text in gate.marked(item.get("body"), "lesson") if text]
     return {"repo": repo, "days": days, "review_comments": sum(len(v) for v in areas.values()), "lessons": lessons[:60],
             "review_areas": review_areas[:25], "fix_commits": fixes[:60], "hotspot_candidates": hotspots}
+
+
+# 설정을 바꾼 뒤 이만큼 지나면 백테스트를 다시 본다. PR이 20건 미만이면 비율을 근거로 쓰지 않는다는 기준과 같은 수다.
+RECHECK_DAYS, RECHECK_SOON_DAYS, RECHECK_PRS = 14, 7, 20
+
+
+def origin_repo(git_dir):
+    """upkeep에서 --repo를 생략했을 때: 그 폴더의 origin이 가리키는 GitHub 저장소."""
+    try:
+        url = gate.git(git_dir, "remote", "get-url", "origin").strip()
+    except gate.GateError:
+        url = ""
+    match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
+    if not match:
+        raise gate.GateError("이 폴더의 origin에서 GitHub 저장소를 읽지 못했어요. --repo OWNER/REPO를 주세요.")
+    return match.group(1)
+
+
+def upkeep(repo, git_dir, now=None):
+    """밀린 일 두 가지. 교훈: REVIEW.md의 표식 뒤에 머지된 PR의 '다음에도 지킬 것' 줄. 보정: 설정을 마지막으로 바꾼 뒤 지난 날과 PR 수."""
+    now = now or datetime.now(timezone.utc)
+    review = Path(git_dir, "REVIEW.md")
+    through = gate.lessons_through(review.read_text(encoding="utf-8") if review.is_file() else "")
+    pulls = gate.recently_closed(repo)
+    lessons = gate.lessons_after(pulls, through)
+    changed = None
+    # 적용되는 설정은 기본 브랜치의 것이라 거기서 마지막으로 바뀐 때를 본다. 로컬 기록은 얕게 받은 폴더에서 날짜가 틀린다.
+    try:
+        commits = gate.gh(f"repos/{repo}/commits?path={gate.OWN_DIR}config.toml&per_page=1")
+    except gate.GateError:
+        commits = []
+    if commits:
+        at = when(commits[0]["commit"]["committer"]["date"])
+        merged = sum(1 for item in pulls if item.get("merged_at") and when(item["merged_at"]) > at)
+        days = (now - at).days
+        changed = {"date": at.strftime("%Y-%m-%d"), "commit": commits[0]["sha"][:7], "days": days, "merged_since": merged,
+                   "due": days >= RECHECK_DAYS or (days >= RECHECK_SOON_DAYS and merged >= RECHECK_PRS)}
+    return {"repo": repo, "review_exists": review.is_file(), "through": through, "lessons": lessons,
+            "mark": lessons[-1]["merged_at"] if lessons else "", "config_changed": changed}
+
+
+def render_upkeep(report):
+    lessons, through = report["lessons"], report["through"]
+    out = ["## 교훈 (PR 본문의 '다음에도 지킬 것')", ""]
+    out.append(f"REVIEW.md의 표식: {through}까지 검토함." if through
+               else "REVIEW.md에 검토 표식이 아직 없어요. 최근에 닫힌 PR 100건 안에서 머지된 것을 전부 봤어요."
+               if report["review_exists"] else "이 폴더에 REVIEW.md가 없어요. 최근에 닫힌 PR 100건 안에서 머지된 것을 전부 봤어요.")
+    if lessons:
+        numbers = sorted({row["number"] for row in lessons})
+        out += [f"그 뒤 머지된 PR {len(numbers)}건에 {len(lessons)}줄이 남아 있어요.", ""]
+        for number in numbers:
+            rows = [row for row in lessons if row["number"] == number]
+            out.append(f"- #{number} {rows[0]['title']} (머지 {rows[0]['merged_at'][:10]})")
+            out += [f"  - {row['text']}" for row in rows]
+        out += ["", "규칙으로 삼을 줄은 근거와 함께 REVIEW.md의 '규칙'에 넣고(초안을 사용자에게 보이고 확정받은 뒤), 버릴 줄은 버려요.",
+                "어느 쪽이든 검토를 마쳤으면 REVIEW.md의 표식을 이 줄로 바꿔요(없으면 맨 아래에 더해요):",
+                f"<!-- gate:lessons-through {report['mark']} -->"]
+    else:
+        out.append("그 뒤에 남은 줄이 없어요.")
+    out += ["", "## 보정 (설정이 아직 맞는지)", ""]
+    changed = report["config_changed"]
+    if not changed:
+        out.append("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요. 게이트가 기본 브랜치에 올라가 있는지 확인해요.")
+    else:
+        out.append(f"config.toml을 마지막으로 바꾼 것은 {changed['days']}일 전이에요 ({changed['date']}, {changed['commit']}). "
+                   f"그 뒤 머지된 PR은 {changed['merged_since']}건이에요(최근에 닫힌 100건 안에서 셈).")
+        if changed["due"]:
+            small = f" PR이 {RECHECK_PRS}건 미만이라 비율은 근거로 쓰지 않아요." if changed["merged_since"] < RECHECK_PRS else ""
+            out += [f"백테스트를 다시 볼 때예요.{small}",
+                    f"python {gate.OWN_DIR}learn.py audit --repo {report['repo']} --days {max(changed['days'], 1)}"]
+        else:
+            out.append(f"아직 일러요. {RECHECK_DAYS}일이 지나거나, {RECHECK_SOON_DAYS}일이 지나고 PR이 {RECHECK_PRS}건 쌓이면 다시 봐요.")
+    return "\n".join(out)
 
 
 def audit(repo, days, limit, cfg, fix_days, prs=None):
@@ -495,9 +570,16 @@ def main(argv=None):
     two.add_argument("--json", action="store_true")
     two.add_argument("--prs", type=Path, help="받은 PR을 이 파일에 두고 다음부터 다시 받지 않는다 (설정을 바꿔 가며 볼 때)")
     two.add_argument("--compare", type=Path, help="후보 설정 파일. 같은 PR에 두 설정을 적용해 달라지는 PR을 보인다")
+    three = sub.add_parser("upkeep", help="밀린 일을 본다: REVIEW.md로 옮기지 않은 교훈, 설정을 바꾼 뒤 지난 시간")
+    three.add_argument("--repo", help="OWNER/REPO. 생략하면 --git 폴더의 origin에서 읽는다")
+    three.add_argument("--git", type=Path, default=Path("."), help="저장소를 받아 둔 폴더 (그 안의 REVIEW.md에서 어디까지 검토했는지 읽는다)")
+    three.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.action == "learn":
+        if args.action == "upkeep":
+            report = upkeep(args.repo or origin_repo(args.git), args.git)
+            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_upkeep(report))
+        elif args.action == "learn":
             data = learn(args.repo, args.days, args.git, args.max_comments)
             args.out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"리뷰 댓글 {data['review_comments']}개(폴더 {len(data['review_areas'])}곳), "

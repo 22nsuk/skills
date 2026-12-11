@@ -22,6 +22,8 @@ CONFIG = f"{GATE_DIR}/config.toml"
 # (대상 경로, 원본, 종류) — kit: 스킬이 관리(--update로 갱신) / yours: 한 번 만들고 다시 건드리지 않음
 FILES = [
     (f"{GATE_DIR}/gate.py", "scripts/gate.py", "kit"),
+    # 워크플로는 쓰지 않는다. 저장소에서 바로 돌리는 읽기 전용 도구다(백테스트, 교훈 모으기, 밀린 일 확인).
+    (f"{GATE_DIR}/learn.py", "scripts/learn.py", "kit"),
     (WORKFLOW, "assets/workflow.yml", "kit"),
     (CONFIG, "assets/config.toml", "yours"),
     ("REVIEW.md", "assets/REVIEW.md", "yours"),
@@ -202,7 +204,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path, help="설치할 Git 저장소의 루트")
     parser.add_argument("--apply", action="store_true", help="실제로 쓴다 (없으면 미리보기)")
-    parser.add_argument("--update", action="store_true", help="스킬이 관리하는 파일(gate.py, 워크플로)이 다르면 덮어쓴다")
+    parser.add_argument("--update", action="store_true", help="스킬이 관리하는 파일(gate.py, learn.py, 워크플로)이 다르면 덮어쓴다")
     parser.add_argument("--hook", choices=("local", "project", "off"), default="local",
                         help="Claude Code 훅 위치. local: .claude/settings.local.json(이 PC만), project: .claude/settings.json(커밋됨)")
     parser.add_argument("--python", default="python" if os.name == "nt" else "python3", help="훅이 부를 파이썬 명령")
