@@ -111,6 +111,21 @@ class Paths(unittest.TestCase):
         # 기본값은 예외가 없다.
         self.assertEqual(gate.classify_path(".github/ISSUE_TEMPLATE/bug.yml", CFG)[0], "critical")
 
+    def test_critical_except_can_join_conditional_lane_but_does_not_waive_its_checks(self):
+        paths = {"critical": gate.DEFAULTS["paths"]["critical"] + ["scripts/**"],
+                 "critical_except": ["scripts/test_*.py"], "safe_with_tests": ["src/**"]}
+        cfg = gate.Config({"paths": paths})
+        code, test = file("src/cart.py"), file("scripts/test_cart.py", 20)
+        result = gate.classify(pr(code, test), cfg)
+        self.assertEqual(result["tier"], "auto")
+        self.assertEqual(result["files"][1]["class"], "conditional")
+        self.assertIn("critical 예외", result["files"][1]["why"])
+        self.assertEqual(tier(test, cfg=cfg), "review")
+        self.assertEqual(tier(code, file("scripts/test_cart.py", 0), cfg=cfg), "review")
+        self.assertEqual(tier(code, file("scripts/test_cart.py", 20, status="added"), cfg=cfg), "review")
+        self.assertEqual(tier(code, test, cfg=gate.Config({"paths": paths | {"critical_except": []}})), "critical")
+        self.assertEqual(tier(code, test, cfg=gate.Config({"paths": paths | {"review": ["scripts/test_*.py"]}})), "review")
+
     def test_tokens(self):
         self.assertIn("auth", gate.tokens("src/OAuth2Client.ts"))
         self.assertIn("k8s", gate.tokens("infra/k8s/x.yaml"))
@@ -667,6 +682,8 @@ class FakeGitHub:
         self.default_branch = "main"
         self.review_md = None  # 기본 브랜치의 REVIEW.md 내용. None이면 파일이 없다(404)
         self.config_changed = None  # 기본 브랜치에서 config.toml을 마지막으로 바꾼 때 (ISO 문자열)
+        self.config_sha = "c0ffee1" + "0" * 33
+        self.config_text = "version = 1\n"
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
@@ -709,7 +726,9 @@ class FakeGitHub:
             if "/git/trees/" in endpoint:
                 return {"tree": [{"path": path} for path in self.tree]}
             if "/commits?path=" in endpoint:
-                return [{"sha": "c0ffee1234567", "commit": {"committer": {"date": self.config_changed}}}] if self.config_changed else []
+                return [{"sha": self.config_sha, "commit": {"committer": {"date": self.config_changed}}}] if self.config_changed else []
+            if "/contents/.github/pr-risk-gate/config.toml" in endpoint:
+                return {"content": base64.b64encode(self.config_text.encode("utf-8")).decode("ascii")}
             if "/contents/REVIEW.md" in endpoint:
                 if self.review_md is None:
                     raise gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")
@@ -718,6 +737,10 @@ class FakeGitHub:
                 return {"content": base64.b64encode(self.review_md.encode("utf-8")).decode("ascii")}
             if "pulls?state=open" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "open"]
+            if "pulls?state=all" in endpoint:
+                page = int(endpoint.rsplit("page=", 1)[1])
+                items = sorted(self.pulls.values(), key=lambda item: item["number"])
+                return items[(page - 1) * 100:page * 100]
             if "pulls?state=closed" in endpoint:
                 return [item for item in self.pulls.values() if item["state"] == "closed"]
             if endpoint.count("/") == 2:  # repos/o/r
@@ -1085,8 +1108,10 @@ class GitHubSide(unittest.TestCase):
             report = learn.upkeep("o/r", root, now=changed + learn.timedelta(days=3))
             self.assertEqual(([row["number"] for row in report["lessons"]], report["mark"]),
                              ([101, 102], "2026-11-22T10:00:00Z"))
-            self.assertEqual(report["config_changed"], {"date": "2026-11-21", "commit": "c0ffee1", "days": 3,
-                                                        "merged_since": 2, "due": False})
+            self.assertEqual(report["config_changed"], {"date": "2026-11-21", "commit": "c0ffee1",
+                                                        "sha": fake.config_sha, "branch": "main",
+                                                        "since": fake.config_changed, "until": "2026-11-23T23:59:59Z",
+                                                        "days": 3, "merged_since": 2, "due": False})
             text = learn.render_upkeep(report)
             self.assertIn("- #101 PR 101 (머지 2026-11-21)\n  - 교훈 1", text)
             self.assertIn("<!-- gate:lessons-through 2026-11-22T10:00:00Z -->", text)
@@ -1097,7 +1122,7 @@ class GitHubSide(unittest.TestCase):
             self.assertEqual((later["lessons"], later["config_changed"]["due"]), ([], True))
             text = learn.render_upkeep(later)
             self.assertIn("그 뒤에 남은 줄이 없어요.", text)
-            self.assertIn("python .github/pr-risk-gate/learn.py audit --repo o/r --days 15", text)
+            self.assertIn("python .github/pr-risk-gate/learn.py audit --repo o/r --calibrate --git .", text)
             # 명령으로도 돈다. 게이트가 아직 기본 브랜치에 없으면 보정 절은 그렇게 말한다.
             fake.config_changed = None
             code, printed = out(learn.main, ["upkeep", "--repo", "o/r", "--git", str(root)])
@@ -1116,6 +1141,91 @@ class GitHubSide(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("--repo OWNER/REPO를 주세요", errors.getvalue())
         self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
+
+    def test_upkeep_reads_every_page_before_proposing_a_lesson_marker(self):
+        pulls = [raw_pr(n, ["README.md"], state="closed", merged_at="2026-11-21T10:00:00Z",
+                        body=f"- lesson {n} <!-- gate:lesson -->") for n in range(1, 102)]
+        pulls += [raw_pr(102, ["README.md"], state="closed", body="- unmerged <!-- gate:lesson -->"),
+                  raw_pr(103, ["README.md"], state="closed", merged_at="2026-12-01T00:00:00Z",
+                         body="- later <!-- gate:lesson -->")]
+        fake = self.use(FakeGitHub(pulls))
+        now = learn.when("2026-12-01T00:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = learn.upkeep("o/r", root, now=now)
+            self.assertEqual([row["number"] for row in report["lessons"]], list(range(1, 102)))
+            self.assertEqual(report["mark"], "2026-11-21T10:00:00Z")
+            self.assertTrue(fake.did("GET", "state=all&sort=created&direction=asc&per_page=100&page=2"))
+            (root / "REVIEW.md").write_text(f"<!-- gate:lessons-through {report['mark']} -->", encoding="utf-8")
+            self.assertEqual([row["number"] for row in learn.upkeep("o/r", root, now=now + learn.timedelta(seconds=1))["lessons"]], [103])
+            def fail_page():
+                raise gate.GateError("page 2 unavailable")
+            fake.before.append(("state=all&sort=created&direction=asc&per_page=100&page=2", fail_page))
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                code, printed = out(learn.main, ["upkeep", "--repo", "o/r", "--git", str(root)])
+            self.assertEqual(code, 1)
+            self.assertNotIn("gate:lessons-through", printed)
+            self.assertIn("page 2 unavailable", errors.getvalue())
+            self.assertEqual((root / "REVIEW.md").read_text(encoding="utf-8"), f"<!-- gate:lessons-through {report['mark']} -->")
+        self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
+
+    def test_calibration_uses_the_same_exact_default_branch_window_and_records_a_completed_cycle(self):
+        changed = "2026-11-21T12:30:00Z"
+        after = "2026-11-21T12:30:01Z"
+        pulls = [raw_pr(1, ["README.md"], state="closed", merged_at=changed),
+                 raw_pr(2, ["README.md"], state="closed", merged_at=after)]
+        pulls += [raw_pr(n, ["README.md"], state="closed", merged_at=after,
+                         base={"sha": "base", "ref": "feature", "repo": {"full_name": "o/r"}}) for n in range(3, 23)]
+        fake = self.use(FakeGitHub(pulls))
+        fake.config_changed = changed
+        fake.config_text = 'version = 1\n[paths]\nsafe = []\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = learn.when(changed) + learn.timedelta(days=8, hours=12)
+            status = learn.upkeep("o/r", root, now=now)["config_changed"]
+            self.assertEqual((status["merged_since"], status["due"]), (1, False))
+            later = now + learn.timedelta(days=6)
+            with mock.patch.object(learn, "datetime", wraps=learn.datetime) as clock:
+                clock.now.return_value = later
+                code, output = out(learn.main, ["audit", "--repo", "o/r", "--git", str(root), "--calibrate", "--json"])
+            self.assertEqual(code, 0, output)
+            report = json.loads(output)
+            cycle = report["calibration"]
+            self.assertEqual([row["number"] for row in report["rows"]], [2])
+            self.assertEqual(report["rows"][0]["tier"], "review")  # 원격 설정으로 분류
+            self.assertEqual((cycle["since"], cycle["until"], cycle["config_sha"]),
+                             (changed, learn.utc_stamp(learn.snapshot_end(later)), fake.config_sha))
+            self.assertFalse(fake.did("GET", "pulls/3/files"))
+            self.assertFalse((root / "REVIEW.md").exists())  # 자동 기록하지 않음
+            (root / "REVIEW.md").write_text(cycle["mark"], encoding="utf-8")
+            again = learn.upkeep("o/r", root, now=later + learn.timedelta(days=1))["config_changed"]
+            self.assertEqual((again["since"], again["merged_since"], again["due"]), (cycle["until"], 0, False))
+            fake.pulls[23] = raw_pr(23, ["README.md"], state="closed", merged_at=learn.utc_stamp(later))
+            new, _ = learn.calibrate("o/r", root, 7, now=later + learn.timedelta(days=2))
+            self.assertEqual([row["number"] for row in new["rows"]], [23])
+            fake.config_sha = "f" * 40  # 설정 변경 뒤에는 이전 표식을 재사용하지 않음
+            fake.config_changed = learn.utc_stamp(later)
+            reset = learn.upkeep("o/r", root, now=later + learn.timedelta(days=3))["config_changed"]
+            self.assertEqual((reset["since"], reset["merged_since"], reset["due"]), (fake.config_changed, 0, False))
+        self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
+
+    def test_calibration_does_not_propose_a_marker_for_incomplete_or_changed_evidence(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"], state="closed",
+                                          merged_at="2026-11-22T00:00:00Z", changed_files=2)]))
+        fake.config_changed = "2026-11-21T00:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = learn.when("2026-12-11T00:00:00Z")
+            with self.assertRaisesRegex(gate.GateError, "파일 목록이 불완전"):
+                learn.calibrate("o/r", root, 7, now=now)
+            fake.pulls[1]["changed_files"] = 1
+            fake.before.append(("/pulls/1/files", lambda: setattr(fake, "config_sha", "f" * 40)))
+            with self.assertRaisesRegex(gate.GateError, "설정이 바뀌었어요"):
+                learn.calibrate("o/r", root, 7, now=now)
+            with contextlib.redirect_stderr(io.StringIO()):
+                code, output = out(learn.main, ["audit", "--repo", "o/r", "--calibrate", "--max", "1"])
+            self.assertEqual((code, output), (1, ""))
+            self.assertFalse((root / "REVIEW.md").exists())
 
     def test_audit_counts_reverts_and_quick_fixes(self):
         def merged(number, files, day, **extra):

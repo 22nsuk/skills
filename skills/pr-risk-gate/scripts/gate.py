@@ -51,7 +51,7 @@ DEFAULTS = {
             "**/composer.json", "**/composer.lock", "**/CMakeLists.txt", "**/*.cmake",
         ],
         # critical 경로 규칙 안에서 빼는 좁은 부분(이슈 양식, CI 스크립트의 테스트 등). 걸린 파일은 경로 규칙만 건너뛰고
-        # 키워드부터 나머지 규칙을 그대로 받는다. 허용 목록에 넣지 않았다면 review로 남는다.
+        # 키워드부터 나머지 규칙을 그대로 받는다. 조건부 허용 코드와 함께 온 테스트도 기존 규칙대로 본다.
         "critical_except": [],
         "critical_keywords": [
             "auth", "oauth", "login", "signin", "signup", "sso", "saml", "jwt", "session", "password",
@@ -840,7 +840,7 @@ def upkeep_note(repo, cfg):
     if len(rows) < cfg.remind_lessons:
         return None
     return (f"머지된 PR {len({row['number'] for row in rows})}건에 적힌 '다음에도 지킬 것' {len(rows)}줄이 아직 REVIEW.md로 옮겨지지 않았어요. "
-            f"모아 보기: <code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
+            f"(최근 갱신된 닫힌 PR 최대 100건 기준) 모아 보기: <code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
 
 
 def publish(repo, number, result, labels, *, merge_note=None, cfg=None):

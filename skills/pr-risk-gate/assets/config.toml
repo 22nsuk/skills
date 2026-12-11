@@ -31,7 +31,8 @@ critical = [
 
 # 위의 경로 규칙 안에서 빼는 좁은 부분. 넓은 규칙(".github/**", "scripts/**")은 그대로 두고, 그 안에서 사람이 훑어보면
 # 충분한 것만 적어요. 예: [".github/ISSUE_TEMPLATE/**", "scripts/test_*.py"]
-# 걸린 파일은 경로 규칙만 건너뛰고 키워드부터 나머지 규칙을 그대로 받아요. safe에 넣지 않았다면 review로 남아요.
+# 걸린 파일은 경로 규칙만 건너뛰어요. safe, safe_with_tests 또는 조건부 코드와 함께 온 테스트 규칙으로 auto가 될 수도 있어요.
+# 반드시 사람이 봐야 하는 파일은 review로 지정하세요.
 # 게이트 자신의 파일(.github/pr-risk-gate/)과 워크플로(.github/workflows/)는 여기 적어도 빠지지 않아요.
 critical_except = []
 
@@ -118,7 +119,7 @@ hold_label = "gate:hold"  # 이 라벨이 붙은 PR은 critical로 봐요. 사�
 
 [upkeep]
 # 머지된 PR 본문의 "다음에도 지킬 것" 줄이 REVIEW.md로 옮겨지지 않은 채 이만큼 쌓이면 게이트 코멘트와 sweep 끝에 한 줄로 알려요.
-# REVIEW.md의 <!-- gate:lessons-through 날짜 --> 표식 뒤에 머지된 PR만 세요. 0이면 알리지 않아요.
+# 최근 갱신된 닫힌 PR 최대 100건에서 REVIEW.md의 검토 표식 뒤에 머지된 PR만 세요. 0이면 알리지 않아요.
 lessons = 5
 
 [notes]

@@ -6,12 +6,15 @@
 gate.py 옆에 두고 쓴다(스킬 폴더의 scripts/, 설치된 저장소의 .github/pr-risk-gate/).
 """
 import argparse
+import base64
 import json
 import re
 import sys
+import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate  # noqa: E402
@@ -179,6 +182,89 @@ def learn(repo, days, git_dir, limit):
 
 # 설정을 바꾼 뒤 이만큼 지나면 백테스트를 다시 본다. PR이 20건 미만이면 비율을 근거로 쓰지 않는다는 기준과 같은 수다.
 RECHECK_DAYS, RECHECK_SOON_DAYS, RECHECK_PRS = 14, 7, 20
+CALIBRATED = re.compile(r"<!--\s*gate:calibrated\s+(\S+)\s+(\S+)\s+([0-9a-f]{40,64})\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*-->")
+CONFIG_PATH = gate.OWN_DIR + "config.toml"
+
+
+def utc_stamp(at):
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def scan_merged(repo, until):
+    """수동 돌보기의 전체 조회. PR의 생성 순서와 모든 상태를 써서 닫힘/본문 수정 때문에 페이지가 밀리지 않게 한다.
+
+    실행을 시작하기 전 완료된 초까지만 포함한다. API 실패/중복은 부분 결과로 완료 표식을 만들지 않고 실패한다.
+    자동 코멘트는 이 경로를 쓰지 않는다.
+    """
+    root = gate.pull_endpoint(repo, 1).rsplit("/", 1)[0]
+    found, seen, page = [], set(), 1
+    while True:
+        batch = gate.gh(f"{root}?state=all&sort=created&direction=asc&per_page=100&page={page}")
+        if not isinstance(batch, list):
+            raise gate.GateError("PR 목록을 끝까지 읽지 못했어요. 완료 표식을 갱신하지 마세요.")
+        for item in batch:
+            number = item["number"]
+            if number in seen:
+                raise gate.GateError("PR 페이지가 겹쳤어요. 다시 조회하고 완료 표식을 갱신하세요.")
+            seen.add(number)
+            if item.get("merged_at") and when(item["merged_at"]) <= until:
+                found.append(item)
+        if len(batch) < 100:
+            return found
+        page += 1
+
+
+def config_revision(repo):
+    """기본 브랜치에서 설정을 마지막으로 바꾼 커밋. 읽기 오류를 '설정 없음'으로 바꾸지 않는다."""
+    root = gate.pull_endpoint(repo, 1).rsplit("/pulls/", 1)[0]
+    branch = gate.gh(root).get("default_branch")
+    if not branch:
+        raise gate.GateError("기본 브랜치를 찾지 못했어요.")
+    commits = gate.gh(f"{root}/commits?path={CONFIG_PATH}&sha={quote(branch, safe='')}&per_page=1")
+    if not commits:
+        return None
+    return {"branch": branch, "sha": commits[0]["sha"], "at": commits[0]["commit"]["committer"]["date"]}
+
+
+def calibration_key(repo, revision):
+    return (repo.lower(), quote(revision["branch"], safe=""), revision["sha"])
+
+
+def calibration_start(repo, revision, review, until):
+    """같은 저장소·기본 브랜치·설정 커밋에서 실제로 검토를 마친 범위만 이어서 본다."""
+    changed = when(revision["at"])
+    key = calibration_key(repo, revision)
+    completed = []
+    for owner_repo, branch, sha, stamp in CALIBRATED.findall(review):
+        if (owner_repo.lower(), branch, sha) == key:
+            try:
+                at = when(stamp)
+            except ValueError:
+                continue
+            if changed <= at <= until:
+                completed.append(at)
+    return max(completed, default=changed)
+
+
+def calibration_items(pulls, revision, since, until):
+    """보정 알림과 실제 백테스트가 공유하는 정확한 범위 (since, until]."""
+    return sorted((item for item in pulls
+                   if item["base"]["ref"] == revision["branch"] and since < when(item["merged_at"]) <= until),
+                  key=lambda item: (item["merged_at"], item["number"]), reverse=True)
+
+
+def snapshot_end(now):
+    # GitHub 시각은 초 단위다. 진행 중인 초의 병합을 검토 완료 범위에 넣지 않는다.
+    return now.replace(microsecond=0) - timedelta(seconds=1)
+
+
+def review_text(git_dir):
+    path = Path(git_dir, "REVIEW.md")
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def calibration_marker(repo, revision, until):
+    return "<!-- gate:calibrated " + " ".join((*calibration_key(repo, revision), utc_stamp(until))) + " -->"
 
 
 def origin_repo(git_dir):
@@ -194,34 +280,65 @@ def origin_repo(git_dir):
 
 
 def upkeep(repo, git_dir, now=None):
-    """밀린 일 두 가지. 교훈: REVIEW.md의 표식 뒤에 머지된 PR의 '다음에도 지킬 것' 줄. 보정: 설정을 마지막으로 바꾼 뒤 지난 날과 PR 수."""
+    """교훈 검토 표식과 설정 보정 주기. 이 명령은 부분 조회를 완료로 보고하지 않는다."""
     now = now or datetime.now(timezone.utc)
-    review = Path(git_dir, "REVIEW.md")
-    through = gate.lessons_through(review.read_text(encoding="utf-8") if review.is_file() else "")
-    pulls = gate.recently_closed(repo)
+    until = snapshot_end(now)
+    review = review_text(git_dir)
+    through = gate.lessons_through(review)
+    pulls = scan_merged(repo, until)
     lessons = gate.lessons_after(pulls, through)
+    revision = config_revision(repo)
     changed = None
-    # 적용되는 설정은 기본 브랜치의 것이라 거기서 마지막으로 바뀐 때를 본다. 로컬 기록은 얕게 받은 폴더에서 날짜가 틀린다.
-    try:
-        commits = gate.gh(f"repos/{repo}/commits?path={gate.OWN_DIR}config.toml&per_page=1")
-    except gate.GateError:
-        commits = []
-    if commits:
-        at = when(commits[0]["commit"]["committer"]["date"])
-        merged = sum(1 for item in pulls if item.get("merged_at") and when(item["merged_at"]) > at)
-        days = (now - at).days
-        changed = {"date": at.strftime("%Y-%m-%d"), "commit": commits[0]["sha"][:7], "days": days, "merged_since": merged,
+    if revision:
+        at = when(revision["at"])
+        since = calibration_start(repo, revision, review, until)
+        merged = len(calibration_items(pulls, revision, since, until))
+        days = max(0, (now - since).days)
+        changed = {"date": at.strftime("%Y-%m-%d"), "commit": revision["sha"][:7],
+                   "sha": revision["sha"], "branch": revision["branch"],
+                   "since": utc_stamp(since), "until": utc_stamp(until), "days": days, "merged_since": merged,
                    "due": days >= RECHECK_DAYS or (days >= RECHECK_SOON_DAYS and merged >= RECHECK_PRS)}
-    return {"repo": repo, "review_exists": review.is_file(), "through": through, "lessons": lessons,
+    return {"repo": repo, "review_exists": Path(git_dir, "REVIEW.md").is_file(), "through": through,
+            "scanned_until": utc_stamp(until), "lessons": lessons,
             "mark": lessons[-1]["merged_at"] if lessons else "", "config_changed": changed}
+
+
+def calibrate(repo, git_dir, fix_days, now=None):
+    """같은 보정 범위 전체를 실제 기본 브랜치 설정으로 백테스트한다. 승인용 표식은 완료된 조회/검사 뒤에만 제안한다."""
+    now = now or datetime.now(timezone.utc)
+    until = snapshot_end(now)
+    revision = config_revision(repo)
+    if not revision:
+        raise gate.GateError("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요.")
+    since = calibration_start(repo, revision, review_text(git_dir), until)
+    if since > until:
+        raise gate.GateError("아직 확인할 수 있는 보정 기간이 없어요. 완료 표식을 갱신하지 마세요.")
+    raw = gate.gh(f"repos/{repo}/contents/{CONFIG_PATH}?ref={revision['sha']}")
+    try:
+        cfg = gate.Config(tomllib.loads(base64.b64decode(raw["content"]).decode("utf-8")),
+                          source=f"{CONFIG_PATH}@{revision['sha']}")
+    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+        raise gate.GateError("기본 브랜치의 설정 파일을 읽지 못했어요.") from error
+    items = calibration_items(scan_merged(repo, until), revision, since, until)
+    prs = [gate.fetch_pr(repo, item["number"], raw=item) for item in items]
+    if any(pr.get("incomplete") for pr in prs):
+        raise gate.GateError("파일 목록이 불완전한 PR이 있어요. 보정 완료 표식을 갱신하지 마세요.")
+    report = audit(repo, (until - since).days, len(prs), cfg, fix_days, prs)
+    if config_revision(repo) != revision:
+        raise gate.GateError("보정 중 기본 브랜치의 설정이 바뀌었어요. 새 설정으로 다시 확인하세요.")
+    report["calibration"] = {"branch": revision["branch"], "config_sha": revision["sha"],
+                             "since": utc_stamp(since), "until": utc_stamp(until),
+                             "mark": calibration_marker(repo, revision, until)}
+    return report, cfg
 
 
 def render_upkeep(report):
     lessons, through = report["lessons"], report["through"]
     out = ["## 교훈 (PR 본문의 '다음에도 지킬 것')", ""]
     out.append(f"REVIEW.md의 표식: {through}까지 검토함." if through
-               else "REVIEW.md에 검토 표식이 아직 없어요. 최근에 닫힌 PR 100건 안에서 머지된 것을 전부 봤어요."
-               if report["review_exists"] else "이 폴더에 REVIEW.md가 없어요. 최근에 닫힌 PR 100건 안에서 머지된 것을 전부 봤어요.")
+               else "REVIEW.md에 검토 표식이 아직 없어요. 전체 PR 페이지를 읽었어요."
+               if report["review_exists"] else "이 폴더에 REVIEW.md가 없어요. 전체 PR 페이지를 읽었어요.")
+    out.append(f"조회 범위: {report['scanned_until']}까지 머지된 PR.")
     if lessons:
         numbers = sorted({row["number"] for row in lessons})
         out += [f"그 뒤 머지된 PR {len(numbers)}건에 {len(lessons)}줄이 남아 있어요.", ""]
@@ -239,12 +356,14 @@ def render_upkeep(report):
     if not changed:
         out.append("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요. 게이트가 기본 브랜치에 올라가 있는지 확인해요.")
     else:
-        out.append(f"config.toml을 마지막으로 바꾼 것은 {changed['days']}일 전이에요 ({changed['date']}, {changed['commit']}). "
-                   f"그 뒤 머지된 PR은 {changed['merged_since']}건이에요(최근에 닫힌 100건 안에서 셈).")
+        out.append(f"config.toml의 마지막 변경: {changed['date']} ({changed['commit']}). "
+                   f"보정 기준: {changed['since']} ({changed['days']}일 전).")
+        out.append(f"그 뒤 {changed['until']}까지 기본 브랜치({changed['branch']})로 머지된 PR은 {changed['merged_since']}건이에요.")
         if changed["due"]:
             small = f" PR이 {RECHECK_PRS}건 미만이라 비율은 근거로 쓰지 않아요." if changed["merged_since"] < RECHECK_PRS else ""
             out += [f"백테스트를 다시 볼 때예요.{small}",
-                    f"python {gate.OWN_DIR}learn.py audit --repo {report['repo']} --days {max(changed['days'], 1)}"]
+                    f"python {gate.OWN_DIR}learn.py audit --repo {report['repo']} --calibrate --git .",
+                    "대상 저장소 루트에서 실행해요. 결과를 검토하고 확정한 뒤에만 출력된 보정 표식을 REVIEW.md에 적어요."]
         else:
             out.append(f"아직 일러요. {RECHECK_DAYS}일이 지나거나, {RECHECK_SOON_DAYS}일이 지나고 PR이 {RECHECK_PRS}건 쌓이면 다시 봐요.")
     return "\n".join(out)
@@ -436,7 +555,9 @@ def after_merge(row):
 
 def render_audit(report, cfg):
     total = report["prs"] or 1
-    out = [f"## 백테스트: {report['repo']} · 최근 {report['days']}일 · 머지된 PR {report['prs']}건", "",
+    cycle = report.get("calibration")
+    period = (f"{cycle['branch']} · ({cycle['since']}, {cycle['until']}]" if cycle else f"최근 {report['days']}일")
+    out = [f"## 백테스트: {report['repo']} · {period} · 머지된 PR {report['prs']}건", "",
            f"지금 설정({cfg.source})을 그때 썼다면 어떻게 나뉘었을지 본 것이에요.", "",
            "| 등급 | PR | 비율 | 되돌려짐 | 후속 수정이 가리킴 | 같은 파일 곧 수정(어림) |", "| --- | --- | --- | --- | --- | --- |"]
     for tier, stats in report["tiers"].items():
@@ -507,6 +628,9 @@ def render_audit(report, cfg):
                     "`authors.auto_bots`에 봇을, `paths.bot_updates`에 위 경로를 적고 `--compare`로 확인하세요."]
     if report["prs"] < 20:
         out += ["", f"PR이 {report['prs']}건뿐이라 비율을 믿기 어려워요. 등급 조정 근거로 쓰기엔 부족해요."]
+    if cycle:
+        out += ["", "결과를 검토하고 사용자가 확정한 뒤에만 REVIEW.md의 보정 표식을 이 줄로 바꿔요(설정을 유지할 때도):",
+                cycle["mark"]]
     return "\n".join(out)
 
 
@@ -563,9 +687,11 @@ def main(argv=None):
     one.add_argument("--out", type=Path, default=Path("review-candidates.json"))
     two = sub.add_parser("audit", help="머지된 PR에 지금 설정을 적용해 본다 (백테스트)")
     two.add_argument("--repo", required=True)
-    two.add_argument("--config", type=Path, default=Path(".github/pr-risk-gate/config.toml"))
-    two.add_argument("--days", type=int, default=90)
-    two.add_argument("--max", type=int, default=200)
+    two.add_argument("--config", type=Path, help="기본값: .github/pr-risk-gate/config.toml")
+    two.add_argument("--days", type=int, help="일반 백테스트 기간 (기본 90)")
+    two.add_argument("--max", type=int, help="일반 백테스트 최대 PR 수 (기본 200)")
+    two.add_argument("--calibrate", action="store_true", help="기본 브랜치의 설정과 정확한 보정 기간으로 전체 백테스트")
+    two.add_argument("--git", type=Path, default=Path("."), help="보정 표식이 있는 REVIEW.md의 저장소 루트")
     two.add_argument("--fix-days", type=int, default=7)
     two.add_argument("--json", action="store_true")
     two.add_argument("--prs", type=Path, help="받은 PR을 이 파일에 두고 다음부터 다시 받지 않는다 (설정을 바꿔 가며 볼 때)")
@@ -585,15 +711,22 @@ def main(argv=None):
             print(f"리뷰 댓글 {data['review_comments']}개(폴더 {len(data['review_areas'])}곳), "
                   f"수정·되돌림 커밋 {len(data['fix_commits'])}개, hotspot 후보 {len(data['hotspot_candidates'])}개, "
                   f"PR에 적힌 규칙 후보 {len(data['lessons'])}개 → {args.out}")
+        elif args.calibrate:
+            if any(value is not None for value in (args.config, args.days, args.max, args.prs, args.compare)):
+                raise gate.GateError("--calibrate는 --config, --days, --max, --prs, --compare와 함께 쓰지 않아요.")
+            report, cfg = calibrate(args.repo, args.git, args.fix_days)
+            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_audit(report, cfg))
         else:
-            cfg = gate.load_config(args.config)
-            prs = cached_prs(args.repo, args.days, args.max, args.prs)
-            report = audit(args.repo, args.days, args.max, cfg, args.fix_days, prs)
+            cfg = gate.load_config(args.config or Path(CONFIG_PATH))
+            days = 90 if args.days is None else args.days
+            limit = 200 if args.max is None else args.max
+            prs = cached_prs(args.repo, days, limit, args.prs)
+            report = audit(args.repo, days, limit, cfg, args.fix_days, prs)
             if args.compare:
                 if not args.compare.is_file():
                     raise gate.GateError(f"후보 설정 파일이 없어요: {args.compare}")
                 other = gate.load_config(args.compare)
-                after = audit(args.repo, args.days, args.max, other, args.fix_days, prs)
+                after = audit(args.repo, days, limit, other, args.fix_days, prs)
                 print(json.dumps({"before": report, "after": after}, ensure_ascii=False, indent=2) if args.json
                       else render_compare(report, after, cfg, other))
             else:
