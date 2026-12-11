@@ -1,3 +1,4 @@
 * text=auto eol=lf
-# manual-handoff's SHA256SUMS.txt covers this captured test output byte for byte, CRLF included.
+# manual-handoff's SHA256SUMS.txt covers this captured test output byte for byte, so it keeps the
+# line endings of the run that captured it (CRLF when captured on Windows, LF on Linux).
 mods/manual-handoff/docs/package-tests.txt -text

@@ -2,7 +2,11 @@
 
 **`/handoff`로 새 대화용 인계 자료를 만들고, 원래 대화는 남겨두는 독립 Claude Code 모드입니다.** 기존 `handoff-compact` 저장소나 PR을 변경하지 않는 독립 플러그인입니다. 이번 ZIP은 마켓플레이스 묶음이 아니라 **직접 가져오기용 단일 플러그인**입니다.
 
-현재 상태: Claude Code 2.1.332 엔진의 `claude plugin validate`와 `claude plugin test`(엔진 위 8개 시나리오, 미리보기는 terminal·desktop·vscode·mobile), 로컬 회귀 검사, 패키지 검사를 통과했습니다. **업로드·동기화 뒤 실제 Desktop 세션의 동작, 실모델의 인계 품질, 캐시·사용량 효과는 아직 검증하지 않았습니다.** 중요한 작업에 쓰기 전 [실환경 확인 절차](docs/LIVE-CHECK.md)를 사용하세요.
+현재 상태: 0.1.3은 Claude Code 2.1.332 엔진의 `claude plugin validate`와 `claude plugin test`(엔진 위 8개 시나리오, 미리보기는 terminal·desktop·vscode·mobile), 로컬 회귀 검사, 패키지 검사를 통과했습니다. 2026-12-12에는 Linux에서 로컬 회귀 검사와 패키지 검사를 다시 실행했고, `claude plugin validate`는 Claude Code 2.1.346으로 다시 통과를 확인했습니다. 그 환경은 정책으로 훅 모듈을 꺼 두어 `claude plugin test`는 다시 실행하지 못했습니다. 실행 기록은 [검증 보고서](docs/TEST-REPORT.md)에 있습니다.
+
+**실사용으로 확인한 것.** 0.1.3 ZIP을 업로드해 Claude Desktop의 Code 세션에서 불러왔습니다(2026-12-04부터 12-05까지). 실제 세션에서 `/handoff help`를 실행했습니다. 2026-12-05에는 작업 중이던 세션에서 인계 자료를 한 번 생성했습니다. 인계 파일은 207줄이었고 일곱 항목 제목이 모두 있었으며, 시작 문구로 연 새 세션이 그 파일을 읽고 작업을 이어갔습니다.
+
+**실사용으로 아직 확인하지 않은 것.** `show`, `copy`, `copy body`, 추가 초점 인자는 실제 세션에서 확인하지 않았습니다. 인계 품질은 위 한 번의 사용 밖에서는 확인하지 않았습니다. 캐시·사용량 효과도 확인하지 않았습니다. 중요한 작업에 쓰기 전 [실환경 확인 절차](docs/LIVE-CHECK.md)를 사용하세요.
 
 ## 동작
 
@@ -73,7 +77,9 @@ claude --plugin-dir "C:\Downloads\manual-handoff-v0.1.3.zip"
 
 Mods가 허용된 최근 Claude Code 빌드가 필요합니다. 타입 파일 없는 모드의 기본 형식은 공식 문서상 2.1.299 이상이지만, 그 버전만으로 사용 중인 호스트의 모든 API 호환성을 보장하지는 않습니다. Desktop 앱 버전과 내부 Claude Code 엔진 버전은 다른 번호입니다.
 
-**실제 사용자 계정의 ZIP 업로드와 업로드 후 Desktop 세션 로딩은 아직 확인하지 않았습니다.** native `claude plugin validate`·`claude plugin test`는 Windows의 Claude Code 2.1.321에서 통과했습니다. 엔진 테스트는 엔진이 모듈을 실제로 불러오고 화면 트리를 각 화면의 요소 표로 검사하지만, 모델·파일·클립보드는 테스트가 대신 응답합니다.
+실제 계정의 ZIP 업로드와 업로드 뒤 Desktop Code 세션 로딩은 0.1.3 ZIP으로 확인했습니다(2026-12-04부터 12-05까지). `/handoff help` 실행과 한 번의 인계 생성도 실제 세션에서 확인했습니다. **`show`, `copy`, `copy body`, 추가 초점 인자는 실제 세션에서 아직 확인하지 않았습니다.**
+
+0.1.3은 Claude Code 2.1.332에서 native `claude plugin validate`·`claude plugin test`를 통과했습니다. 2.1.321은 0.1.2를 Windows에서 검사할 때의 버전입니다. 2026-12-12의 재실행에서는 Linux의 Claude Code 2.1.346으로 `claude plugin validate`만 통과를 확인했습니다. 엔진 테스트는 엔진이 모듈을 실제로 불러오고 화면 트리를 각 화면의 요소 표로 검사하지만, 모델·파일·클립보드는 테스트가 대신 응답합니다.
 
 실행에는 npm·Python 설치나 빌드가 필요 없습니다. Node.js 20 이상은 오프라인 검사, Python 3.10 이상은 ZIP 재생성·ZIP 경계 검사에만 사용합니다.
 
@@ -165,7 +171,7 @@ python tools/package.py build ../manual-handoff-v0.1.3.zip
 python tools/package.py check ../manual-handoff-v0.1.3.zip
 ```
 
-`npm run check`는 `claude` CLI(또는 `CLAUDE_CODE_EXECPATH`)가 있으면 위 두 엔진 검사도 함께 실행하고, 없으면 실행하지 않았다고 표시합니다. `tests/*.mjs`는 직접 만든 모의 호스트라서 엔진의 정적 규칙을 보지 못합니다. 0.1.1의 결함을 여기서 놓쳤습니다.
+`npm run check`는 `claude` CLI(또는 `CLAUDE_CODE_EXECPATH`)가 있으면 위 두 엔진 검사도 함께 실행하고, 없으면 실행하지 않았다고 표시합니다. CLI가 있어도 훅 모듈을 꺼 둔 환경에서는 `claude plugin test`가 거절되어 `npm run check`가 실패로 끝납니다(2.1.346에서 확인). `tests/*.mjs`는 직접 만든 모의 호스트라서 엔진의 정적 규칙을 보지 못합니다. 0.1.1의 결함을 여기서 놓쳤습니다.
 
 `build`는 기존 출력 ZIP을 덮어쓰지 않습니다. 이미 파일이 있으면 다른 출력 이름을 사용하세요. ZIP에는 최상위 매니페스트, 런타임 코드, 문서, 검사 코드와 파일별 SHA-256 목록이 들어갑니다. 검사는 과거처럼 마켓플레이스 안에 중첩된 매니페스트, 누락된 모듈/가져오기 경로, 복수 매니페스트를 거절합니다. 이 검사 통과가 서버 업로드 승인이나 호스트에서의 실행 성공을 보장하지는 않습니다.
 

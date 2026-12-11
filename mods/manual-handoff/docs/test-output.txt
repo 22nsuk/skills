@@ -1,94 +1,524 @@
 
-> manual-handoff@0.1.2 test
+> manual-handoff@0.1.3 test
 > node --test tests/all.test.mjs
 
-✔ one request: save sources first, fork once, verify body and manifest, remember a pointer (9.2071ms)
-✔ long Korean text, CRLF, blank lines and emoji reconstruct exactly, including beyond 4 MiB (134.2483ms)
-✔ mixed tool-result/user rows and markup are preserved as data, not silently dropped (0.2012ms)
-✔ the exported scope warns at the host 4096-entry limit rather than claiming all history (1.0173ms)
-✔ empty user-role text is accounted for but image bytes are not invented (0.2155ms)
-✔ file and skill facts come from structured tools, including drive paths outside the home (0.1252ms)
-✔ the latest assistant answer is supplied to a fork that may not have seen its own final reply (2.169ms)
-✔ JSONL segmentation does not split surrogate pairs, and preserves controls and lone surrogates (2.2822ms)
-✔ path resolution: USERPROFILE before HOME (0.1592ms)
-✔ path resolution: HOME on Linux (0.1465ms)
-✔ path resolution: config directory (0.0973ms)
-✔ path resolution: explicit archive (0.0591ms)
-✔ path resolution: tilde backslash (0.0489ms)
-✔ unsafe/ambiguous Windows path is refused: "C:notes" (0.7641ms)
-✔ unsafe/ambiguous Windows path is refused: "\\notes" (0.2429ms)
-✔ unsafe/ambiguous Windows path is refused: "/notes" (0.1987ms)
-✔ unsafe/ambiguous Windows path is refused: "\\\\server\\share" (0.1668ms)
-✔ unsafe/ambiguous Windows path is refused: "\\\\?\\C:\\path" (0.1849ms)
-✔ unsafe/ambiguous Windows path is refused: "C:/x/../y" (0.1868ms)
-✔ unsafe/ambiguous Windows path is refused: "%USERPROFILE%/notes" (0.1641ms)
-✔ unsafe/ambiguous Windows path is refused: "C:/secret\nnext" (0.163ms)
-✔ unsafe/ambiguous Windows path is refused: "C:/bad?name" (0.1717ms)
-✔ missing home is not converted into an implicit current-folder archive (0.2785ms)
-✔ source write failure stops before spending a model call (0.3242ms)
-✔ source read-back mismatch stops before a model call (0.309ms)
-✔ failed generation retains sources but does not publish a completed handoff: no result (0.4385ms)
-✔ failed generation retains sources but does not publish a completed handoff: API error (0.4208ms)
-✔ failed generation retains sources but does not publish a completed handoff: no snapshot (0.5051ms)
-✔ failed generation retains sources but does not publish a completed handoff: empty response (0.5306ms)
-✔ failed generation retains sources but does not publish a completed handoff: truncated output (0.4188ms)
-✔ failed generation retains sources but does not publish a completed handoff: missing section (0.427ms)
-✔ thrown fork leaves recovery sources and does not retry or call compact (0.4578ms)
-✔ final write failure keeps generated text copyable without claiming a usable file bundle: /handoff.md (0.6752ms)
-✔ final write failure keeps generated text copyable without claiming a usable file bundle: /manifest.json (0.5913ms)
-✔ pointer storage failure does not misreport verified files as lost (0.6093ms)
-✔ existing output is never deliberately overwritten (0.2933ms)
-✔ parallel sessions and repeated manual exports get different folders, leaving old files intact (1.1622ms)
-✔ simultaneous commands share the in-flight attempt and spend only one fork (0.8037ms)
-✔ an already aborted command makes no model request and writes nothing (0.1334ms)
-✔ cancellation during a fork does not publish its late result (0.4388ms)
-✔ a UI discard request suppresses the result without pretending to abort the provider (0.4117ms)
-✔ new conversation content during generation invalidates the snapshot (0.511ms)
-✔ session switch during generation does not show the old job as completed in the new session (0.4484ms)
-✔ working main session and active or unknown subagent status are refused (0.2625ms)
-✔ unknown agent availability fails closed; no full-session summarization while status is unknown (0.085ms)
-✔ new subagent work starting while the fork runs blocks publication (0.6588ms)
-✔ a restored result is integrity-checked and labelled historical, without another model call (0.9312ms)
-✔ reload detects changed saved content: handoff (0.6345ms)
-✔ reload detects changed saved content: source (0.7386ms)
-✔ another session or work folder cannot automatically consume the last pointer (0.6647ms)
-✔ an out-of-scope stored pointer is not followed (0.1283ms)
-✔ copy failure is reported and does not launch PowerShell or fill/send the prompt (0.7409ms)
-✔ copy body does not pretend that raw source files were also put on the clipboard (0.538ms)
-✔ generation does not mutate or shorten the live message array (0.5345ms)
-✔ parser keeps arbitrary focus and provides an escape for reserved words (0.1289ms)
-✔ structural validation is separate from content verification (0.1828ms)
-✔ hooks register a manual command, not compaction or model-routing hooks; nothing runs on startup (0.3232ms)
-✔ an existing /handoff is not overwritten or intercepted, and its owner is named (0.1802ms)
-✔ a reload re-registers over its own earlier /handoff instead of yielding to itself (0.0824ms)
-✔ every other owner of /handoff is yielded to, including a plugin the engine cannot name (0.0642ms)
-✔ generation progress asks for redraws through the running hook, not a stored host (0.9568ms)
-✔ session end clears the band and redraws it (0.6836ms)
-✔ a later main turn marks the shown result historical and redraws it (0.8206ms)
-✔ programmatic plugin invocation does not silently trigger a handoff (0.1095ms)
-✔ command integration renders plain-text preview by requestId on desktop, terminal and vscode without reinjecting the summary (0.6699ms)
-✔ under-survey UI is left alone (0.1596ms)
-✔ help and show without a saved result cost no model call and create no files (0.1101ms)
-✔ real local filesystem: new Unicode/space directories, UTF-8 exact readback and reload (31.4242ms)
-✔ focus is recorded verbatim even when the summarizer overlooks it (0.8284ms)
-✔ user-role text appended after the final assistant answer is supplied to the fork (0.8535ms)
-✔ a later failed export does not erase the previous successful pointer or files (0.7493ms)
-✔ a changed main turn is not relabelled as a successful handoff (0.3694ms)
-✔ later work marks the ready snapshot historical instead of silently refreshing it (0.676ms)
-✔ new-instance settings cannot follow a pointer outside the configured archive root (0.6592ms)
-✔ an impossible segmentation width is rejected instead of looping on an emoji (0.1303ms)
-✔ an in-memory result cannot be copied after the host silently moves to another project (0.6476ms)
-✔ a restore completing after session.end cannot publish its previous session result (0.7665ms)
-✔ a restore completing after a new main turn does not overwrite the newer state (1.0382ms)
-✔ copy cannot export a still-working bundle or trigger a duplicate model request (0.6222ms)
-✔ a foreign pane is not intercepted even if its props contain our id (0.6607ms)
-✔ preview help uses the documented pane envelope before any handoff exists (0.1975ms)
-✔ preview navigation and copy use the current rendered result without another fork (1.3427ms)
-ℹ tests 82
-ℹ suites 0
-ℹ pass 82
-ℹ fail 0
-ℹ cancelled 0
-ℹ skipped 0
-ℹ todo 0
-ℹ duration_ms 294.8671
+TAP version 13
+# Subtest: one request: save sources first, fork once, verify body and manifest, remember a pointer
+ok 1 - one request: save sources first, fork once, verify body and manifest, remember a pointer
+  ---
+  duration_ms: 17.144804
+  type: 'test'
+  ...
+# Subtest: long Korean text, CRLF, blank lines and emoji reconstruct exactly, including beyond 4 MiB
+ok 2 - long Korean text, CRLF, blank lines and emoji reconstruct exactly, including beyond 4 MiB
+  ---
+  duration_ms: 233.645371
+  type: 'test'
+  ...
+# Subtest: mixed tool-result/user rows and markup are preserved as data, not silently dropped
+ok 3 - mixed tool-result/user rows and markup are preserved as data, not silently dropped
+  ---
+  duration_ms: 0.360111
+  type: 'test'
+  ...
+# Subtest: the exported scope warns at the host 4096-entry limit rather than claiming all history
+ok 4 - the exported scope warns at the host 4096-entry limit rather than claiming all history
+  ---
+  duration_ms: 1.915984
+  type: 'test'
+  ...
+# Subtest: empty user-role text is accounted for but image bytes are not invented
+ok 5 - empty user-role text is accounted for but image bytes are not invented
+  ---
+  duration_ms: 0.352031
+  type: 'test'
+  ...
+# Subtest: file and skill facts come from structured tools, including drive paths outside the home
+ok 6 - file and skill facts come from structured tools, including drive paths outside the home
+  ---
+  duration_ms: 0.294624
+  type: 'test'
+  ...
+# Subtest: the latest assistant answer is supplied to a fork that may not have seen its own final reply
+ok 7 - the latest assistant answer is supplied to a fork that may not have seen its own final reply
+  ---
+  duration_ms: 5.573573
+  type: 'test'
+  ...
+# Subtest: JSONL segmentation does not split surrogate pairs, and preserves controls and lone surrogates
+ok 8 - JSONL segmentation does not split surrogate pairs, and preserves controls and lone surrogates
+  ---
+  duration_ms: 3.490732
+  type: 'test'
+  ...
+# Subtest: path resolution: USERPROFILE before HOME
+ok 9 - path resolution: USERPROFILE before HOME
+  ---
+  duration_ms: 0.500945
+  type: 'test'
+  ...
+# Subtest: path resolution: HOME on Linux
+ok 10 - path resolution: HOME on Linux
+  ---
+  duration_ms: 0.471718
+  type: 'test'
+  ...
+# Subtest: path resolution: config directory
+ok 11 - path resolution: config directory
+  ---
+  duration_ms: 0.242509
+  type: 'test'
+  ...
+# Subtest: path resolution: explicit archive
+ok 12 - path resolution: explicit archive
+  ---
+  duration_ms: 0.102563
+  type: 'test'
+  ...
+# Subtest: path resolution: tilde backslash
+ok 13 - path resolution: tilde backslash
+  ---
+  duration_ms: 0.081407
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "C:notes"
+ok 14 - unsafe/ambiguous Windows path is refused: "C:notes"
+  ---
+  duration_ms: 1.867701
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "\\\\notes"
+ok 15 - unsafe/ambiguous Windows path is refused: "\\\\notes"
+  ---
+  duration_ms: 0.567292
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "/notes"
+ok 16 - unsafe/ambiguous Windows path is refused: "/notes"
+  ---
+  duration_ms: 0.50406
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "\\\\\\\\server\\\\share"
+ok 17 - unsafe/ambiguous Windows path is refused: "\\\\\\\\server\\\\share"
+  ---
+  duration_ms: 0.522879
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "\\\\\\\\?\\\\C:\\\\path"
+ok 18 - unsafe/ambiguous Windows path is refused: "\\\\\\\\?\\\\C:\\\\path"
+  ---
+  duration_ms: 0.567129
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "C:/x/../y"
+ok 19 - unsafe/ambiguous Windows path is refused: "C:/x/../y"
+  ---
+  duration_ms: 1.705968
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "%USERPROFILE%/notes"
+ok 20 - unsafe/ambiguous Windows path is refused: "%USERPROFILE%/notes"
+  ---
+  duration_ms: 0.620717
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "C:/secret\\nnext"
+ok 21 - unsafe/ambiguous Windows path is refused: "C:/secret\\nnext"
+  ---
+  duration_ms: 0.478931
+  type: 'test'
+  ...
+# Subtest: unsafe/ambiguous Windows path is refused: "C:/bad?name"
+ok 22 - unsafe/ambiguous Windows path is refused: "C:/bad?name"
+  ---
+  duration_ms: 0.513314
+  type: 'test'
+  ...
+# Subtest: missing home is not converted into an implicit current-folder archive
+ok 23 - missing home is not converted into an implicit current-folder archive
+  ---
+  duration_ms: 0.695242
+  type: 'test'
+  ...
+# Subtest: source write failure stops before spending a model call
+ok 24 - source write failure stops before spending a model call
+  ---
+  duration_ms: 0.859822
+  type: 'test'
+  ...
+# Subtest: source read-back mismatch stops before a model call
+ok 25 - source read-back mismatch stops before a model call
+  ---
+  duration_ms: 0.794346
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: no result
+ok 26 - failed generation retains sources but does not publish a completed handoff: no result
+  ---
+  duration_ms: 2.129169
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: API error
+ok 27 - failed generation retains sources but does not publish a completed handoff: API error
+  ---
+  duration_ms: 0.97691
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: no snapshot
+ok 28 - failed generation retains sources but does not publish a completed handoff: no snapshot
+  ---
+  duration_ms: 1.091574
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: empty response
+ok 29 - failed generation retains sources but does not publish a completed handoff: empty response
+  ---
+  duration_ms: 1.919087
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: truncated output
+ok 30 - failed generation retains sources but does not publish a completed handoff: truncated output
+  ---
+  duration_ms: 0.932406
+  type: 'test'
+  ...
+# Subtest: failed generation retains sources but does not publish a completed handoff: missing section
+ok 31 - failed generation retains sources but does not publish a completed handoff: missing section
+  ---
+  duration_ms: 0.931975
+  type: 'test'
+  ...
+# Subtest: thrown fork leaves recovery sources and does not retry or call compact
+ok 32 - thrown fork leaves recovery sources and does not retry or call compact
+  ---
+  duration_ms: 1.009228
+  type: 'test'
+  ...
+# Subtest: final write failure keeps generated text copyable without claiming a usable file bundle: /handoff.md
+ok 33 - final write failure keeps generated text copyable without claiming a usable file bundle: /handoff.md
+  ---
+  duration_ms: 1.712086
+  type: 'test'
+  ...
+# Subtest: final write failure keeps generated text copyable without claiming a usable file bundle: /manifest.json
+ok 34 - final write failure keeps generated text copyable without claiming a usable file bundle: /manifest.json
+  ---
+  duration_ms: 1.454261
+  type: 'test'
+  ...
+# Subtest: pointer storage failure does not misreport verified files as lost
+ok 35 - pointer storage failure does not misreport verified files as lost
+  ---
+  duration_ms: 1.84231
+  type: 'test'
+  ...
+# Subtest: existing output is never deliberately overwritten
+ok 36 - existing output is never deliberately overwritten
+  ---
+  duration_ms: 0.527735
+  type: 'test'
+  ...
+# Subtest: parallel sessions and repeated manual exports get different folders, leaving old files intact
+ok 37 - parallel sessions and repeated manual exports get different folders, leaving old files intact
+  ---
+  duration_ms: 3.110845
+  type: 'test'
+  ...
+# Subtest: simultaneous commands share the in-flight attempt and spend only one fork
+ok 38 - simultaneous commands share the in-flight attempt and spend only one fork
+  ---
+  duration_ms: 2.210207
+  type: 'test'
+  ...
+# Subtest: an already aborted command makes no model request and writes nothing
+ok 39 - an already aborted command makes no model request and writes nothing
+  ---
+  duration_ms: 0.228782
+  type: 'test'
+  ...
+# Subtest: cancellation during a fork does not publish its late result
+ok 40 - cancellation during a fork does not publish its late result
+  ---
+  duration_ms: 3.816766
+  type: 'test'
+  ...
+# Subtest: a UI discard request suppresses the result without pretending to abort the provider
+ok 41 - a UI discard request suppresses the result without pretending to abort the provider
+  ---
+  duration_ms: 1.289723
+  type: 'test'
+  ...
+# Subtest: new conversation content during generation invalidates the snapshot
+ok 42 - new conversation content during generation invalidates the snapshot
+  ---
+  duration_ms: 1.534873
+  type: 'test'
+  ...
+# Subtest: session switch during generation does not show the old job as completed in the new session
+ok 43 - session switch during generation does not show the old job as completed in the new session
+  ---
+  duration_ms: 1.014484
+  type: 'test'
+  ...
+# Subtest: working main session and active or unknown subagent status are refused
+ok 44 - working main session and active or unknown subagent status are refused
+  ---
+  duration_ms: 0.39362
+  type: 'test'
+  ...
+# Subtest: unknown agent availability fails closed; no full-session summarization while status is unknown
+ok 45 - unknown agent availability fails closed; no full-session summarization while status is unknown
+  ---
+  duration_ms: 0.143351
+  type: 'test'
+  ...
+# Subtest: new subagent work starting while the fork runs blocks publication
+ok 46 - new subagent work starting while the fork runs blocks publication
+  ---
+  duration_ms: 4.583537
+  type: 'test'
+  ...
+# Subtest: a restored result is integrity-checked and labelled historical, without another model call
+ok 47 - a restored result is integrity-checked and labelled historical, without another model call
+  ---
+  duration_ms: 2.220487
+  type: 'test'
+  ...
+# Subtest: reload detects changed saved content: handoff
+ok 48 - reload detects changed saved content: handoff
+  ---
+  duration_ms: 1.855157
+  type: 'test'
+  ...
+# Subtest: reload detects changed saved content: source
+ok 49 - reload detects changed saved content: source
+  ---
+  duration_ms: 1.63922
+  type: 'test'
+  ...
+# Subtest: another session or work folder cannot automatically consume the last pointer
+ok 50 - another session or work folder cannot automatically consume the last pointer
+  ---
+  duration_ms: 1.202847
+  type: 'test'
+  ...
+# Subtest: an out-of-scope stored pointer is not followed
+ok 51 - an out-of-scope stored pointer is not followed
+  ---
+  duration_ms: 0.204902
+  type: 'test'
+  ...
+# Subtest: copy failure is reported and does not launch PowerShell or fill/send the prompt
+ok 52 - copy failure is reported and does not launch PowerShell or fill/send the prompt
+  ---
+  duration_ms: 1.56205
+  type: 'test'
+  ...
+# Subtest: copy body does not pretend that raw source files were also put on the clipboard
+ok 53 - copy body does not pretend that raw source files were also put on the clipboard
+  ---
+  duration_ms: 1.179976
+  type: 'test'
+  ...
+# Subtest: generation does not mutate or shorten the live message array
+ok 54 - generation does not mutate or shorten the live message array
+  ---
+  duration_ms: 1.058478
+  type: 'test'
+  ...
+# Subtest: parser keeps arbitrary focus and provides an escape for reserved words
+ok 55 - parser keeps arbitrary focus and provides an escape for reserved words
+  ---
+  duration_ms: 0.21051
+  type: 'test'
+  ...
+# Subtest: structural validation is separate from content verification
+ok 56 - structural validation is separate from content verification
+  ---
+  duration_ms: 0.278365
+  type: 'test'
+  ...
+# Subtest: hooks register a manual command, not compaction or model-routing hooks; nothing runs on startup
+ok 57 - hooks register a manual command, not compaction or model-routing hooks; nothing runs on startup
+  ---
+  duration_ms: 0.711748
+  type: 'test'
+  ...
+# Subtest: an existing /handoff is not overwritten or intercepted, and its owner is named
+ok 58 - an existing /handoff is not overwritten or intercepted, and its owner is named
+  ---
+  duration_ms: 0.427225
+  type: 'test'
+  ...
+# Subtest: a reload re-registers over its own earlier /handoff instead of yielding to itself
+ok 59 - a reload re-registers over its own earlier /handoff instead of yielding to itself
+  ---
+  duration_ms: 0.178654
+  type: 'test'
+  ...
+# Subtest: every other owner of /handoff is yielded to, including a nameless plugin in a session this mod never registered in
+ok 60 - every other owner of /handoff is yielded to, including a nameless plugin in a session this mod never registered in
+  ---
+  duration_ms: 0.108507
+  type: 'test'
+  ...
+# Subtest: after this session registered /handoff, only a nameless plugin /handoff counts as its own
+ok 61 - after this session registered /handoff, only a nameless plugin /handoff counts as its own
+  ---
+  duration_ms: 0.068149
+  type: 'test'
+  ...
+# Subtest: a reload in the same session takes back its own nameless /handoff
+ok 62 - a reload in the same session takes back its own nameless /handoff
+  ---
+  duration_ms: 0.275908
+  type: 'test'
+  ...
+# Subtest: after yielding once, a later nameless /handoff is still not taken over
+ok 63 - after yielding once, a later nameless /handoff is still not taken over
+  ---
+  duration_ms: 0.175468
+  type: 'test'
+  ...
+# Subtest: generation progress asks for redraws through the running hook, not a stored host
+ok 64 - generation progress asks for redraws through the running hook, not a stored host
+  ---
+  duration_ms: 2.166783
+  type: 'test'
+  ...
+# Subtest: session end clears the band and redraws it
+ok 65 - session end clears the band and redraws it
+  ---
+  duration_ms: 4.403042
+  type: 'test'
+  ...
+# Subtest: a later main turn marks the shown result historical and redraws it
+ok 66 - a later main turn marks the shown result historical and redraws it
+  ---
+  duration_ms: 2.762856
+  type: 'test'
+  ...
+# Subtest: programmatic plugin invocation does not silently trigger a handoff
+ok 67 - programmatic plugin invocation does not silently trigger a handoff
+  ---
+  duration_ms: 0.208154
+  type: 'test'
+  ...
+# Subtest: command integration renders plain-text preview by requestId on desktop, terminal and vscode without reinjecting the summary
+ok 68 - command integration renders plain-text preview by requestId on desktop, terminal and vscode without reinjecting the summary
+  ---
+  duration_ms: 3.416122
+  type: 'test'
+  ...
+# Subtest: under-survey UI is left alone
+ok 69 - under-survey UI is left alone
+  ---
+  duration_ms: 0.306751
+  type: 'test'
+  ...
+# Subtest: help and show without a saved result cost no model call and create no files
+ok 70 - help and show without a saved result cost no model call and create no files
+  ---
+  duration_ms: 0.202779
+  type: 'test'
+  ...
+# Subtest: real local filesystem: new Unicode/space directories, UTF-8 exact readback and reload
+ok 71 - real local filesystem: new Unicode/space directories, UTF-8 exact readback and reload
+  ---
+  duration_ms: 11.210946
+  type: 'test'
+  ...
+# Subtest: focus is recorded verbatim even when the summarizer overlooks it
+ok 72 - focus is recorded verbatim even when the summarizer overlooks it
+  ---
+  duration_ms: 1.819672
+  type: 'test'
+  ...
+# Subtest: user-role text appended after the final assistant answer is supplied to the fork
+ok 73 - user-role text appended after the final assistant answer is supplied to the fork
+  ---
+  duration_ms: 1.532788
+  type: 'test'
+  ...
+# Subtest: a later failed export does not erase the previous successful pointer or files
+ok 74 - a later failed export does not erase the previous successful pointer or files
+  ---
+  duration_ms: 1.694556
+  type: 'test'
+  ...
+# Subtest: a changed main turn is not relabelled as a successful handoff
+ok 75 - a changed main turn is not relabelled as a successful handoff
+  ---
+  duration_ms: 0.847569
+  type: 'test'
+  ...
+# Subtest: later work marks the ready snapshot historical instead of silently refreshing it
+ok 76 - later work marks the ready snapshot historical instead of silently refreshing it
+  ---
+  duration_ms: 1.47384
+  type: 'test'
+  ...
+# Subtest: new-instance settings cannot follow a pointer outside the configured archive root
+ok 77 - new-instance settings cannot follow a pointer outside the configured archive root
+  ---
+  duration_ms: 1.615227
+  type: 'test'
+  ...
+# Subtest: an impossible segmentation width is rejected instead of looping on an emoji
+ok 78 - an impossible segmentation width is rejected instead of looping on an emoji
+  ---
+  duration_ms: 0.186508
+  type: 'test'
+  ...
+# Subtest: an in-memory result cannot be copied after the host silently moves to another project
+ok 79 - an in-memory result cannot be copied after the host silently moves to another project
+  ---
+  duration_ms: 1.653595
+  type: 'test'
+  ...
+# Subtest: a restore completing after session.end cannot publish its previous session result
+ok 80 - a restore completing after session.end cannot publish its previous session result
+  ---
+  duration_ms: 2.163279
+  type: 'test'
+  ...
+# Subtest: a restore completing after a new main turn does not overwrite the newer state
+ok 81 - a restore completing after a new main turn does not overwrite the newer state
+  ---
+  duration_ms: 2.234255
+  type: 'test'
+  ...
+# Subtest: copy cannot export a still-working bundle or trigger a duplicate model request
+ok 82 - copy cannot export a still-working bundle or trigger a duplicate model request
+  ---
+  duration_ms: 1.818695
+  type: 'test'
+  ...
+# Subtest: a foreign pane is not intercepted even if its props contain our id
+ok 83 - a foreign pane is not intercepted even if its props contain our id
+  ---
+  duration_ms: 1.610733
+  type: 'test'
+  ...
+# Subtest: preview help uses the documented pane envelope before any handoff exists
+ok 84 - preview help uses the documented pane envelope before any handoff exists
+  ---
+  duration_ms: 0.435641
+  type: 'test'
+  ...
+# Subtest: preview navigation and copy use the current rendered result without another fork
+ok 85 - preview navigation and copy use the current rendered result without another fork
+  ---
+  duration_ms: 3.002608
+  type: 'test'
+  ...
+1..85
+# tests 85
+# suites 0
+# pass 85
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 473.254265
