@@ -123,7 +123,7 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 1. `skills/<이름>/`을 만듭니다. 이름은 소문자 낱말을 하이픈으로 잇습니다.
 2. `SKILL.md`의 frontmatter에 `name`(폴더 이름과 같게)과 `description`(무엇을 하고 언제 쓰는지)을 적습니다.
 3. 위 "스킬" 표에 한 줄을 더합니다.
-4. `python scripts/check-skills.py`를 실행합니다. 이름·설명·표 등록을 확인하고 `tests/`가 있으면 실행합니다. CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다.
+4. `python scripts/check-skills.py`를 실행합니다. 이름·설명·표 등록을 확인하고 `tests/`가 있으면 실행합니다. 같은 실행에서 모드가 선언한 테스트도 npm으로 돌리므로, 스킬만 고쳤어도 Node.js 20 이상이 PATH에 있어야 합니다. 없으면 manual-handoff가 실패로 표시됩니다. CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다.
 
 스킬 폴더는 복사만으로 동작해야 합니다. 폴더 밖의 파일에 기대지 않고, 링크를 두지 않습니다.
 

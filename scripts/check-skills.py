@@ -105,6 +105,17 @@ def summary(output):
     return (counts or lines or ["no output"])[-1]
 
 
+def npm_failure(name, done):
+    """A failed npm script's report: node's failing tests by name, then the end of its output.
+
+    A TAP log prints each failure where it happens, so on a long run the tail alone can hold
+    only the totals and npm's own error lines; the top-level `not ok` lines name what failed.
+    """
+    failing = [line for line in done.stdout.splitlines() if re.match(r"not ok \d+ ", line)]
+    heading = f"npm run {name} failed" + (f" ({'; '.join(failing)})" if failing else "")
+    return heading + ":\n" + (done.stdout + done.stderr).strip()[-3000:]
+
+
 def mod_tests(folder):
     """Run the tests a mod declares; return (one line per passing run, problems).
 
@@ -116,14 +127,21 @@ def mod_tests(folder):
     package = folder / "package.json"
     if package.is_file():
         try:
-            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts")
-        except (ValueError, AttributeError) as error:
-            problems.append(f"package.json is not a JSON object: {error}")
+            # npm reads a package.json that starts with a UTF-8 byte order mark, so this does too.
+            fields = json.loads(package.read_text(encoding="utf-8-sig"))
+        except ValueError as error:
+            problems.append(f"package.json is not valid JSON: {error}")
+        else:
+            if isinstance(fields, dict):
+                scripts = fields.get("scripts")
+            else:
+                problems.append("package.json must be a JSON object")
         if not isinstance(scripts, dict):
             scripts = {}
     declared = [name for name in MOD_SCRIPTS if name in scripts]
-    # On Windows npm is npm.cmd, which subprocess only starts under that name.
-    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    # On Windows, beside npm.cmd sits an extensionless npm shell script that subprocess cannot
+    # start, so look for npm.cmd first; which() then finds an npm.exe through PATHEXT.
+    npm = (os.name == "nt" and shutil.which("npm.cmd")) or shutil.which("npm")
     if declared and not (npm and shutil.which("node")):
         problems.append(f"package.json declares the {' and '.join(declared)} scripts, but Node.js is missing "
                         "(node and npm must be on PATH)")
@@ -131,7 +149,7 @@ def mod_tests(folder):
     for name in declared:
         done = run([npm, "run", name], folder)
         if done.returncode:
-            problems.append(f"npm run {name} failed:\n" + (done.stdout + done.stderr).strip()[-3000:])
+            problems.append(npm_failure(name, done))
         else:
             passed.append(f"npm run {name}: {summary(done.stdout)}")
     if any((folder / "tools").glob("test_*.py")):
