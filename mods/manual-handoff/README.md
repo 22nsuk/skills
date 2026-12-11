@@ -173,11 +173,13 @@ python tools/package.py check ../manual-handoff-v0.1.3.zip
 
 `npm run check`는 `claude` CLI(또는 `CLAUDE_CODE_EXECPATH`)가 있으면 위 두 엔진 검사도 함께 실행하고, 없으면 실행하지 않았다고 표시합니다. CLI가 있어도 훅 모듈을 꺼 둔 환경에서는 `claude plugin test`가 거절되어 `npm run check`가 실패로 끝납니다(2.1.346에서 확인). `tests/*.mjs`는 직접 만든 모의 호스트라서 엔진의 정적 규칙을 보지 못합니다. 0.1.1의 결함을 여기서 놓쳤습니다.
 
+이 모드를 관리하는 저장소(22nsuk/skills)의 CI는 `scripts/check-skills.py`로 `npm test`, `npm run test:mutations`, `tools/test_package.py`를 Ubuntu와 Windows에서 실행합니다. `claude` CLI가 필요한 `claude plugin validate`, `claude plugin test`, `npm run check`는 CI에서 실행하지 않으므로 엔진이 설치된 PC에서 따로 실행합니다.
+
 `build`는 기존 출력 ZIP을 덮어쓰지 않습니다. 이미 파일이 있으면 다른 출력 이름을 사용하세요. ZIP에는 최상위 매니페스트, 런타임 코드, 문서, 검사 코드와 파일별 SHA-256 목록이 들어갑니다. 검사는 과거처럼 마켓플레이스 안에 중첩된 매니페스트, 누락된 모듈/가져오기 경로, 복수 매니페스트를 거절합니다. 이 검사 통과가 서버 업로드 승인이나 호스트에서의 실행 성공을 보장하지는 않습니다.
 
 외부 의존성 설치는 없습니다. 검사 결과와 미실행 범위는 [검증 보고서](docs/TEST-REPORT.md), 기반 선택 이유는 [베이스 검토](docs/BASE-REVIEW.md), 사용자 PC 확인 항목은 [실환경 확인 절차](docs/LIVE-CHECK.md)에 있습니다.
 
-이 패키지를 만들면서 저장소에 커밋·PR·병합·CI 실행을 추가하거나 사용자 설치·설정을 변경하지 않았습니다.
+이 패키지를 처음 만들 때는 저장소에 커밋·PR·병합·CI 실행을 추가하거나 사용자 설치·설정을 변경하지 않았습니다. 위의 CI 실행은 이 모드를 22nsuk/skills 저장소로 옮긴 뒤에 더한 것입니다.
 
 ## 형식·호스트 참고
 

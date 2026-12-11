@@ -81,7 +81,7 @@ mods/
     .claude-plugin/plugin.json   필수. name은 폴더 이름과 같게
     hooks/hooks.json             필수. modules에 불러올 모듈을 적음
     README.md                    설치, 명령, 확인한 것과 못 한 것
-scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트를 실행
+scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트와 모드가 선언한 테스트를 실행
 .claude-plugin/           Claude Code 플러그인과 마켓플레이스 선언
 .gitmodules               서브모듈로 연결한 모드
 ```
@@ -100,7 +100,7 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 1. 이 저장소에서 만드는 모드는 `mods/<이름>/`에 플러그인 루트를 둡니다. 다른 저장소(포크 포함)에서 개발하는 모드는 복사하지 않고 서브모듈로 연결합니다: `git submodule add -b main <저장소 URL> mods/<이름>`
 2. `.claude-plugin/plugin.json`의 `name`을 폴더 이름과 같게 합니다.
 3. 위 "모드" 표에 한 줄을 더하고, 표나 본문에 `mods/<이름>/` 경로를 적습니다.
-4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드의 자체 테스트는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
+4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드에 `package.json`의 `test`·`test:mutations` 스크립트나 `tools/test_*.py`가 있으면 그것도 실행하며(스크립트는 npm으로 돌리므로 Node.js가 필요합니다), CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다. `claude` CLI가 필요한 검사는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
 
 ## 서브모듈로 연결한 모드
 

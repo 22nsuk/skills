@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Check every skill and mod folder in this collection, then run the tests each skill ships.
+"""Check every skill and mod folder in this collection, then run the tests each one declares.
 
-A skill is a folder under skills/ with a SKILL.md. A mod is a Claude Code plugin folder
-under mods/ whose hooks/hooks.json lists the modules it loads; mods bring their own
-test setups (Node, the claude CLI), so only their layout is checked here.
+A skill is a folder under skills/ with a SKILL.md; its tests/ folder runs under unittest.
+A mod is a Claude Code plugin folder under mods/ whose hooks/hooks.json lists the modules
+it loads. A mod declares the tests this script runs in its own files: the "test" and
+"test:mutations" scripts of its package.json (run with npm, so Node.js must be installed)
+and tools/test_*.py (run under unittest). Tests that need the claude CLI are never run
+here, so a mod with neither of those files gets only its layout checked.
 Standard library only.
 """
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "skills"
 MODS = ROOT / "mods"
 NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+MOD_SCRIPTS = ("test", "test:mutations")
+
+
+def run(command, folder):
+    return subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def frontmatter(text):
@@ -88,6 +98,51 @@ def check_mod(folder, readme):
     return problems
 
 
+def summary(output):
+    """What a passing npm script reported: node's pass count if it printed one, else its last line."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    counts = [line for line in lines if re.fullmatch(r"\S+ pass \d+", line)]
+    return (counts or lines or ["no output"])[-1]
+
+
+def mod_tests(folder):
+    """Run the tests a mod declares; return (one line per passing run, problems).
+
+    Node tests are the package.json scripts named in MOD_SCRIPTS, Python tests are
+    tools/test_*.py. A mod that declares neither gets two empty lists.
+    """
+    passed, problems = [], []
+    scripts = {}
+    package = folder / "package.json"
+    if package.is_file():
+        try:
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts")
+        except (ValueError, AttributeError) as error:
+            problems.append(f"package.json is not a JSON object: {error}")
+        if not isinstance(scripts, dict):
+            scripts = {}
+    declared = [name for name in MOD_SCRIPTS if name in scripts]
+    # On Windows npm is npm.cmd, which subprocess only starts under that name.
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    if declared and not (npm and shutil.which("node")):
+        problems.append(f"package.json declares the {' and '.join(declared)} scripts, but Node.js is missing "
+                        "(node and npm must be on PATH)")
+        declared = []
+    for name in declared:
+        done = run([npm, "run", name], folder)
+        if done.returncode:
+            problems.append(f"npm run {name} failed:\n" + (done.stdout + done.stderr).strip()[-3000:])
+        else:
+            passed.append(f"npm run {name}: {summary(done.stdout)}")
+    if any((folder / "tools").glob("test_*.py")):
+        done = run([sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"], folder)
+        if done.returncode:
+            problems.append("tools/test_*.py failed:\n" + done.stderr.strip()[-3000:])
+        else:
+            passed.append(f"tools/test_*.py: {done.stderr.strip().splitlines()[-3]}")
+    return passed, problems
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
@@ -100,12 +155,11 @@ def main():
         problems = check(folder, readme)
         tests = folder / "tests"
         if not problems and tests.is_dir():
-            run = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(tests)],
-                                 cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if run.returncode:
-                problems.append("tests failed:\n" + run.stderr.strip()[-3000:])
+            done = run([sys.executable, "-m", "unittest", "discover", "-s", str(tests)], folder)
+            if done.returncode:
+                problems.append("tests failed:\n" + done.stderr.strip()[-3000:])
             else:
-                print(f"ok    {folder.name}: {run.stderr.strip().splitlines()[-3]}")
+                print(f"ok    {folder.name}: {done.stderr.strip().splitlines()[-3]}")
         elif not problems:
             print(f"ok    {folder.name}: no tests")
         for problem in problems:
@@ -115,7 +169,12 @@ def main():
     for folder in mods:
         problems = check_mod(folder, readme)
         if not problems:
-            print(f"ok    mods/{folder.name}: manifest and hook modules (its own tests are in its README)")
+            passed, problems = mod_tests(folder)
+            layout = "manifest and hook modules"
+            if not passed and not problems:
+                layout += " (declares no tests this script runs; its own tests are in its README)"
+            for line in [layout] + passed:
+                print(f"ok    mods/{folder.name}: {line}")
         for problem in problems:
             failed = True
             print(f"FAIL  mods/{folder.name}: {problem}")

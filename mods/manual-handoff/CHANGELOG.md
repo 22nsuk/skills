@@ -5,6 +5,7 @@
 - 문서와 테스트 기록만 바꿨습니다. `hooks/`, `types/`, `tests/`, `tools/`, 매니페스트, 버전은 0.1.3 그대로입니다.
 - `docs/TEST-REPORT.md`를 0.1.3 기준으로 다시 썼고, `docs/test-output.txt`, `docs/mutation-output.txt`, `docs/package-tests.txt`를 2026-12-12 Linux 실행의 출력으로 바꿨습니다. `docs/check-output.txt`는 0.1.2 때의 기록 그대로입니다.
 - README와 `docs/LIVE-CHECK.md`에 2026-12-04부터 12-05까지의 실사용으로 확인한 것과 아직 확인하지 않은 것을 나눠 적었습니다.
+- README의 개발·검증에 저장소 CI가 실행하는 검사(`npm test`, `npm run test:mutations`, `tools/test_package.py`)를 적었습니다. CI에서의 첫 실행 결과는 이 기록을 쓴 시점에 아직 확인하지 않았습니다.
 - 이 변경으로 `SHA256SUMS.txt`의 문서 항목이 달라졌습니다. 이 날짜보다 먼저 만든 0.1.3 ZIP에는 이 문서 변경이 들어 있지 않습니다.
 
 ## 0.1.3 — 2026-12-05
