@@ -129,6 +129,29 @@ class Paths(unittest.TestCase):
         self.assertEqual(tier(code, test, cfg=gate.Config({"paths": paths | {"critical_except": []}})), "critical")
         self.assertEqual(tier(code, test, cfg=gate.Config({"paths": paths | {"review": ["scripts/test_*.py"]}})), "review")
 
+    def test_broad_critical_except_keeps_agent_instructions_and_pr_template_critical(self):
+        # 설치된 저장소처럼 review 목록을 직접 적은 설정에 넓은 예외를 더한다. 이 파일들은 그 review 목록에 없고 형식이 문서라서,
+        # 예외로 빠지면 문서 허용 목록으로 auto가 되고 enforce에서는 CI가 통과하면 머지된다.
+        data = tomllib.loads((KIT / "assets" / "config.toml").read_text(encoding="utf-8"))
+        data["paths"]["critical_except"] = [".github/**", ".claude/**", "**/*.md"]
+        cfg = gate.Config(data)
+        for path, rule in ((".github/copilot-instructions.md", ".github/**"), (".github/instructions/py.instructions.md", ".github/**"),
+                           (".github/agents/reviewer.agent.md", ".github/**"), (".github/chatmodes/plan.chatmode.md", ".github/**"),
+                           (".github/pull_request_template.md", ".github/**"), (".github/PULL_REQUEST_TEMPLATE/release.md", ".github/**"),
+                           (".claude/commands/ship.md", ".claude/**"), (".claude/agents/scout.md", ".claude/**"),
+                           (".claude/rules/style.md", ".claude/**"), (".claude/settings.json", ".claude/**")):
+            self.assertEqual(gate.classify_path(path, cfg), ("critical", f"경로 규칙 `{rule}`"), path)
+            self.assertEqual(gate.classify_path(path, CFG), ("critical", f"경로 규칙 `{rule}`"), path)  # 예외가 없을 때와 같다
+        # 템플릿에서 gate:sensitive 칸을 지우는 PR이 auto가 되지 않는다.
+        self.assertEqual(tier(file(".github/pull_request_template.md", 0, 6), cfg=cfg), "critical")
+        # 예외는 여전히 이슈 양식이나 기여 안내 같은 곳에 듣는다.
+        self.assertEqual(tier(file(".github/ISSUE_TEMPLATE/guide.md"), file(".github/CONTRIBUTING.md"), cfg=cfg), "auto")
+        # 예외 불가 목록은 모두 기본 critical 규칙 안이다. 그래서 예외를 적지 않은 저장소의 등급은 바뀌지 않는다.
+        for prefix in gate.NO_EXCEPTION:
+            self.assertEqual(gate.classify_path(prefix + "x.md", CFG)[0], "critical", prefix)
+        for name in gate.NO_EXCEPTION_FILES:
+            self.assertEqual(gate.classify_path(name, CFG)[0], "critical", name)
+
     def test_tokens(self):
         self.assertIn("auth", gate.tokens("src/OAuth2Client.ts"))
         self.assertIn("k8s", gate.tokens("infra/k8s/x.yaml"))
@@ -1634,6 +1657,28 @@ class Install(unittest.TestCase):
             self.assertIn("PreToolUse", settings["hooks"])
             self.assertIn("UPDATE", self.run_install(repo.root, "--apply", "--update", "--hook", "off").stdout)
             self.assertNotEqual((repo.root / ".github/pr-risk-gate/gate.py").read_text(encoding="utf-8"), "# 예전 판\n")
+
+    def test_learn_is_installed_only_with_a_matching_gate(self):
+        # 예전 판이 깔린 저장소에 --update 없이 설치하면 gate.py는 그대로 남는다. 그 옆에 새 learn.py만 깔면
+        # learn.py upkeep이 예전 gate.py에 없는 함수(lessons_through)를 부르다 AttributeError로 멈춘다.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            repo.write(".github/pr-risk-gate/gate.py", 'VERSION = "1.7.0"\n')
+            learn_py = repo.root / ".github/pr-risk-gate/learn.py"
+            result = self.run_install(repo.root, "--apply", "--hook", "off")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DIFFER .github/pr-risk-gate/gate.py", result.stdout)
+            skipped = [line for line in result.stdout.splitlines() if line.startswith("SKIP   .github/pr-risk-gate/learn.py")]
+            self.assertEqual(len(skipped), 1, result.stdout)
+            self.assertIn("--update", skipped[0])
+            self.assertFalse(learn_py.exists())
+            self.assertTrue((repo.root / ".github/pr-risk-gate/config.toml").is_file())  # 짝이 없는 파일은 그대로 깐다
+            # --update면 둘을 함께 깐다.
+            updated = self.run_install(repo.root, "--apply", "--update", "--hook", "off").stdout
+            self.assertIn("UPDATE .github/pr-risk-gate/gate.py", updated)
+            self.assertIn("WRITE  .github/pr-risk-gate/learn.py", updated)
+            self.assertEqual(learn_py.read_bytes().replace(b"\r\n", b"\n"),
+                             (KIT / "scripts" / "learn.py").read_bytes().replace(b"\r\n", b"\n"))
 
     def test_workflow_never_checks_out_pr_code(self):
         text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")

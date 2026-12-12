@@ -25,8 +25,13 @@ OWN_CHECKS = ("pr-risk-gate", "pr-risk-gate-merge")
 OWN_WORKFLOWS = (".github/workflows/pr-risk-gate.yml", ".github/workflows/pr-risk-gate-merge.yml")
 # paths.critical_except로도 critical에서 뺄 수 없는 곳(소문자로 비교). 게이트 자신의 파일, CI가 무엇을 돌릴지 정하는
 # 워크플로와 워크플로가 부르는 저장소 안 액션(.github/actions/), 리뷰 규칙이 사는 REVIEW.md. 넓은 예외(".github/**")를 적어도 남는다.
-NO_EXCEPTION = (OWN_DIR, ".github/workflows/", ".github/actions/")
-NO_EXCEPTION_FILES = ("review.md",)
+# 에이전트가 읽고 따르는 설정과 글(.claude/, Copilot의 지침·에이전트), 작성자가 표식(gate:sensitive)을 다는 PR 템플릿도 그렇다.
+# 이것들은 형식이 문서라서 예외로 빠지면 문서 허용 목록(**/*.md)으로 auto가 된다. review 목록에 더하지 않고 여기서 막는 것은,
+# 설치된 저장소는 자기 config.toml의 paths.review를 쓰고 그 목록이 기본값을 대신하기 때문이다(merged).
+# 모두 기본 critical 규칙(.github/**, .claude/**) 안이라, 예외를 적지 않은 저장소의 등급은 그대로다.
+NO_EXCEPTION = (OWN_DIR, ".github/workflows/", ".github/actions/", ".claude/",
+                ".github/instructions/", ".github/agents/", ".github/chatmodes/", ".github/pull_request_template/")
+NO_EXCEPTION_FILES = ("review.md", ".github/copilot-instructions.md", ".github/pull_request_template.md")
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # enforce에서 auto인 PR의 코멘트. 분류 워크플로는 머지하지 않고, 병합 워크플로가 곧 이 자리를 실제 상태로 바꾼다.
 MERGE_PENDING = "CI가 모두 통과하면 머지해요. 병합 워크플로(`pr-risk-gate-merge`)가 CI가 끝날 때마다 다시 분류해서 확인해요."

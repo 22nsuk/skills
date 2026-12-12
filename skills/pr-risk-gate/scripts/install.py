@@ -29,6 +29,9 @@ FILES = [
     ("REVIEW.md", "assets/REVIEW.md", "yours"),
     (".github/pull_request_template.md", "assets/pull_request_template.md", "yours"),
 ]
+# 짝으로만 까는 파일 → 그 짝. learn.py는 옆의 gate.py를 불러 쓰므로, gate.py를 예전 판으로 둔 채 learn.py만 새로 깔면
+# 새 learn.py가 예전 gate.py에 없는 함수를 부르다 멈춘다. 짝(gate.py)이 FILES에서 먼저 나와야 한다.
+PAIRED = {f"{GATE_DIR}/learn.py": f"{GATE_DIR}/gate.py"}
 PR_TEMPLATES = (".github/pull_request_template.md", "pull_request_template.md", "docs/pull_request_template.md",
                 ".github/PULL_REQUEST_TEMPLATE.md", ".github/PULL_REQUEST_TEMPLATE")
 MODES = ('mode = "observe"', 'mode = "enforce"')  # config.toml에서 --enforce가 바꾸는 줄
@@ -236,7 +239,7 @@ def main():
             event, why = args.event, "지정한 값"
         else:
             event, why = detect_event(root)
-        lines, pending = [f"이벤트: {event} ({why})"], []
+        lines, pending, kept_old = [f"이벤트: {event} ({why})"], [], set()  # kept_old: 스킬의 것과 달라 그대로 둔 kit 파일
         has_template = any((root / name).exists() for name in PR_TEMPLATES)
         for relative, source, kind in FILES:
             dest, content = root / relative, (KIT / source).read_bytes().replace(b"\r\n", b"\n")
@@ -246,6 +249,9 @@ def main():
                 sys.exit(f"심볼릭 링크에는 쓰지 않아요: {relative}")
             if relative.endswith("pull_request_template.md") and has_template and not dest.is_file():
                 lines.append(f"SKIP   {relative} (다른 위치에 PR 템플릿이 있음. 스킬의 템플릿에서 '이어지는 PR'·'민감한 곳'·'다음에도 지킬 것' 칸을 줄 끝의 표식째 옮겨 주세요)")
+            elif not dest.exists() and PAIRED.get(relative) in kept_old:
+                lines.append(f"SKIP   {relative} ({PAIRED[relative]}를 갱신하지 않아 함께 두었어요. "
+                             "같은 판의 gate.py를 불러 쓰는 파일이에요. 둘 다 깔려면 --update)")
             elif not dest.exists():
                 pending.append((dest, content))
                 lines.append(f"WRITE  {relative}")
@@ -259,6 +265,7 @@ def main():
                     pending.append((dest, content))
                     lines.append(f"UPDATE {relative}")
                 else:
+                    kept_old.add(relative)
                     lines.append(f"DIFFER {relative} (스킬의 것과 달라요. 갱신하려면 --update)")
         merge = root / MERGE_WORKFLOW
         if merge.is_file() or enforcing(root):  # enforce인 저장소. 깨울 워크플로 목록도 지금 저장소에 맞춰 다시 만든다
