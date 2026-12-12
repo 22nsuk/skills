@@ -161,12 +161,12 @@ def mod_tests(folder):
         except ValueError as error:
             problems.append(f"package.json is not valid JSON: {error}")
         else:
-            if isinstance(fields, dict):
-                scripts = fields.get("scripts")
-            else:
+            if not isinstance(fields, dict):
                 problems.append("package.json must be a JSON object")
-        if not isinstance(scripts, dict):
-            scripts = {}
+            elif not isinstance(fields.get("scripts", {}), dict):
+                problems.append('package.json "scripts" must be a JSON object')
+            else:
+                scripts = fields.get("scripts", {})
     declared = [name for name in MOD_SCRIPTS if name in scripts]
     # On Windows, beside npm.cmd sits an extensionless npm shell script that subprocess cannot
     # start, so look for npm.cmd first; which() then finds an npm.exe through PATHEXT.
