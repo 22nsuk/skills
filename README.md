@@ -81,7 +81,7 @@ claude plugin marketplace add <그 폴더 경로>
 claude plugin install cache-tax@22nsuk-mods
 ```
 
-업데이트는 마켓플레이스를 먼저 새로 읽고 플러그인을 올립니다. Claude Code를 다시 시작한 뒤에 적용됩니다.
+업데이트는 마켓플레이스를 먼저 새로 읽고 플러그인을 올립니다. 새 버전은 다음 세션부터 적용되고, 이미 열려 있는 세션에서는 `/reload-plugins`를 실행하면 적용됩니다.
 
 ```text
 claude plugin marketplace update 22nsuk-mods
