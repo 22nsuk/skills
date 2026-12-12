@@ -21,7 +21,7 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 | [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
 
-`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 원본 업데이트를 받고 원본에 PR을 보내려면 포크가 남아 있어야 해서, 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.5.1까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`는 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 2026-12-12 기준으로 포크에서 원본에 보낸 PR은 없습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
 ## 설치
 
@@ -55,14 +55,48 @@ Copy-Item -Recurse skills\skills\pr-risk-gate "$HOME\.claude\skills\"
 /plugin install skills@22nsuk
 ```
 
-플러그인 선언은 `claude plugin validate`로 형식만 확인했고, 실제 설치 경로는 아직 확인하지 않았습니다.
+플러그인 선언은 `claude plugin validate`로 형식만 확인했고, 이 경로로 실제 설치해 본 적은 아직 없습니다. 지금까지 실제로 쓴 경로는 위의 폴더 복사입니다.
 
 ### 모드
 
-모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다.
+모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다. 설치 경로는 모드마다 다릅니다. 아래 두 경로는 실제로 설치해 쓰면서 확인한 것입니다.
 
-- 체크아웃에서 바로 불러오기: `claude --plugin-dir mods/<모드 이름>`
-- 설치해 두고 쓰기: 각 README의 절차를 따릅니다. cache-tax README의 마켓플레이스 명령은 원본 배포본을 설치하므로, 포크를 쓰려면 `22nsuk/cache-tax`를 `github` 소스로 둔 마켓플레이스 항목으로 설치합니다. manual-handoff는 `tools/package.py`로 만든 ZIP을 플러그인 업로드로 가져옵니다.
+**cache-tax (포크): 내 폴더 마켓플레이스.** cache-tax README의 "Install" 명령은 원본 배포본(`cache-tax@claude-code-mods`)을 설치합니다. 포크는 PC의 폴더 하나를 마켓플레이스로 등록해서 설치합니다. 폴더를 만들고 그 안의 `.claude-plugin/marketplace.json`에 포크를 `github` 소스로 적은 항목 하나를 둡니다. 마켓플레이스 이름은 정하기 나름이고, 아래는 `22nsuk-mods`로 쓴 예입니다.
+
+```json
+{
+  "name": "22nsuk-mods",
+  "owner": { "name": "22nsuk" },
+  "plugins": [
+    {
+      "name": "cache-tax",
+      "source": { "source": "github", "repo": "22nsuk/cache-tax" }
+    }
+  ]
+}
+```
+
+```text
+claude plugin marketplace add <그 폴더의 절대 경로>
+claude plugin install cache-tax@22nsuk-mods
+```
+
+폴더는 절대 경로로 적습니다. 상대 경로는 `./`나 `../`로 시작해야 하고, 그렇지 않은 `이름/이름` 꼴의 값은 GitHub 저장소로 읽힙니다.
+
+업데이트는 마켓플레이스를 먼저 새로 읽고 플러그인을 올립니다. 새 버전은 다음 세션부터 적용되고, 이미 열려 있는 세션에서는 `/reload-plugins`를 실행하면 적용됩니다.
+
+```text
+claude plugin marketplace update 22nsuk-mods
+claude plugin update cache-tax@22nsuk-mods
+```
+
+이렇게 설치한 사본은 포크의 기본 브랜치를 따릅니다. 이 저장소의 서브모듈이 가리키는 커밋과는 따로 움직이므로, 설치본의 버전은 `claude plugin list`나 포크의 `plugin.json`으로 확인합니다. 플러그인의 `version`이 그대로면 업데이트가 반영되지 않을 수 있어, 포크는 동작이 바뀌는 변경마다 버전을 올립니다.
+
+**manual-handoff: ZIP 업로드.** `mods/manual-handoff/`에서 `python tools/package.py build ../manual-handoff-v<버전>.zip`으로 ZIP을 만들고, Claude의 사용자 지정 메뉴에 있는 플러그인 업로드(가져오기)에서 그 ZIP 파일을 그대로 선택합니다. 가져온 뒤 Code 세션에서 `/handoff help`가 실행되는지 봅니다. 자세한 절차와 주의할 점은 [manual-handoff README](mods/manual-handoff/README.md)에 있습니다.
+
+그 밖에:
+
+- 체크아웃에서 바로 불러오기(개발·시험용): `claude --plugin-dir mods/<모드 이름>`. 그 세션에서만 적용됩니다.
 - 같은 모드를 두 곳에서 설치했다면(예: 원본 `cache-tax@claude-code-mods`와 포크 설치본) 하나만 켭니다. 명령과 훅이 겹칩니다.
 
 ## 구조
@@ -81,7 +115,7 @@ mods/
     .claude-plugin/plugin.json   필수. name은 폴더 이름과 같게
     hooks/hooks.json             필수. modules에 불러올 모듈을 적음
     README.md                    설치, 명령, 확인한 것과 못 한 것
-scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트를 실행
+scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트와 모드가 선언한 테스트를 실행
 .claude-plugin/           Claude Code 플러그인과 마켓플레이스 선언
 .gitmodules               서브모듈로 연결한 모드
 ```
@@ -91,7 +125,7 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 1. `skills/<이름>/`을 만듭니다. 이름은 소문자 낱말을 하이픈으로 잇습니다.
 2. `SKILL.md`의 frontmatter에 `name`(폴더 이름과 같게)과 `description`(무엇을 하고 언제 쓰는지)을 적습니다.
 3. 위 "스킬" 표에 한 줄을 더합니다.
-4. `python scripts/check-skills.py`를 실행합니다. 이름·설명·표 등록을 확인하고 `tests/`가 있으면 실행합니다. CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다.
+4. `python scripts/check-skills.py`를 실행합니다. 이름·설명·표 등록을 확인하고 `tests/`가 있으면 실행합니다. 같은 실행에서 모드가 선언한 테스트도 npm으로 돌리므로, 스킬만 고쳤어도 Node.js 20 이상이 PATH에 있어야 합니다. 없으면 manual-handoff가 실패로 표시됩니다. CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다.
 
 스킬 폴더는 복사만으로 동작해야 합니다. 폴더 밖의 파일에 기대지 않고, 링크를 두지 않습니다.
 
@@ -100,14 +134,22 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 1. 이 저장소에서 만드는 모드는 `mods/<이름>/`에 플러그인 루트를 둡니다. 다른 저장소(포크 포함)에서 개발하는 모드는 복사하지 않고 서브모듈로 연결합니다: `git submodule add -b main <저장소 URL> mods/<이름>`
 2. `.claude-plugin/plugin.json`의 `name`을 폴더 이름과 같게 합니다.
 3. 위 "모드" 표에 한 줄을 더하고, 표나 본문에 `mods/<이름>/` 경로를 적습니다.
-4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드의 자체 테스트는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
+4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드에 `package.json`의 `test`·`test:mutations` 스크립트나 `tools/test_*.py`가 있으면 그것도 실행하며(스크립트는 npm으로 돌리므로 Node.js가 필요합니다), CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다. `claude` CLI가 필요한 검사는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
 
 ## 서브모듈로 연결한 모드
 
 - 처음 받을 때: `git clone --recurse-submodules https://github.com/22nsuk/skills.git`. 이미 받았다면 `git submodule update --init`. GitHub의 ZIP 다운로드에는 서브모듈 내용이 빠집니다.
 - 모드를 고칠 때: `mods/cache-tax/`에서 커밋하고 포크에 push한 다음, 이 저장소에서 `git add mods/cache-tax`로 새 커밋을 기록하고 표의 버전을 맞춥니다.
 - 포크의 새 커밋을 가져올 때: `git -C mods/cache-tax pull` 후 `git add mods/cache-tax`.
-- 원본의 업데이트는 포크에서 받습니다. GitHub 포크 페이지의 Sync fork를 쓰거나, `mods/cache-tax/`에 원본을 `upstream` 리모트로 더해 병합합니다.
+- 원본의 업데이트는 포크의 동기화 PR로 받습니다. 원본은 필요한 것을 골라 받는 대상이고, 늘 맞는 기준이 아닙니다.
+  1. 포크에 동기화 브랜치를 만들어 원본(`upstream` 리모트)을 병합하고, 들어온 변경을 하나씩 판단합니다.
+  2. guard limits의 코드, 문서, 사이트 문구와 그 기능만 검사하는 테스트는 뺍니다. 일반 cold-send 수정과 공유 guard 설정은 남깁니다.
+  3. 받은 수정의 테스트는 포크에 맞게 고쳐 남기고, 그 수정을 되돌리면 테스트가 실패하는지 확인합니다.
+  4. PR을 열고 squash가 아니라 merge commit으로 머지합니다. 원본 커밋이 포크의 조상으로 남아야 다음 동기화가 그 뒤의 변경만 가져옵니다.
+
+  [포크 PR #4](https://github.com/22nsuk/cache-tax/pull/4)가 이 절차를 따른 예입니다: guard limits 제거 `f1524a5`, 남긴 수정의 테스트 `e605d77`, merge commit `8b77645`.
+
+  GitHub 포크 페이지의 Sync fork나 포크 main에 원본을 바로 병합하는 방법은 쓰지 않습니다. 이미 뺀 코드가 병합만으로 되살아나지는 않지만, 그 뒤에 원본에 들어온 변경이 guard limits 관련까지 검토 없이 포크 main에 들어갑니다.
 
 ## 라이선스
 

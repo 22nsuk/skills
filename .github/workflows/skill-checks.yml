@@ -14,6 +14,11 @@ permissions:
 jobs:
   check:
     runs-on: ${{ matrix.os }}
+    # A run takes about a minute. The checker's subprocesses have no time limit of their own:
+    # on Windows npm is npm.cmd, and killing cmd.exe on a timeout would leave node holding the pipes.
+    # The checker prints a `run` line before each test command and flushes every line, so a run
+    # stopped here ends its log with the command that did not finish.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -26,4 +31,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          # The checker runs a mod's package.json test scripts with npm; manual-handoff asks for Node 20 or newer.
+          node-version: '24'
       - run: python scripts/check-skills.py

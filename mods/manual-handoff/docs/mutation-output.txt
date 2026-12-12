@@ -1,11 +1,15 @@
 
-> manual-handoff@0.1.2 test:mutations
+> manual-handoff@0.1.3 test:mutations
 > node tests/mutations.mjs
 
 DETECTED: 미리보기 창 matcher에서 requestId를 빼서 다른 창을 가로챔
   not ok 1 - a foreign pane is not intercepted even if its props contain our id
 DETECTED: 재로드 시 자기 /handoff를 충돌로 오인
   not ok 1 - a reload re-registers over its own earlier /handoff instead of yielding to itself
+DETECTED: 재로드 뒤 이름 없이 남은 자기 /handoff를 남의 것으로 오인 (0.1.2 결함)
+  not ok 1 - a reload in the same session takes back its own nameless /handoff
+DETECTED: 세션 기록 없이 이름 없는 /handoff를 가로챔
+  not ok 1 - every other owner of /handoff is yielded to, including a nameless plugin in a session this mod never registered in
 DETECTED: 상태 변경 시 화면 갱신 요청을 제거
   not ok 1 - generation progress asks for redraws through the running hook, not a stored host
 DETECTED: 사용자 지시를 다시 1,000자로 절단
@@ -16,4 +20,4 @@ DETECTED: 저장 내용 불일치를 성공으로 오인
   not ok 1 - source read-back mismatch stops before a model call
 DETECTED: 생성 중 변경된 대화를 그대로 완료 처리
   not ok 1 - new conversation content during generation invalidates the snapshot
-RESULT: 7/7 targeted mutations detected; release files unchanged.
+RESULT: 9/9 targeted mutations detected; release files unchanged.
