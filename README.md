@@ -21,7 +21,7 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 | [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
 
-`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 필요한 변경만 골라 받습니다(원본 2.5.1까지 반영, guard limits는 뺌). 2026-12-12 기준으로 포크에서 원본에 보낸 PR은 없습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.5.1까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`는 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 2026-12-12 기준으로 포크에서 원본에 보낸 PR은 없습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
 ## 설치
 
@@ -139,7 +139,15 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 - 처음 받을 때: `git clone --recurse-submodules https://github.com/22nsuk/skills.git`. 이미 받았다면 `git submodule update --init`. GitHub의 ZIP 다운로드에는 서브모듈 내용이 빠집니다.
 - 모드를 고칠 때: `mods/cache-tax/`에서 커밋하고 포크에 push한 다음, 이 저장소에서 `git add mods/cache-tax`로 새 커밋을 기록하고 표의 버전을 맞춥니다.
 - 포크의 새 커밋을 가져올 때: `git -C mods/cache-tax pull` 후 `git add mods/cache-tax`.
-- 원본의 업데이트는 포크에서 받습니다. GitHub 포크 페이지의 Sync fork를 쓰거나, `mods/cache-tax/`에 원본을 `upstream` 리모트로 더해 병합합니다.
+- 원본의 업데이트는 포크의 동기화 PR로 받습니다. 원본은 필요한 것을 골라 받는 대상이고, 늘 맞는 기준이 아닙니다.
+  1. 포크에 동기화 브랜치를 만들어 원본(`upstream` 리모트)을 병합하고, 들어온 변경을 하나씩 판단합니다.
+  2. guard limits의 코드, 문서, 사이트 문구와 그 기능만 검사하는 테스트는 뺍니다. 일반 cold-send 수정과 공유 guard 설정은 남깁니다.
+  3. 받은 수정의 테스트는 포크에 맞게 고쳐 남기고, 그 수정을 되돌리면 테스트가 실패하는지 확인합니다.
+  4. PR을 열고 squash가 아니라 merge commit으로 머지합니다. 원본 커밋이 포크의 조상으로 남아야 다음 동기화가 그 뒤의 변경만 가져옵니다.
+
+  [포크 PR #4](https://github.com/22nsuk/cache-tax/pull/4)가 이 절차를 따른 예입니다: guard limits 제거 `f1524a5`, 남긴 수정의 테스트 `e605d77`, merge commit `8b77645`.
+
+  GitHub 포크 페이지의 Sync fork나 포크 main에 원본을 바로 병합하는 방법은 쓰지 않습니다. 이미 뺀 코드가 병합만으로 되살아나지는 않지만, 그 뒤에 원본에 들어온 변경이 guard limits 관련까지 검토 없이 포크 main에 들어갑니다.
 
 ## 라이선스
 
