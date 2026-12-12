@@ -18,10 +18,10 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 
 | 모드 | 하는 일 | 버전 |
 | --- | --- | --- |
-| [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.2 |
+| [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.5.3 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
 
-`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.5.1까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`는 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 2026-12-12 기준으로 포크에서 원본에 보낸 PR은 없습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+`mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.5.1까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`는 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 포크에서 원본에 보낸 PR은 원본 저장소의 [author:22nsuk PR 목록](https://github.com/karanb192/cache-tax/pulls?q=is%3Apr+author%3A22nsuk)에서 볼 수 있습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
 ## 설치
 
@@ -90,7 +90,7 @@ claude plugin marketplace update 22nsuk-mods
 claude plugin update cache-tax@22nsuk-mods
 ```
 
-이렇게 설치한 사본은 포크의 기본 브랜치를 따릅니다. 이 저장소의 서브모듈이 가리키는 커밋과는 따로 움직이므로, 설치본의 버전은 `claude plugin list`나 포크의 `plugin.json`으로 확인합니다. 플러그인의 `version`이 그대로면 업데이트가 반영되지 않을 수 있어, 포크는 동작이 바뀌는 변경마다 버전을 올립니다.
+이렇게 설치한 사본은 포크의 기본 브랜치를 따릅니다. 이 저장소의 서브모듈이 가리키는 커밋과는 따로 움직이므로, 설치본의 버전은 `claude plugin list`나 포크의 `plugin.json`으로 확인합니다. 플러그인의 `version`이 그대로면 Claude Code는 새 커밋이 있어도 설치된 사본을 바꾸지 않습니다([버전과 업데이트](https://code.claude.com/docs/en/plugins/loading#versions-and-updates)). 그래서 포크는 동작이 바뀌는 변경마다 버전을 올립니다.
 
 **manual-handoff: ZIP 업로드.** `mods/manual-handoff/`에서 `python tools/package.py build ../manual-handoff-v<버전>.zip`으로 ZIP을 만들고, Claude의 사용자 지정 메뉴에 있는 플러그인 업로드(가져오기)에서 그 ZIP 파일을 그대로 선택합니다. 가져온 뒤 Code 세션에서 `/handoff help`가 실행되는지 봅니다. 자세한 절차와 주의할 점은 [manual-handoff README](mods/manual-handoff/README.md)에 있습니다.
 
