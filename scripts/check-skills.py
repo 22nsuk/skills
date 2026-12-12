@@ -22,6 +22,9 @@ SKILLS = ROOT / "skills"
 MODS = ROOT / "mods"
 NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 MOD_SCRIPTS = ("test", "test:mutations")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+TAP_FAILURE = re.compile(r"not ok \d+ - (.*)")
+SPEC_FAILURE = re.compile(r"✖ (.*) \(\d+(?:\.\d+)?ms\)")  # U+2716, the spec reporter's failure mark
 
 
 def run(label, command, folder):
@@ -111,14 +114,34 @@ def summary(output):
     return (counts or lines or ["no output"])[-1]
 
 
+def failing_tests(output):
+    """The top-level tests a `node --test` run reported as failed, by name, in the order seen.
+
+    Off a terminal Node 22 writes TAP (`not ok 3 - name`) and Node 23 and later write spec
+    (`✖ name (1.2ms)`). Indented lines are subtests, or in the mutation runner's output the
+    mutations it detected, so only lines at the margin count. Spec ends with a "failing tests:"
+    list that repeats each failure, subtests too, at the margin, so reading stops there.
+    """
+    names = []
+    for line in output.splitlines():
+        line = ANSI.sub("", line).rstrip()
+        if line == "✖ failing tests:":
+            break
+        match = TAP_FAILURE.fullmatch(line) or SPEC_FAILURE.fullmatch(line)
+        if match:
+            names.append(match.group(1))
+    return list(dict.fromkeys(names))
+
+
 def npm_failure(name, done):
     """A failed npm script's report: node's failing tests by name, then the end of its output.
 
-    A TAP log prints each failure where it happens, so on a long run the tail alone can hold
-    only the totals and npm's own error lines; the top-level `not ok` lines name what failed.
+    The end of a long log can hold only a failure's details and npm's own error lines, so the
+    heading names what failed.
     """
-    failing = [line for line in done.stdout.splitlines() if re.match(r"not ok \d+ ", line)]
-    heading = f"npm run {name} failed" + (f" ({'; '.join(failing)})" if failing else "")
+    failing = failing_tests(done.stdout)
+    shown = "; ".join(failing[:5]) + (f"; {len(failing) - 5} more" if len(failing) > 5 else "")
+    heading = f"npm run {name} failed" + (f" ({len(failing)} failing: {shown})" if failing else "")
     return heading + ":\n" + (done.stdout + done.stderr).strip()[-3000:]
 
 
