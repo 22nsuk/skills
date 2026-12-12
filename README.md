@@ -77,9 +77,11 @@ Copy-Item -Recurse skills\skills\pr-risk-gate "$HOME\.claude\skills\"
 ```
 
 ```text
-claude plugin marketplace add <그 폴더 경로>
+claude plugin marketplace add <그 폴더의 절대 경로>
 claude plugin install cache-tax@22nsuk-mods
 ```
+
+폴더는 절대 경로로 적습니다. 상대 경로는 `./`나 `../`로 시작해야 하고, 그렇지 않은 `이름/이름` 꼴의 값은 GitHub 저장소로 읽힙니다.
 
 업데이트는 마켓플레이스를 먼저 새로 읽고 플러그인을 올립니다. 새 버전은 다음 세션부터 적용되고, 이미 열려 있는 세션에서는 `/reload-plugins`를 실행하면 적용됩니다.
 
