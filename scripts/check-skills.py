@@ -24,7 +24,13 @@ NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 MOD_SCRIPTS = ("test", "test:mutations")
 
 
-def run(command, folder):
+def run(label, command, folder):
+    """Run one test command, after a `run` line that names it.
+
+    The command's own output is captured and reported only when it ends, so if a test never
+    ends and CI's job limit stops this script, that line is what shows where it stopped.
+    """
+    print(f"run   {label}", flush=True)
     return subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
@@ -147,13 +153,14 @@ def mod_tests(folder):
                         "(node and npm must be on PATH)")
         declared = []
     for name in declared:
-        done = run([npm, "run", name], folder)
+        done = run(f"mods/{folder.name}: npm run {name}", [npm, "run", name], folder)
         if done.returncode:
             problems.append(npm_failure(name, done))
         else:
             passed.append(f"npm run {name}: {summary(done.stdout)}")
     if any((folder / "tools").glob("test_*.py")):
-        done = run([sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"], folder)
+        command = [sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]
+        done = run(f"mods/{folder.name}: tools/test_*.py", command, folder)
         if done.returncode:
             problems.append("tools/test_*.py failed:\n" + done.stderr.strip()[-3000:])
         else:
@@ -163,7 +170,8 @@ def mod_tests(folder):
 
 def main():
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        # Line by line, so CI's log keeps every finished line even if the job is stopped mid-run.
+        stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     folders = sorted(path for path in SKILLS.iterdir() if path.is_dir())
     failed = not folders
@@ -173,7 +181,7 @@ def main():
         problems = check(folder, readme)
         tests = folder / "tests"
         if not problems and tests.is_dir():
-            done = run([sys.executable, "-m", "unittest", "discover", "-s", str(tests)], folder)
+            done = run(f"{folder.name}: tests/", [sys.executable, "-m", "unittest", "discover", "-s", str(tests)], folder)
             if done.returncode:
                 problems.append("tests failed:\n" + done.stderr.strip()[-3000:])
             else:
@@ -187,11 +195,12 @@ def main():
     for folder in mods:
         problems = check_mod(folder, readme)
         if not problems:
+            # The layout result comes before the `run` lines of the mod's test commands.
+            print(f"ok    mods/{folder.name}: manifest and hook modules")
             passed, problems = mod_tests(folder)
-            layout = "manifest and hook modules"
             if not passed and not problems:
-                layout += " (declares no tests this script runs; its own tests are in its README)"
-            for line in [layout] + passed:
+                passed = ["declares no tests this script runs; its own tests are in its README"]
+            for line in passed:
                 print(f"ok    mods/{folder.name}: {line}")
         for problem in problems:
             failed = True
