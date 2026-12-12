@@ -215,7 +215,12 @@ def scan_merged(repo, until):
 
 
 def config_revision(repo):
-    """기본 브랜치에서 설정을 마지막으로 바꾼 커밋. 읽기 오류를 '설정 없음'으로 바꾸지 않는다."""
+    """기본 브랜치에서 설정을 마지막으로 바꾼 커밋과, 그 커밋이 기본 브랜치에 들어온 시각. 읽기 오류를 '설정 없음'으로 바꾸지 않는다.
+
+    경로로 찾은 커밋은 병합 커밋 방식(merge)이면 기능 브랜치의 커밋이라 committer 날짜가 머지보다 이르다. 그대로 쓰면
+    이전 설정으로 등급을 받은 PR이 보정 범위에 섞인다. 그 커밋을 들여온 PR이 기본 브랜치로 머지된 시각이 더 늦으면 그것을 쓴다.
+    PR 없이 올린 커밋은 committer 날짜 그대로다.
+    """
     root = gate.pull_endpoint(repo, 1).rsplit("/pulls/", 1)[0]
     branch = gate.gh(root).get("default_branch")
     if not branch:
@@ -223,7 +228,11 @@ def config_revision(repo):
     commits = gate.gh(f"{root}/commits?path={CONFIG_PATH}&sha={quote(branch, safe='')}&per_page=1")
     if not commits:
         return None
-    return {"branch": branch, "sha": commits[0]["sha"], "at": commits[0]["commit"]["committer"]["date"]}
+    sha = commits[0]["sha"]
+    landed = [when(item["merged_at"]) for item in gate.gh(f"{root}/commits/{sha}/pulls?per_page=100")
+              if item.get("merged_at") and (item.get("base") or {}).get("ref") == branch]
+    at = max([when(commits[0]["commit"]["committer"]["date"]), *landed])
+    return {"branch": branch, "sha": sha, "at": utc_stamp(at)}
 
 
 def calibration_key(repo, revision):
@@ -320,7 +329,9 @@ def calibrate(repo, git_dir, fix_days, now=None):
     except (KeyError, TypeError, ValueError, UnicodeError) as error:
         raise gate.GateError("기본 브랜치의 설정 파일을 읽지 못했어요.") from error
     items = calibration_items(scan_merged(repo, until), revision, since, until)
-    prs = [gate.fetch_pr(repo, item["number"], raw=item) for item in items]
+    # 목록 API가 준 PR에는 changed_files가 없어서, 그대로 쓰면 파일 목록이 잘렸는지(GitHub은 3000개까지 준다) 알 수 없다.
+    # 완료 표식이 이 검사에 기대므로 PR마다 한 번 더 받아 파일 수를 맞춰 본다.
+    prs = [gate.fetch_pr(repo, item["number"]) for item in items]
     if any(pr.get("incomplete") for pr in prs):
         raise gate.GateError("파일 목록이 불완전한 PR이 있어요. 보정 완료 표식을 갱신하지 마세요.")
     report = audit(repo, (until - since).days, len(prs), cfg, fix_days, prs)

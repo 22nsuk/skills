@@ -23,8 +23,10 @@ BOT = os.environ.get("PR_GATE_BOT", "github-actions[bot]")
 # 분류 워크플로와 병합 워크플로의 job 이름과 파일. CI 통과를 볼 때 게이트 자신은 세지 않는다.
 OWN_CHECKS = ("pr-risk-gate", "pr-risk-gate-merge")
 OWN_WORKFLOWS = (".github/workflows/pr-risk-gate.yml", ".github/workflows/pr-risk-gate-merge.yml")
-# paths.critical_except로도 critical에서 뺄 수 없는 곳: 게이트 자신의 파일과, CI가 무엇을 돌릴지 정하는 워크플로.
-NO_EXCEPTION = (OWN_DIR, ".github/workflows/")
+# paths.critical_except로도 critical에서 뺄 수 없는 곳(소문자로 비교). 게이트 자신의 파일, CI가 무엇을 돌릴지 정하는
+# 워크플로와 워크플로가 부르는 저장소 안 액션(.github/actions/), 리뷰 규칙이 사는 REVIEW.md. 넓은 예외(".github/**")를 적어도 남는다.
+NO_EXCEPTION = (OWN_DIR, ".github/workflows/", ".github/actions/")
+NO_EXCEPTION_FILES = ("review.md",)
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # enforce에서 auto인 PR의 코멘트. 분류 워크플로는 머지하지 않고, 병합 워크플로가 곧 이 자리를 실제 상태로 바꾼다.
 MERGE_PENDING = "CI가 모두 통과하면 머지해요. 병합 워크플로(`pr-risk-gate-merge`)가 CI가 끝날 때마다 다시 분류해서 확인해요."
@@ -291,7 +293,8 @@ def classify_path(path, cfg, bot=False):
         if pattern.match(path):
             return "safe", f"봇 업데이트 `{glob}`"
     # 예외는 경로 규칙에만 듣는다. 예외로 빠진 파일의 근거에는 어느 예외였는지를 함께 적는다.
-    excepted = "" if path.lower().startswith(NO_EXCEPTION) else next(
+    fixed = path.lower().startswith(NO_EXCEPTION) or path.lower() in NO_EXCEPTION_FILES
+    excepted = "" if fixed else next(
         (f"critical 예외 `{glob}` · " for glob, pattern in cfg.critical_except if pattern.match(path)), "")
     for glob, pattern in cfg.critical:
         if pattern.match(path):
@@ -793,9 +796,13 @@ def run_ci(repo, number, head, cfg, *, post):
 
 
 def lessons_through(review_text):
-    """REVIEW.md의 표식에 적힌, 교훈 검토를 마친 날짜나 시각(ISO). 표식이 없으면 빈 문자열."""
+    """REVIEW.md의 표식에 적힌, 교훈 검토를 마친 날짜나 시각(ISO). 표식이 없으면 빈 문자열. 여럿이면 가장 늦게까지 덮는 것.
+
+    짧은 표식은 앞자리가 같은 긴 표식보다 넓게 덮는다(날짜만 적으면 그날 끝까지). 그래서 그냥 max를 쓰지 않고, 표식에 나오는
+    어떤 글자보다 큰 "~"를 붙여 비교한다. 2026-11-05~ > 2026-11-05T01:02:03Z~
+    """
     found = LESSONS_THROUGH.findall(review_text or "")
-    return max(found) if found else ""
+    return max(found, key=lambda stamp: stamp + "~") if found else ""
 
 
 def lessons_after(pulls, through):
@@ -835,7 +842,7 @@ def upkeep_note(repo, cfg):
                 return None
             review = ""  # REVIEW.md가 아직 없는 저장소. 교훈은 하나도 옮겨지지 않았다.
         rows = lessons_after(recently_closed(repo), lessons_through(review))
-    except (GateError, ValueError):
+    except Exception:  # 라벨을 단 뒤(병합 워크플로에서는 머지한 뒤)에 돈다. 알림 때문에 실행이 실패해 코멘트가 낡으면 안 된다
         return None
     if len(rows) < cfg.remind_lessons:
         return None
