@@ -711,6 +711,7 @@ class FakeGitHub:
         self.config_sha = "c0ffee1" + "0" * 33
         self.config_text = "version = 1\n"
         self.config_by_ref = {}  # ref(커밋이나 브랜치)별로 다른 config.toml. 없는 ref는 config_text
+        self.default_head = "d" * 40  # 기본 브랜치의 최신 커밋
 
     def gh(self, endpoint, *, paginate=None, method="GET", data=None):
         self.calls.append((method, endpoint))
@@ -734,10 +735,16 @@ class FakeGitHub:
                 return self.reviews.get(number, [])
             if "/actions/runs?head_sha=" in endpoint:
                 return self.runs.get(endpoint.split("head_sha=")[1].split("&")[0], [])
-            if re.search(r"/commits/\w+/pulls", endpoint):  # 실제 API처럼 그 커밋을 담은 PR. 머리 커밋이 아니어도 된다
+            if re.search(r"/commits/\w+/pulls", endpoint):
+                # GitHub 문서대로: 기본 브랜치에 있는 커밋이면 그 커밋을 들여온 머지된 PR만, 없으면 그 커밋과 연결된 머지된 PR과
+                # 열린 PR. 머리 커밋이 아니어도 PR에 담긴 커밋이면 연결된 것이다. 기본 브랜치로 머지된 PR에 담겼으면 기본 브랜치에 있다.
                 sha = endpoint.split("/commits/")[1].split("/")[0]
-                return [item for item in self.pulls.values()
-                        if item["head"]["sha"] == sha or sha in [commit.get("sha") for commit in item.get("_commits", [])]]
+                linked = [item for item in self.pulls.values()
+                          if item["head"]["sha"] == sha or sha in [commit.get("sha") for commit in item.get("_commits", [])]]
+                landed = [item for item in linked if item.get("merged_at") and item["base"]["ref"] == self.default_branch]
+                if landed:
+                    return [min(landed, key=lambda item: item["merged_at"])]
+                return [item for item in linked if item.get("merged_at") or item["state"] == "open"]
             if "/check-runs" in endpoint:
                 state = self.checks.get(endpoint.split("/commits/")[1].split("/")[0], "success")
                 if isinstance(state, list):
@@ -749,6 +756,8 @@ class FakeGitHub:
                 return [{"name": "ci", "status": "completed", "conclusion": state}]
             if endpoint.endswith("/status"):
                 return {"total_count": 0, "state": "pending"}
+            if re.fullmatch(r"repos/o/r/commits/[^?]+", endpoint):  # 브랜치의 최신 커밋
+                return {"sha": self.default_head}
             if "/labels" in endpoint:
                 return [{"name": name} for name in self.repo_labels]
             if "/git/trees/" in endpoint:
@@ -1097,45 +1106,72 @@ class GitHubSide(unittest.TestCase):
 
     def test_lessons_are_pending_until_review_md_says_they_were_looked_at(self):
         pulls = self.lesson_prs(3) + [raw_pr(200, ["README.md"], state="closed", body="- 머지 안 됨 <!-- gate:lesson -->")]
-        self.assertEqual([row["text"] for row in gate.lessons_after(pulls, "")], ["교훈 0", "교훈 1", "교훈 2"])
-        # 날짜만 적으면 그날 머지된 PR까지, 시각을 적으면 그 시각까지 검토한 것이다.
-        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, "2026-11-01")], [101, 102])
-        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, "2026-11-02T10:00:00Z")], [102])
-        self.assertEqual(gate.lessons_through("# REVIEW\n<!-- gate:lessons-through 2026-11-02 -->\n"
-                                              "<!-- gate:lessons-through 2026-11-05T01:02:03Z -->"), "2026-11-05T01:02:03Z")
-        self.assertEqual(gate.lessons_through("표식 없음 <!-- gate:lessons-through 어제 -->"), "")
-        # 같은 날의 날짜 표식은 그날 끝까지 덮어서, 그날 시각 표식보다 늦게까지 본 것이다.
-        both = "<!-- gate:lessons-through 2026-11-02T01:00:00Z -->\n<!-- gate:lessons-through 2026-11-02 -->"
-        self.assertEqual(gate.lessons_through(both), "2026-11-02")
-        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, gate.lessons_through(both))], [102])
+        self.assertEqual([row["text"] for row in gate.lessons_after(pulls, None)], ["교훈 0", "교훈 1", "교훈 2"])
+        # 표식은 시각이고, 그 시각까지 머지된 PR을 검토한 것이다. 한국 시각 19시는 UTC 10시다.
+        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, learn.when("2026-11-02T19:00:00+09:00"))], [102])
+        self.assertEqual([row["number"] for row in gate.lessons_after(pulls, learn.when("2026-11-02T18:59:59+09:00"))],
+                         [101, 102])
+        # 표식이 여럿이면 가장 늦은 것을 쓴다. 리뷰 라운드 동안 출력된 Z 표식도 읽는다.
+        self.assertEqual(gate.lessons_through("# REVIEW\n<!-- gate:lessons-through 2026-11-02T19:00:00+09:00 -->\n"
+                                              "<!-- gate:lessons-through 2026-11-05T01:02:03Z -->"),
+                         learn.when("2026-11-05T01:02:03Z"))
+        self.assertIsNone(gate.lessons_through("표식 없음 <!-- gate:lessons-through 어제 -->"))
 
-    def test_lesson_marker_counts_only_a_past_utc_date_or_second(self):
-        # 표식은 글자로 비교한다. 시를 한 자리로 쓴 표식(T9:00:00Z)을 읽으면 그날 19시대까지 덮는다.
-        self.assertEqual(gate.lessons_through("<!-- gate:lessons-through 2026-11-02T9:00:00Z -->"), "")
-        # 예시로 적은 미래 날짜(코드 블록 안이라도) 하나가 진짜 표식을 덮어 알림을 영영 끄지 않는다.
-        example = "<!-- gate:lessons-through 2026-11-02T10:00:00Z -->\n```\n<!-- gate:lessons-through 2099-01-01 -->\n```\n"
-        self.assertEqual(gate.lessons_through(example), "2026-11-02T10:00:00Z")
-        now = learn.when("2026-11-20T00:00:00Z")
-        for stamp in ("2026-11-02T9:00:00Z", "2026-11-02T09:00:00+09:00", "2026-11-02T09:00:00.5Z", "2026-02-30", "어제", ""):
-            text = f"<!-- gate:lessons-through {stamp} -->"
-            used, skipped = gate.lesson_marks(text, now)
-            self.assertEqual((used, [item["mark"] for item in skipped]), ("", [text]), stamp)
-            self.assertIn("UTC 시각(YYYY-MM-DDTHH:MM:SSZ)이 아니에요", skipped[0]["why"])
-        # 날짜는 UTC 날짜다. 오늘(UTC)은 쓰고, 한국 날짜로 내일 적은 것처럼 아직 오지 않은 날은 쓰지 않는다.
-        used, skipped = gate.lesson_marks(example + "<!-- gate:lessons-through 2026-11-21 -->\n"
-                                          "<!-- gate:lessons-through 2026-11-20T00:00:01Z -->", now)
-        self.assertEqual((used, len(skipped)), ("2026-11-02T10:00:00Z", 3))
-        self.assertIn("아직 오지 않은 때예요(지금 2026-11-20T00:00:00Z UTC)", skipped[0]["why"])
-        self.assertEqual(gate.lessons_through("<!-- gate:lessons-through 2026-11-20 -->", now), "2026-11-20")
+    def test_lesson_marker_counts_only_a_past_time_with_a_zone(self):
+        now = learn.when("2026-11-20T00:30:00+09:00")  # 한국 시각 0시 30분. UTC로는 아직 11월 19일이다
+
+        def check(stamp):
+            used, skipped = gate.lesson_marks(f"<!-- gate:lessons-through {stamp} -->", now)
+            return used, [item["why"] for item in skipped]
+        # 한국 시각 0–9시에 한국 시각으로 적은 표식도 쓴다. 읽을 때 UTC로 바꿔 비교한다.
+        self.assertEqual(check("2026-11-20T00:10:00+09:00"), (learn.when("2026-11-19T15:10:00Z"), []))
+        self.assertEqual(check("2026-11-19T15:10:00Z"), (learn.when("2026-11-19T15:10:00Z"), []))
+        # 날짜만 적은 표식은 쓰지 않는다. 그날 적은 뒤 머지된 PR까지 덮고, 어느 시간대의 하루인지도 알 수 없다.
+        used, why = check("2026-11-20")
+        self.assertIsNone(used)
+        self.assertEqual(why, ["날짜만 적은 표식은 그날 적은 뒤 머지된 PR까지 덮게 돼요. upkeep이 출력한 시각 표식을 적어요"])
+        # 시간대가 없거나 꼴이 틀린 것, 없는 날짜, 아직 오지 않은 때도 쓰지 않는다.
+        for stamp, reason in (("2026-11-02T09:00:00", "시간대가 적힌 시각"), ("2026-11-02T9:00:00Z", "시간대가 적힌 시각"),
+                              ("2026-11-02T09:00:00.5Z", "시간대가 적힌 시각"), ("2026-11-02T09:00:00+9:00", "시간대가 적힌 시각"),
+                              ("어제", "시간대가 적힌 시각"), ("", "시간대가 적힌 시각"),
+                              ("2026-02-30T00:00:00+09:00", "없는 날짜나 시각"),
+                              ("2026-11-20T00:30:01+09:00", "아직 오지 않은 때예요(지금 2026-11-20T00:30:00+09:00)")):
+            used, why = check(stamp)
+            self.assertEqual((used, len(why)), (None, 1), stamp)
+            self.assertIn(reason, why[0], stamp)
+        # 예시로 적은 미래 표식(코드 블록 안이라도) 하나가 진짜 표식을 덮어 알림을 영영 끄지 않는다.
+        example = ("<!-- gate:lessons-through 2026-11-02T19:00:00+09:00 -->\n```\n"
+                   "<!-- gate:lessons-through 2099-01-01T00:00:00+09:00 -->\n```\n")
+        self.assertEqual(gate.lessons_through(example, now), learn.when("2026-11-02T10:00:00Z"))
         # 설치하는 REVIEW.md 틀의 안내 주석은 표식으로 읽히지 않는다(쓰지 않은 표식으로 알리지도 않는다).
-        self.assertEqual(gate.lesson_marks((KIT / "assets" / "REVIEW.md").read_text(encoding="utf-8")), ("", []))
-        # 게이트 알림도 같은 표식을 쓴다. 미래 표식만 있으면 표식이 없는 것과 같다.
+        self.assertEqual(gate.lesson_marks((KIT / "assets" / "REVIEW.md").read_text(encoding="utf-8")), (None, []))
+        # 게이트 알림도 같은 표식을 쓴다. 미래 표식만 있으면 표식이 없는 것과 같고, 쓰지 않은 표식은 개수만 덧붙인다.
         fake = self.use(FakeGitHub(self.lesson_prs(5)))
-        fake.review_md = "<!-- gate:lessons-through 2099-01-01 -->\n"
+        fake.review_md = "<!-- gate:lessons-through 2099-01-01T00:00:00+09:00 -->\n"
         note = gate.upkeep_note("o/r", CFG)
         self.assertIn("5줄", note)
+        self.assertIn("REVIEW.md의 표식 1개는 쓰지 않았어요(이유는 upkeep 출력에 나와요).", note)
+        self.assertNotIn("2099", note)
         # upkeep은 그 폴더의 REVIEW.md를 읽으니, 알림과 같은 답을 내도록 어디서 돌릴지 적는다.
         self.assertIn("최신 기본 브랜치를 받은 저장소 루트에서 모아 보기", note)
+
+    def test_a_marker_is_read_within_one_line(self):
+        # 닫지 않은 표식이 뒤의 올바른 표식을 삼키지 않는다. 닫는 -->가 없다고 알리고 뒤의 표식은 그대로 읽는다.
+        now = learn.when("2026-12-01T00:00:00Z")
+        unclosed = "<!-- gate:lessons-through 2026-11-02T19:00:00+09:00"
+        used, skipped = gate.lesson_marks(f"{unclosed}\n<!-- gate:lessons-through 2026-11-03T19:00:00+09:00 -->\n", now)
+        self.assertEqual((used, skipped), (learn.when("2026-11-03T10:00:00Z"),
+                                           [{"mark": unclosed, "why": "닫는 `-->`가 없어요. 표식은 한 줄 안에서 닫아요"}]))
+        # 여러 줄에 걸쳐 적은 표식도 그 줄에서 닫히지 않은 것이다.
+        used, skipped = gate.lesson_marks("<!-- gate:lessons-through\n2026-11-03T19:00:00+09:00 -->", now)
+        self.assertEqual((used, [item["why"] for item in skipped]), (None, ["닫는 `-->`가 없어요. 표식은 한 줄 안에서 닫아요"]))
+        # 보정 표식도 한 줄 안에서만 읽는다. 닫지 않은 표식 뒤의 표식을 읽고, 줄을 넘긴 표식은 읽지 않는다.
+        revision = {"branch": "main", "sha": "c" * 40, "at": "2026-11-01T00:00:00Z"}
+        key = "o/r main " + "c" * 40
+        review = (f"<!-- gate:calibrated {key} 2026-11-05T09:00:00+09:00\n"
+                  f"<!-- gate:calibrated {key} 2026-11-06T09:00:00+09:00 -->\n"
+                  f"<!-- gate:calibrated o/r main\n{'c' * 40} 2026-11-07T00:00:00Z -->\n")
+        self.assertEqual(learn.calibration_start("o/r", revision, review, now), learn.when("2026-11-06T00:00:00Z"))
 
     def test_comment_reminds_once_enough_lessons_wait_outside_review_md(self):
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])] + self.lesson_prs(5)))
@@ -1145,8 +1181,14 @@ class GitHubSide(unittest.TestCase):
         # 교훈의 글은 코멘트에 옮기지 않고 개수만 적는다. PR 본문은 자료라 게이트 코멘트로 퍼뜨리지 않는다.
         for n in range(5):
             self.assertNotIn(f"교훈 {n}", fake.comment(1))
-        # REVIEW.md의 표식이 앞의 둘을 검토했다고 하면 셋만 남아 기준(5줄)에 못 미친다.
+        # 날짜만 적은 표식은 쓰지 않는다. 알림에는 쓰지 않은 표식의 수만 덧붙이고 이유는 upkeep에서 보게 한다.
         fake.review_md = "# REVIEW.md\n<!-- gate:lessons-through 2026-11-02 -->\n"
+        out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
+        self.assertIn("5줄이 아직 REVIEW.md로 옮겨지지 않았어요. REVIEW.md의 표식 1개는 쓰지 않았어요(이유는 upkeep 출력에 나와요).",
+                      fake.comment(1))
+        self.assertNotIn("2026-11-02 -->", fake.comment(1))
+        # REVIEW.md의 표식이 앞의 둘을 검토했다고 하면 셋만 남아 기준(5줄)에 못 미친다.
+        fake.review_md = "# REVIEW.md\n<!-- gate:lessons-through 2026-11-02T19:00:00+09:00 -->\n"
         out(gate.run_ci, "o/r", 1, "head1", CFG, post=True)
         self.assertNotIn("REVIEW.md로 옮겨지지", fake.comment(1))
         self.assertIsNone(gate.upkeep_note("o/r", CFG))
@@ -1179,20 +1221,26 @@ class GitHubSide(unittest.TestCase):
         changed = learn.when(fake.config_changed)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "REVIEW.md").write_text("# REVIEW.md\n<!-- gate:lessons-through 2026-11-20 -->\n", encoding="utf-8")
+            (root / "REVIEW.md").write_text("# REVIEW.md\n<!-- gate:lessons-through 2026-11-20T19:00:00+09:00 -->\n",
+                                            encoding="utf-8")
             report = learn.upkeep("o/r", root, now=changed + learn.timedelta(days=3))
+            # 표식과 사람에게 보이는 시각은 한국 시각(+09:00)이다. #102는 UTC 11-22 10:00에 머지됐다.
             self.assertEqual(([row["number"] for row in report["lessons"]], report["mark"]),
-                             ([101, 102], "2026-11-22T10:00:00Z"))
-            self.assertEqual(report["config_changed"], {"date": "2026-11-21", "commit": "c0ffee1",
+                             ([101, 102], "2026-11-22T19:00:00+09:00"))
+            self.assertEqual(report["config_changed"], {"applied": True, "date": "2026-11-21", "commit": "c0ffee1",
                                                         "sha": fake.config_sha, "branch": "main",
-                                                        "since": fake.config_changed, "until": "2026-11-23T23:59:59Z",
+                                                        "since": "2026-11-21T09:00:00+09:00",
+                                                        "until": "2026-11-24T08:59:59+09:00",
                                                         "days": 3, "merged_since": 2, "due": False})
             text = learn.render_upkeep(report)
+            self.assertIn("REVIEW.md의 표식: 2026-11-20T19:00:00+09:00까지 검토함.", text)
+            self.assertIn("조회 범위: 2026-11-24T08:59:59+09:00까지 머지된 PR.", text)
             self.assertIn("- #101 PR 101 (머지 2026-11-21)\n  - 교훈 1", text)
-            self.assertIn("<!-- gate:lessons-through 2026-11-22T10:00:00Z -->", text)
+            self.assertIn("<!-- gate:lessons-through 2026-11-22T19:00:00+09:00 -->", text)
+            self.assertIn("config.toml의 마지막 변경: 2026-11-21 (c0ffee1). 보정 기준: 2026-11-21T09:00:00+09:00 (3일 전).", text)
             self.assertIn("아직 일러요", text)
             # 그 표식을 REVIEW.md에 적으면 남은 줄이 없다. 2주가 지나면 백테스트를 다시 보라고 한다.
-            (root / "REVIEW.md").write_text("# REVIEW.md\n<!-- gate:lessons-through 2026-11-22T10:00:00Z -->\n", encoding="utf-8")
+            (root / "REVIEW.md").write_text(f"# REVIEW.md\n<!-- gate:lessons-through {report['mark']} -->\n", encoding="utf-8")
             later = learn.upkeep("o/r", root, now=changed + learn.timedelta(days=15))
             self.assertEqual((later["lessons"], later["config_changed"]["due"]), ([], True))
             text = learn.render_upkeep(later)
@@ -1229,7 +1277,7 @@ class GitHubSide(unittest.TestCase):
             root = Path(tmp)
             report = learn.upkeep("o/r", root, now=now)
             self.assertEqual([row["number"] for row in report["lessons"]], list(range(1, 102)))
-            self.assertEqual(report["mark"], "2026-11-21T10:00:00Z")
+            self.assertEqual(report["mark"], "2026-11-21T19:00:00+09:00")
             self.assertTrue(fake.did("GET", "state=all&sort=created&direction=asc&per_page=100&page=2"))
             (root / "REVIEW.md").write_text(f"<!-- gate:lessons-through {report['mark']} -->", encoding="utf-8")
             self.assertEqual([row["number"] for row in learn.upkeep("o/r", root, now=now + learn.timedelta(seconds=1))["lessons"]], [103])
@@ -1244,31 +1292,82 @@ class GitHubSide(unittest.TestCase):
             self.assertEqual((root / "REVIEW.md").read_text(encoding="utf-8"), f"<!-- gate:lessons-through {report['mark']} -->")
         self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
 
-    def test_upkeep_names_skipped_marks_and_a_review_md_off_the_default_branch(self):
+    def test_upkeep_names_skipped_marks_and_tells_an_unmerged_later_marker_from_another_checkout(self):
         fake = self.use(FakeGitHub(self.lesson_prs(3, day=20)))
         now = learn.when("2026-11-25T00:00:00Z")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bad = "<!-- gate:lessons-through 2026-11-21T9:00:00Z -->"
-            text = f"# REVIEW.md\n<!-- gate:lessons-through 2026-11-20 -->\n{bad}\n"
+            text = f"# REVIEW.md\n<!-- gate:lessons-through 2026-11-20T19:00:00+09:00 -->\n{bad}\n"
             (root / "REVIEW.md").write_text(text, encoding="utf-8")
             fake.review_md = text
             report = learn.upkeep("o/r", root, now=now)
-            # 꼴이 틀린 표식은 쓰지 않고 이름을 대서 알린다. 쓰면 #101(11-21 10:00)까지 검토한 것으로 친다.
-            self.assertEqual((report["through"], [row["number"] for row in report["lessons"]]), ("2026-11-20", [101, 102]))
+            # 꼴이 틀린 표식은 쓰지 않고 이름을 대서 알린다. 쓰면 #101(UTC 11-21 10:00)까지 검토한 것으로 친다.
+            self.assertEqual((report["through"], [row["number"] for row in report["lessons"]]),
+                             ("2026-11-20T19:00:00+09:00", [101, 102]))
             self.assertEqual([item["mark"] for item in report["skipped_marks"]], [bad])
-            self.assertFalse(report["review_off_default"])
+            self.assertIsNone(report["review_state"])
             rendered = learn.render_upkeep(report)
-            self.assertIn(f"쓰지 않은 표식: `{bad}` (UTC 날짜", rendered)
-            self.assertIn("REVIEW.md의 표식: 2026-11-20까지 검토함 (UTC).", rendered)
+            self.assertIn(f"쓰지 않은 표식: `{bad}` (시간대가 적힌 시각", rendered)
             self.assertNotIn("기본 브랜치의 것과 달라요", rendered)
-            # 기능 브랜치나 오래된 체크아웃이면 이 폴더의 REVIEW.md가 게이트 알림이 읽는 기본 브랜치의 것과 다르다.
-            fake.review_md = text + "<!-- gate:lessons-through 2026-11-22T10:00:00Z -->\n"
+            # 머지 전에 표식만 더 늦게 고쳐 적었으면 체크아웃 경고 대신 아직 머지하지 않은 표식이라고 알린다.
+            later = text.replace("2026-11-20T19:00:00+09:00", "2026-11-21T19:00:00+09:00")
+            (root / "REVIEW.md").write_text(later + f"<!-- gate:calibrated o/r main {'c' * 40} 2026-11-22T09:00:00+09:00 -->\n",
+                                            encoding="utf-8")
             report = learn.upkeep("o/r", root, now=now)
-            self.assertTrue(report["review_off_default"])
-            self.assertIn("이 폴더의 REVIEW.md가 기본 브랜치의 것과 달라요", learn.render_upkeep(report))
-            fake.review_md = None  # 기본 브랜치에 REVIEW.md가 없는데 이 폴더에는 있다
-            self.assertTrue(learn.upkeep("o/r", root, now=now)["review_off_default"])
+            self.assertEqual(report["review_state"], "pending")
+            rendered = learn.render_upkeep(report)
+            self.assertIn("아직 머지하지 않은 표식이에요. 머지되기 전까지 게이트 알림은 기본 브랜치의 표식을 써요.", rendered)
+            self.assertNotIn("기본 브랜치의 것과 달라요", rendered)
+            # 그 밖의 차이는 체크아웃 경고다: 기본 브랜치보다 이른 표식, 표식 밖의 글, 쓰지 않는 표식, 기본 브랜치에 없는 REVIEW.md.
+            for local in (text.replace("2026-11-20T19:00:00+09:00", "2026-11-19T19:00:00+09:00"),
+                          later + "- 새 규칙\n", text + "<!-- gate:lessons-through 2026-11-22 -->\n"):
+                (root / "REVIEW.md").write_text(local, encoding="utf-8")
+                report = learn.upkeep("o/r", root, now=now)
+                self.assertEqual(report["review_state"], "differs", local)
+                self.assertIn("이 폴더의 REVIEW.md가 기본 브랜치의 것과 달라요", learn.render_upkeep(report))
+            fake.review_md = None
+            (root / "REVIEW.md").write_text(later, encoding="utf-8")
+            self.assertEqual(learn.upkeep("o/r", root, now=now)["review_state"], "differs")
+        self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
+
+    def test_upkeep_and_calibration_check_that_the_folder_is_the_latest_default_commit(self):
+        fake = self.use(FakeGitHub([raw_pr(1, ["README.md"], state="closed", merged_at="2026-11-22T00:00:00Z")]))
+        fake.config_changed = "2026-11-21T00:00:00Z"
+        now = learn.when("2026-12-11T00:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "r")
+            head = repo.git("rev-parse", "HEAD").strip()
+            fake.default_head = head
+            self.assertIsNone(learn.upkeep("o/r", repo.root, now=now)["checkout"])
+            report, _ = learn.calibrate("o/r", repo.root, 7, now=now)
+            self.assertTrue(report["calibration"]["mark"].startswith("<!-- gate:calibrated o/r main "))
+            self.assertTrue(fake.did("GET", "repos/o/r/commits/main"))  # fetch 없이 API로 본다
+            # 기본 브랜치가 그 뒤로 나아갔다(오래된 체크아웃이나 기능 브랜치). HEAD가 최신 커밋과 다르면 알린다.
+            fake.default_head = "e" * 40
+            report = learn.upkeep("o/r", repo.root, now=now)
+            self.assertEqual(report["checkout"], {"head": head, "latest": "e" * 40, "script_inside": False})
+            text = learn.render_upkeep(report)
+            self.assertTrue(text.startswith(f"이 폴더(--git)의 HEAD({head[:7]})가 기본 브랜치의 최신 커밋(eeeeeee)과 달라요."))
+            self.assertNotIn("PR이 고친 스크립트", text)
+            # 보정은 완료 표식을 내지 않는다. 범위의 시작과 분류 코드가 기본 브랜치의 것이라고 할 수 없다.
+            report, cfg = learn.calibrate("o/r", repo.root, 7, now=now)
+            self.assertIsNone(report["calibration"]["mark"])
+            text = learn.render_audit(report, cfg)
+            self.assertIn("그래서 보정 완료 표식을 내지 않았어요", text)
+            self.assertNotIn("gate:calibrated", text)
+            # 실행 중인 스크립트가 그 체크아웃 안의 파일이면 PR이 고친 스크립트일 수 있다고까지 알린다.
+            with mock.patch.object(learn, "__file__", str(repo.root / ".github" / "pr-risk-gate" / "learn.py")):
+                report = learn.upkeep("o/r", repo.root, now=now)
+            self.assertTrue(report["checkout"]["script_inside"])
+            self.assertIn("PR이 고친 스크립트를 실행하고 있을 수 있어요", learn.render_upkeep(report))
+            # Git 체크아웃이 아니면 확인하지 못했다고 하고, 보정 표식도 내지 않는다.
+            plain = Path(tmp) / "plain"
+            plain.mkdir()
+            report = learn.upkeep("o/r", plain, now=now)
+            self.assertEqual(report["checkout"]["head"], "")
+            self.assertIn("Git 체크아웃이 아니어서", learn.render_upkeep(report))
+            self.assertIsNone(learn.calibrate("o/r", plain, 7, now=now)[0]["calibration"]["mark"])
         self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
 
     def test_upkeep_stops_on_a_page_it_cannot_trust(self):
@@ -1303,7 +1402,9 @@ class GitHubSide(unittest.TestCase):
         fake.config_changed = changed
         fake.config_text = 'version = 1\n[paths]\nsafe = []\n'
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            repo = Repo(Path(tmp) / "r")  # 기본 브랜치의 최신 커밋을 받은 체크아웃
+            root = repo.root
+            fake.default_head = repo.git("rev-parse", "HEAD").strip()
             now = learn.when(changed) + learn.timedelta(days=8, hours=12)
             status = learn.upkeep("o/r", root, now=now)["config_changed"]
             self.assertEqual((status["merged_since"], status["due"]), (1, False))
@@ -1317,7 +1418,8 @@ class GitHubSide(unittest.TestCase):
             self.assertEqual([row["number"] for row in report["rows"]], [2])
             self.assertEqual(report["rows"][0]["tier"], "review")  # 원격 설정으로 분류
             self.assertEqual((cycle["since"], cycle["until"], cycle["config_sha"]),
-                             (changed, learn.utc_stamp(learn.snapshot_end(later)), fake.config_sha))
+                             ("2026-11-21T21:30:00+09:00", gate.kst(learn.snapshot_end(later)), fake.config_sha))
+            self.assertEqual(cycle["mark"], f"<!-- gate:calibrated o/r main {fake.config_sha} {cycle['until']} -->")
             self.assertFalse(fake.did("GET", "pulls/3/files"))
             self.assertFalse((root / "REVIEW.md").exists())  # 자동 기록하지 않음
             (root / "REVIEW.md").write_text(cycle["mark"], encoding="utf-8")
@@ -1329,7 +1431,7 @@ class GitHubSide(unittest.TestCase):
             fake.config_sha = "f" * 40  # 설정 변경 뒤에는 이전 표식을 재사용하지 않음
             fake.config_changed = learn.utc_stamp(later)
             reset = learn.upkeep("o/r", root, now=later + learn.timedelta(days=3))["config_changed"]
-            self.assertEqual((reset["since"], reset["merged_since"], reset["due"]), (fake.config_changed, 0, False))
+            self.assertEqual((reset["since"], reset["merged_since"], reset["due"]), (gate.kst(later), 0, False))
         self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
 
     def test_calibration_starts_when_the_config_commit_reached_the_default_branch(self):
@@ -1346,16 +1448,22 @@ class GitHubSide(unittest.TestCase):
             status = learn.upkeep("o/r", Path(tmp), now=now)["config_changed"]
             # 그 사이(#1)에 머지된 PR은 이전 설정으로 등급을 받았으니 보정 범위에 넣지 않는다.
             self.assertEqual((status["date"], status["since"], status["merged_since"], status["days"]),
-                             ("2026-11-24", landed, 1, 6))
+                             ("2026-11-24", gate.kst(learn.when(landed)), 1, 6))
             # 커밋을 들여온 PR이 기본 브랜치로 머지된 것이 아니면 그 시각을 쓰지 않고 committer 날짜로 돌아간다.
             config_pr["base"] = {"sha": "base", "ref": "feature", "repo": {"full_name": "o/r"}}
             status = learn.upkeep("o/r", Path(tmp), now=now)["config_changed"]
-            self.assertEqual((status["since"], status["merged_since"]), (written, 2))
-            # 설정 커밋이 PR의 마지막 커밋이 아니어도 그 PR을 찾는다(실제 API는 그 커밋을 담은 PR을 돌려준다).
+            self.assertEqual((status["since"], status["merged_since"]), (gate.kst(learn.when(written)), 2))
+            # 설정 커밋이 PR의 마지막 커밋이 아니어도 그 PR을 찾는다. 기본 브랜치에 들어온 커밋이면 실제 API는 그 커밋을
+            # 들여온 머지된 PR만 돌려주고, 같은 커밋을 담은 열린 PR은 돌려주지 않는다.
             config_pr["base"] = {"sha": "base", "ref": "main", "repo": {"full_name": "o/r"}}
             config_pr["head"] = {"sha": "ab" * 20, "repo": {"full_name": "o/r"}}
             config_pr["_commits"] = [{"sha": fake.config_sha}, {"sha": "ab" * 20}]
-            self.assertEqual(learn.upkeep("o/r", Path(tmp), now=now)["config_changed"]["since"], landed)
+            fake.pulls[4] = raw_pr(4, ["README.md"], _commits=[{"sha": fake.config_sha}])
+            self.assertEqual([item["number"] for item in gate.gh(f"repos/o/r/commits/{fake.config_sha}/pulls?per_page=100")], [2])
+            self.assertEqual(learn.upkeep("o/r", Path(tmp), now=now)["config_changed"]["since"], gate.kst(learn.when(landed)))
+            # 기본 브랜치에 없는 커밋이면 그 커밋과 연결된 머지된 PR과 열린 PR을 돌려준다.
+            config_pr["base"] = {"sha": "base", "ref": "feature", "repo": {"full_name": "o/r"}}
+            self.assertEqual(sorted(item["number"] for item in gate.gh(f"repos/o/r/commits/{fake.config_sha}/pulls")), [2, 4])
         self.assertTrue(fake.did("GET", f"commits/{fake.config_sha}/pulls"))
 
     def test_calibration_does_not_propose_a_marker_for_incomplete_or_changed_evidence(self):
@@ -1384,7 +1492,17 @@ class GitHubSide(unittest.TestCase):
         fake.config_by_ref["main"] = 'version = 1\n[paths]\nsafe = []\n'
         now = learn.when("2026-12-11T00:00:00Z")
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            repo = Repo(Path(tmp) / "r")
+            root = repo.root
+            fake.default_head = repo.git("rev-parse", "HEAD").strip()
+            # upkeep도 같은 함수로 같은 확인을 한다. 그 커밋으로 마지막 변경일과 주기를 셈하지 않고, 보정도 멈춘다고 알린다.
+            changed = learn.upkeep("o/r", root, now=now)["config_changed"]
+            self.assertFalse({"date", "since", "days", "merged_since", "due"} & changed.keys())
+            self.assertEqual((changed["applied"], changed["commit"], changed["branch"]), (False, "c0ffee1", "main"))
+            text = learn.render_upkeep(learn.upkeep("o/r", root, now=now))
+            self.assertIn("고른 설정 커밋(c0ffee1)의 config.toml이 기본 브랜치(main)의 지금 설정과 달라요.", text)
+            self.assertIn("이대로는 audit --calibrate도 멈춰요.", text)
+            self.assertNotIn("config.toml의 마지막 변경", text)
             with self.assertRaisesRegex(gate.GateError, "지금 설정과 달라요"):
                 learn.calibrate("o/r", root, 7, now=now)
             with contextlib.redirect_stderr(io.StringIO()):
@@ -1393,9 +1511,10 @@ class GitHubSide(unittest.TestCase):
             self.assertTrue(fake.did("GET", "contents/.github/pr-risk-gate/config.toml?ref=main"))
             # 내용이 같으면(줄 끝만 달라도) 보정한다. 보정 기준은 이 폴더의 REVIEW.md에서 오니, 기본 브랜치의 것과 다르면 표식 앞에서 알린다.
             fake.config_by_ref["main"] = fake.config_text.replace("\n", "\r\n")
+            self.assertTrue(learn.upkeep("o/r", root, now=now)["config_changed"]["applied"])
             (root / "REVIEW.md").write_text("# 아직 머지하지 않은 REVIEW.md\n", encoding="utf-8")
             report, cfg = learn.calibrate("o/r", root, 7, now=now)
-            self.assertTrue(report["calibration"]["review_off_default"])
+            self.assertEqual(report["calibration"]["review_state"], "differs")
             text = learn.render_audit(report, cfg)
             self.assertLess(text.index("이 폴더의 REVIEW.md가 기본 브랜치의 것과 달라요"), text.index(report["calibration"]["mark"]))
             fake.review_md = "# 아직 머지하지 않은 REVIEW.md\n"

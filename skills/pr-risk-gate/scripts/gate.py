@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 VERSION = "1.8.0"
@@ -125,11 +125,14 @@ NEW_FILE = ("added", "renamed", "copied")
 #   - 후속 수정 대상: #12 <!-- gate:follows -->      앞선 PR의 문제를 고치는 PR. 백테스트가 그 PR의 신호로 센다
 #   - 다음에도 지킬 것 <!-- gate:lesson -->          learn이 REVIEW.md에 넣을 후보로 모은다
 MARKED = re.compile(r"^(.*?)<!--\s*gate:(sensitive|follows|lesson)\s*-->", re.MULTILINE)
-# REVIEW.md에 적는 표식. 이 날짜(또는 시각)까지 머지된 PR의 "다음에도 지킬 것"은 규칙으로 넣었든 버렸든 검토를 마쳤다는 뜻이다.
-# 날짜와 시각은 UTC다. 시각은 upkeep이 출력하는 꼴(초까지 두 자리씩, Z)만 읽는다. 표식은 글자로 비교하므로
-# 시를 한 자리로 쓰면(T9:00:00Z) 그날 19시대까지 덮게 된다. 이 꼴이 아닌 표식은 쓰지 않고 upkeep이 알린다.
-LESSONS_MARK = re.compile(r"<!--\s*gate:lessons-through\b(.*?)-->", re.DOTALL)
-LESSONS_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?")
+# REVIEW.md에 적는 표식. 이 시각까지 머지된 PR의 "다음에도 지킬 것"은 규칙으로 넣었든 버렸든 검토를 마쳤다는 뜻이다.
+# 시간대가 적힌 시각만 읽는다. upkeep은 한국 시각(+09:00)으로 적고, Z로 끝나는 예전 출력도 읽는다. 비교는 시각으로 바꿔서 한다.
+# 표식은 한 줄 안에서만 읽는다. 같은 줄에서 닫지 않은 표식이 뒤의 표식을 삼키지 않게. 쓰지 않은 표식은 upkeep이 알린다.
+LESSONS_MARK = re.compile(r"<!--[ \t]*gate:lessons-through\b(?:(.*?)-->|(.*))")
+STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# 표식에 적고 사람에게 보이는 시각의 시간대. GitHub이 주는 시각(merged_at 등)은 UTC다.
+KST = timezone(timedelta(hours=9))
 CHECKED = re.compile(r"^\s*[-*]\s*\[[xX]\]\s*(.+)$")
 ITEM = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.*)$")
 # 등급이 틀렸다고 사람이 알리는 라벨. 등급을 바꾸지 않는다. 백테스트(learn.py audit)가 모아서 보여 준다.
@@ -803,46 +806,61 @@ def run_ci(repo, number, head, cfg, *, post):
     return result
 
 
-def lesson_marks(review_text, now=None):
-    """REVIEW.md의 교훈 표식. (쓸 표식, 쓰지 않은 표식들 [{"mark", "why"}]).
+def moment(text):
+    """GitHub의 시각(…Z)이나 표식의 시각(…+09:00)."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
-    쓸 표식은 교훈 검토를 마친 UTC 날짜나 시각(ISO)이다. 없으면 빈 문자열, 여럿이면 가장 늦게까지 덮는 것.
-    짧은 표식은 앞자리가 같은 긴 표식보다 넓게 덮는다(날짜만 적으면 그 UTC 날짜 끝까지). 그래서 그냥 max를 쓰지 않고,
-    표식에 나오는 어떤 글자보다 큰 "~"를 붙여 비교한다. 2026-11-05~ > 2026-11-05T01:02:03Z~
-    아직 오지 않은 때의 표식은 쓰지 않는다. 예시로 적은 2099-01-01 하나가 알림을 영영 끄지 않게.
+
+def kst(at):
+    """표식에 적고 사람에게 보이는 꼴. 2026-11-22T19:00:00+09:00"""
+    return at.astimezone(KST).isoformat(timespec="seconds")
+
+
+def lesson_marks(review_text, now=None):
+    """REVIEW.md의 교훈 표식. (쓸 표식의 시각 또는 None, 쓰지 않은 표식들 [{"mark", "why"}]).
+
+    표식이 여럿이면 가장 늦은 것을 쓴다. 시간대가 적힌 시각만 쓴다. 날짜만 적은 표식은 그날 적은 뒤에 머지된 PR까지 덮고,
+    어느 시간대의 하루인지도 알 수 없다. 아직 오지 않은 때의 표식도 쓰지 않는다. 예시로 적은 2099년 표식 하나가 알림을
+    영영 끄지 않게.
     """
-    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = now or datetime.now(timezone.utc)
     used, skipped = [], []
     for match in LESSONS_MARK.finditer(review_text or ""):
-        stamp = match.group(1).strip()
-        try:
-            datetime.fromisoformat(stamp.replace("Z", "+00:00"))  # 2026-02-30 같은 없는 날
-            real = bool(LESSONS_STAMP.fullmatch(stamp))
-        except ValueError:
-            real = False
-        if not real:
-            skipped.append({"mark": match.group(0), "why": "UTC 날짜(YYYY-MM-DD)나 UTC 시각(YYYY-MM-DDTHH:MM:SSZ)이 아니에요"})
-        elif stamp > now[:len(stamp)]:
-            skipped.append({"mark": match.group(0), "why": f"아직 오지 않은 때예요(지금 {now} UTC)"})
+        closed = match.group(1)
+        stamp = (match.group(2) if closed is None else closed).strip()
+        why = None
+        if closed is None:
+            why = "닫는 `-->`가 없어요. 표식은 한 줄 안에서 닫아요"
+        elif DATE_ONLY.fullmatch(stamp):
+            why = "날짜만 적은 표식은 그날 적은 뒤 머지된 PR까지 덮게 돼요. upkeep이 출력한 시각 표식을 적어요"
+        elif not STAMP.fullmatch(stamp):
+            why = "시간대가 적힌 시각(예: 2026-12-11T20:21:36+09:00)이 아니에요"
         else:
-            used.append(stamp)
-    return max(used, key=lambda stamp: stamp + "~", default=""), skipped
+            try:
+                at = moment(stamp)
+            except ValueError:
+                why = "없는 날짜나 시각이에요"
+            else:
+                if at > now:
+                    why = f"아직 오지 않은 때예요(지금 {kst(now)})"
+                else:
+                    used.append(at)
+        if why:
+            skipped.append({"mark": match.group(0).strip(), "why": why})
+    return max(used, default=None), skipped
 
 
 def lessons_through(review_text, now=None):
-    """REVIEW.md의 표식 가운데 쓸 것(lesson_marks). 표식이 없거나 쓸 것이 없으면 빈 문자열."""
+    """REVIEW.md의 표식 가운데 쓸 것의 시각(lesson_marks). 표식이 없거나 쓸 것이 없으면 None."""
     return lesson_marks(review_text, now)[0]
 
 
 def lessons_after(pulls, through):
-    """through 뒤에 머지된 PR의 본문에 남은 '다음에도 지킬 것' 줄. 오래된 것부터.
-
-    through가 날짜뿐이면 그날 머지된 PR까지 검토한 것으로 본다. 빈 문자열이면 받은 PR 전부를 본다.
-    """
+    """through(시각) 뒤에 머지된 PR의 본문에 남은 '다음에도 지킬 것' 줄. 오래된 것부터. through가 없으면 받은 PR 전부를 본다."""
     rows = []
     for item in pulls:
         merged_at = item.get("merged_at") or ""
-        if not merged_at or (through and merged_at[:len(through)] <= through):
+        if not merged_at or (through and moment(merged_at) <= through):
             continue
         rows += [{"number": item["number"], "title": item.get("title") or "", "merged_at": merged_at, "text": text}
                  for text in marked(item.get("body"), "lesson") if text]
@@ -874,13 +892,16 @@ def upkeep_note(repo, cfg):
         return None
     try:
         review = default_review(repo, os.environ.get("PR_GATE_REF", ""))
-        rows = lessons_after(recently_closed(repo), lessons_through(review))
+        through, skipped = lesson_marks(review)
+        rows = lessons_after(recently_closed(repo), through)
     except Exception:  # 라벨을 단 뒤(병합 워크플로에서는 머지한 뒤)에 돈다. 알림 때문에 실행이 실패해 코멘트가 낡으면 안 된다
         return None
     if len(rows) < cfg.remind_lessons:
         return None
+    # 표식을 쓰지 않은 탓에 줄이 많아 보일 수 있다. 표식의 글은 옮기지 않고 개수만 적는다. 이유는 upkeep이 보인다.
+    unused = f" REVIEW.md의 표식 {len(skipped)}개는 쓰지 않았어요(이유는 upkeep 출력에 나와요)." if skipped else ""
     # upkeep은 그 폴더의 REVIEW.md와 learn.py를 쓴다. 기능 브랜치나 오래된 체크아웃이면 이 알림과 다른 답이 나온다.
-    return (f"머지된 PR {len({row['number'] for row in rows})}건에 적힌 '다음에도 지킬 것' {len(rows)}줄이 아직 REVIEW.md로 옮겨지지 않았어요. "
+    return (f"머지된 PR {len({row['number'] for row in rows})}건에 적힌 '다음에도 지킬 것' {len(rows)}줄이 아직 REVIEW.md로 옮겨지지 않았어요.{unused} "
             f"(최근 갱신된 닫힌 PR 최대 100건 기준) 최신 기본 브랜치를 받은 저장소 루트에서 모아 보기: "
             f"<code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
 

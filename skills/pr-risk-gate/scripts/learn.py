@@ -4,6 +4,7 @@
 
 모두 읽기만 한다. Python 3.11+, 로그인된 gh. learn의 --git은 로컬 Git 기록도 보고, upkeep의 --git은 그 폴더의 REVIEW.md를 읽는다.
 upkeep과 audit --calibrate는 최신 기본 브랜치를 받은 체크아웃에서 돌린다(그 폴더의 REVIEW.md와 이 스크립트를 쓴다).
+그 폴더의 HEAD가 기본 브랜치의 최신 커밋과 다르면 알리고, 보정은 완료 표식을 내지 않는다. 표식과 보이는 시각은 한국 시각(+09:00)이다.
 gate.py 옆에 두고 쓴다(스킬 폴더의 scripts/, 설치된 저장소의 .github/pr-risk-gate/).
 """
 import argparse
@@ -183,11 +184,15 @@ def learn(repo, days, git_dir, limit):
 
 # 설정을 바꾼 뒤 이만큼 지나면 백테스트를 다시 본다. PR이 20건 미만이면 비율을 근거로 쓰지 않는다는 기준과 같은 수다.
 RECHECK_DAYS, RECHECK_SOON_DAYS, RECHECK_PRS = 14, 7, 20
-CALIBRATED = re.compile(r"<!--\s*gate:calibrated\s+(\S+)\s+(\S+)\s+([0-9a-f]{40,64})\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*-->")
+# 보정 표식. 교훈 표식처럼 한 줄 안에서만 읽고, 시각은 시간대가 적힌 꼴(보정이 적는 +09:00, 예전에 적은 Z)이다.
+CALIBRATED = re.compile(r"<!--[ \t]*gate:calibrated[ \t]+(\S+)[ \t]+(\S+)[ \t]+([0-9a-f]{40,64})[ \t]+"
+                        rf"({gate.STAMP.pattern})[ \t]*-->")
+CALIBRATED_ANY = re.compile(r"<!--[ \t]*gate:calibrated\b(?:.*?-->|.*)")  # 꼴이 틀린 것까지
 CONFIG_PATH = gate.OWN_DIR + "config.toml"
 
 
 def utc_stamp(at):
+    """GitHub이 주는 꼴의 UTC 시각. 표식과 사람에게 보이는 시각은 gate.kst를 쓴다."""
     return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -217,6 +222,17 @@ def scan_merged(repo, until):
         page += 1
 
 
+def repo_root(repo):
+    return gate.pull_endpoint(repo, 1).rsplit("/pulls/", 1)[0]  # 이름을 확인한 repos/OWNER/REPO
+
+
+def default_branch(repo):
+    branch = gate.gh(repo_root(repo)).get("default_branch")
+    if not branch:
+        raise gate.GateError("기본 브랜치를 찾지 못했어요.")
+    return branch
+
+
 def config_revision(repo):
     """기본 브랜치에서 설정을 마지막으로 바꾼 커밋과, 그 커밋이 기본 브랜치에 들어온 시각. 읽기 오류를 '설정 없음'으로 바꾸지 않는다.
 
@@ -224,10 +240,8 @@ def config_revision(repo):
     이전 설정으로 등급을 받은 PR이 보정 범위에 섞인다. 그 커밋을 들여온 PR이 기본 브랜치로 머지된 시각이 더 늦으면 그것을 쓴다.
     PR 없이 올린 커밋은 committer 날짜 그대로다.
     """
-    root = gate.pull_endpoint(repo, 1).rsplit("/pulls/", 1)[0]
-    branch = gate.gh(root).get("default_branch")
-    if not branch:
-        raise gate.GateError("기본 브랜치를 찾지 못했어요.")
+    root = repo_root(repo)
+    branch = default_branch(repo)
     commits = gate.gh(f"{root}/commits?path={CONFIG_PATH}&sha={quote(branch, safe='')}&per_page=1")
     if not commits:
         return None
@@ -275,16 +289,94 @@ def review_text(git_dir):
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def off_default(repo, review):
-    """이 폴더의 REVIEW.md가 기본 브랜치의 것과 다른가. 게이트의 알림은 기본 브랜치의 것을 읽어서, 다르면 답도 달라진다.
+def marker_time(mark, now):
+    """표식 하나의 (종류, 시각). 쓰지 않는 표식이면 None. 종류는 교훈 표식이면 "lessons", 보정 표식이면 그 저장소·브랜치·설정 커밋."""
+    used = gate.lessons_through(mark, now)
+    if used:
+        return "lessons", used
+    found = CALIBRATED.fullmatch(mark)
+    try:
+        at = when(found.group(4)) if found else None
+    except ValueError:
+        return None
+    return ((found.group(1).lower(), found.group(2), found.group(3)), at) if at and at <= now else None
 
-    기능 브랜치나 오래된 체크아웃에서 돌린 경우다. 아직 머지하지 않은 표식을 미리 적어 본 경우도 여기에 걸린다.
+
+def review_state(repo, review, now):
+    """이 폴더의 REVIEW.md가 기본 브랜치의 것과 어떻게 다른가. 게이트의 알림은 기본 브랜치의 것을 읽는다.
+
+    None: 같다. "pending": 표식 말고는 같고, 이 폴더에만 있는 표식이 모두 기본 브랜치의 같은 종류 표식보다 늦다(머지 전에
+    표식을 미리 적은 경우). "differs": 그 밖의 차이(기능 브랜치나 오래된 체크아웃).
     """
-    return gate.default_review(repo).replace("\r\n", "\n") != review.replace("\r\n", "\n")
+    local, remote = review.replace("\r\n", "\n"), gate.default_review(repo).replace("\r\n", "\n")
+    if local == remote:
+        return None
+
+    def parts(text):
+        marks = {match.group(0).strip() for pattern in (gate.LESSONS_MARK, CALIBRATED_ANY) for match in pattern.finditer(text)}
+        rest = CALIBRATED_ANY.sub("", gate.LESSONS_MARK.sub("", text))
+        return marks, [line.strip() for line in rest.splitlines() if line.strip()]
+
+    def latest(marks):  # 종류마다 쓰는 가장 늦은 시각
+        found = {}
+        for timed in filter(None, (marker_time(mark, now) for mark in marks)):
+            found[timed[0]] = max(timed[1], found.get(timed[0], timed[1]))
+        return found
+
+    (mine, mine_rest), (theirs, their_rest) = parts(local), parts(remote)
+    mine_latest, their_latest = latest(mine), latest(theirs)
+    for mark in mine - theirs:
+        timed = marker_time(mark, now)
+        if not timed or (timed[0] in their_latest and timed[1] <= their_latest[timed[0]]):
+            return "differs"
+    if mine_rest != their_rest or not mine - theirs or any(
+            kind not in mine_latest or mine_latest[kind] < at for kind, at in their_latest.items()):
+        return "differs"
+    return "pending"
+
+
+def checkout_state(repo, git_dir, branch):
+    """--git 폴더의 HEAD가 기본 브랜치의 최신 커밋인가. 맞으면 None, 아니면 {"head", "latest", "script_inside"}.
+
+    upkeep과 보정은 그 폴더의 REVIEW.md를 읽고, 문서대로 돌리면 그 폴더의 learn.py와 gate.py로 돈다. 기능 브랜치나 오래된
+    체크아웃이면 게이트가 쓰는 것과 다른 표식이나 코드로 답한다. 최신 커밋은 fetch 없이 API로 본다.
+    head가 빈 문자열이면 Git 체크아웃이 아니어서 확인하지 못한 것이다.
+    """
+    latest = (gate.gh(f"{repo_root(repo)}/commits/{quote(branch, safe='/')}") or {}).get("sha") or ""
+    try:
+        head = gate.git(git_dir, "rev-parse", "--verify", "HEAD").strip()
+    except gate.GateError:
+        head = ""
+    if head and head == latest:
+        return None
+    folder = Path(git_dir).resolve()
+    inside = any(Path(path).resolve().is_relative_to(folder) for path in (__file__, gate.__file__))
+    return {"head": head, "latest": latest, "script_inside": inside}
+
+
+def applied_config(repo, revision):
+    """고른 설정 커밋의 config.toml과, 그것이 기본 브랜치에서 지금 적용된 설정과 같은지. (글, 같은지). upkeep과 보정이 함께 쓴다.
+
+    경로 이력의 첫 커밋은 날짜순이고 단순화된 이력이라, 병합에서 한쪽을 고른 경우 지금 적용된 것과 다른 커밋일 수 있다.
+    다르면 그 커밋으로 마지막 변경일과 보정 범위를 잡거나, 그 커밋의 내용으로 백테스트한 결과에 완료 표식을 달면 안 된다.
+    """
+    def config_at(ref):
+        return base64.b64decode(gate.gh(f"repos/{repo}/contents/{CONFIG_PATH}?ref={ref}")["content"]).decode("utf-8")
+
+    try:
+        text, current = config_at(revision["sha"]), config_at(quote(revision["branch"], safe=""))
+    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+        raise gate.GateError("기본 브랜치의 설정 파일을 읽지 못했어요.") from error
+    return text, text.replace("\r\n", "\n") == current.replace("\r\n", "\n")
+
+
+def config_moved(revision):
+    return (f"고른 설정 커밋({revision['sha'][:7]})의 config.toml이 기본 브랜치({revision['branch']})의 지금 설정과 달라요. "
+            "실제로 적용된 커밋을 찾지 못했어요.")
 
 
 def calibration_marker(repo, revision, until):
-    return "<!-- gate:calibrated " + " ".join((*calibration_key(repo, revision), utc_stamp(until))) + " -->"
+    return "<!-- gate:calibrated " + " ".join((*calibration_key(repo, revision), gate.kst(until))) + " -->"
 
 
 def origin_repo(git_dir):
@@ -305,24 +397,29 @@ def upkeep(repo, git_dir, now=None):
     until = snapshot_end(now)
     review = review_text(git_dir)
     through, skipped = gate.lesson_marks(review, now)
-    differs = off_default(repo, review)
+    state = review_state(repo, review, now)
     pulls = scan_merged(repo, until)
     lessons = gate.lessons_after(pulls, through)
     revision = config_revision(repo)
     changed = None
-    if revision:
+    if revision and not applied_config(repo, revision)[1]:
+        # 보정과 같은 확인. 그 커밋으로 마지막 변경일과 주기를 셈하면 실제 설정과 무관한 답이 나온다.
+        changed = {"applied": False, "commit": revision["sha"][:7], "sha": revision["sha"], "branch": revision["branch"],
+                   "why": config_moved(revision)}
+    elif revision:
         at = when(revision["at"])
         since = calibration_start(repo, revision, review, until)
         merged = len(calibration_items(pulls, revision, since, until))
         days = max(0, (now - since).days)
-        changed = {"date": at.strftime("%Y-%m-%d"), "commit": revision["sha"][:7],
+        changed = {"applied": True, "date": at.astimezone(gate.KST).strftime("%Y-%m-%d"), "commit": revision["sha"][:7],
                    "sha": revision["sha"], "branch": revision["branch"],
-                   "since": utc_stamp(since), "until": utc_stamp(until), "days": days, "merged_since": merged,
+                   "since": gate.kst(since), "until": gate.kst(until), "days": days, "merged_since": merged,
                    "due": days >= RECHECK_DAYS or (days >= RECHECK_SOON_DAYS and merged >= RECHECK_PRS)}
-    return {"repo": repo, "review_exists": Path(git_dir, "REVIEW.md").is_file(), "through": through,
-            "skipped_marks": skipped, "review_off_default": differs,
-            "scanned_until": utc_stamp(until), "lessons": lessons,
-            "mark": lessons[-1]["merged_at"] if lessons else "", "config_changed": changed}
+    checkout = checkout_state(repo, git_dir, revision["branch"] if revision else default_branch(repo))
+    return {"repo": repo, "review_exists": Path(git_dir, "REVIEW.md").is_file(),
+            "through": gate.kst(through) if through else "", "skipped_marks": skipped,
+            "review_state": state, "checkout": checkout, "scanned_until": gate.kst(until), "lessons": lessons,
+            "mark": gate.kst(when(lessons[-1]["merged_at"])) if lessons else "", "config_changed": changed}
 
 
 def calibrate(repo, git_dir, fix_days, now=None):
@@ -337,20 +434,13 @@ def calibrate(repo, git_dir, fix_days, now=None):
     if since > until:
         raise gate.GateError("아직 확인할 수 있는 보정 기간이 없어요. 완료 표식을 갱신하지 마세요.")
 
-    def config_at(ref):
-        return base64.b64decode(gate.gh(f"repos/{repo}/contents/{CONFIG_PATH}?ref={ref}")["content"]).decode("utf-8")
-
+    text, applied = applied_config(repo, revision)
+    if not applied:
+        raise gate.GateError(config_moved(revision) + " 보정 완료 표식을 갱신하지 마세요.")
     try:
-        text = config_at(revision["sha"])
         cfg = gate.Config(tomllib.loads(text), source=f"{CONFIG_PATH}@{revision['sha']}")
-        current = config_at(quote(revision["branch"], safe=""))
-    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+    except (KeyError, TypeError, ValueError) as error:
         raise gate.GateError("기본 브랜치의 설정 파일을 읽지 못했어요.") from error
-    # 경로 이력의 첫 커밋은 날짜순이고 단순화된 이력이라, 병합에서 한쪽을 고른 경우 지금 적용된 것과 다른 커밋일 수 있다.
-    # 그 커밋의 내용으로 백테스트한 결과에 지금 설정의 완료 표식을 달면 안 된다.
-    if text.replace("\r\n", "\n") != current.replace("\r\n", "\n"):
-        raise gate.GateError(f"고른 설정 커밋({revision['sha'][:7]})의 config.toml이 기본 브랜치({revision['branch']})의 "
-                             "지금 설정과 달라요. 실제로 적용된 커밋을 찾지 못했으니 보정 완료 표식을 갱신하지 마세요.")
     items = calibration_items(scan_merged(repo, until), revision, since, until)
     # 목록 API가 준 PR에는 changed_files가 없어서, 그대로 쓰면 파일 목록이 잘렸는지(GitHub은 3000개까지 준다) 알 수 없다.
     # 완료 표식이 이 검사에 기대므로 PR마다 한 번 더 받아 파일 수를 맞춰 본다.
@@ -360,25 +450,43 @@ def calibrate(repo, git_dir, fix_days, now=None):
     report = audit(repo, (until - since).days, len(prs), cfg, fix_days, prs)
     if config_revision(repo) != revision:
         raise gate.GateError("보정 중 기본 브랜치의 설정이 바뀌었어요. 새 설정으로 다시 확인하세요.")
+    # 완료 표식은 "기본 브랜치가 쓰는 설정과 코드로 이 범위를 봤다"는 기록이다. 이 폴더가 기본 브랜치의 최신 커밋이 아니면
+    # 범위의 시작(이 폴더의 REVIEW.md)도, 문서대로 돌렸을 때의 분류 코드(이 폴더의 gate.py)도 기본 브랜치의 것이라고 할 수 없다.
+    # 경고만 두면 표식이 그대로 복사되므로 내지 않는다. 최신으로 받아 다시 돌리면 나온다.
+    checkout = checkout_state(repo, git_dir, revision["branch"])
     report["calibration"] = {"branch": revision["branch"], "config_sha": revision["sha"],
-                             "since": utc_stamp(since), "until": utc_stamp(until),
-                             "review_off_default": off_default(repo, review),
-                             "mark": calibration_marker(repo, revision, until)}
+                             "since": gate.kst(since), "until": gate.kst(until),
+                             "review_state": review_state(repo, review, now), "checkout": checkout,
+                             "mark": None if checkout else calibration_marker(repo, revision, until)}
     return report, cfg
 
 
 OFF_DEFAULT = ("이 폴더의 REVIEW.md가 기본 브랜치의 것과 달라요. 게이트의 알림은 기본 브랜치의 것을 읽어요. "
-               "기능 브랜치나 오래된 체크아웃이면 기본 브랜치로 바꿔 최신으로 받은 뒤 다시 돌려요"
-               "(아직 머지하지 않은 표식을 적어 본 것이면 그대로 둬도 돼요).")
+               "기능 브랜치나 오래된 체크아웃이면 기본 브랜치로 바꿔 최신으로 받은 뒤 다시 돌려요.")
+NOT_MERGED = ("이 폴더의 REVIEW.md에만 있는 더 늦은 표식은 아직 머지하지 않은 표식이에요. "
+              "머지되기 전까지 게이트 알림은 기본 브랜치의 표식을 써요.")
+REVIEW_STATE = {"differs": OFF_DEFAULT, "pending": NOT_MERGED}
+
+
+def checkout_warning(state):
+    if state["head"]:
+        line = f"이 폴더(--git)의 HEAD({state['head'][:7]})가 기본 브랜치의 최신 커밋({state['latest'][:7]})과 달라요."
+    else:
+        line = "이 폴더(--git)가 Git 체크아웃이 아니어서 기본 브랜치의 최신 커밋인지 확인하지 못했어요."
+    line += " 기능 브랜치나 오래된 체크아웃이면 기본 브랜치로 바꿔 최신으로 받은 뒤 다시 돌려요."
+    if state["script_inside"]:
+        line += " 지금 실행 중인 learn.py나 gate.py가 이 폴더의 파일이라, PR이 고친 스크립트를 실행하고 있을 수 있어요."
+    return line
 
 
 def render_upkeep(report):
     lessons, through = report["lessons"], report["through"]
-    out = ["## 교훈 (PR 본문의 '다음에도 지킬 것')", ""]
-    if report["review_off_default"]:
-        out.append(OFF_DEFAULT)
+    out = [checkout_warning(report["checkout"]), ""] if report["checkout"] else []
+    out += ["## 교훈 (PR 본문의 '다음에도 지킬 것')", ""]
+    if report["review_state"]:
+        out.append(REVIEW_STATE[report["review_state"]])
     out += [f"쓰지 않은 표식: {gate.code(item['mark'], 100)} ({item['why']})" for item in report["skipped_marks"]]
-    out.append(f"REVIEW.md의 표식: {through}까지 검토함 (UTC)." if through
+    out.append(f"REVIEW.md의 표식: {through}까지 검토함." if through
                else "REVIEW.md에 검토 표식이 아직 없어요. 전체 PR 페이지를 읽었어요."
                if report["review_exists"] else "이 폴더에 REVIEW.md가 없어요. 전체 PR 페이지를 읽었어요.")
     out.append(f"조회 범위: {report['scanned_until']}까지 머지된 PR.")
@@ -387,7 +495,7 @@ def render_upkeep(report):
         out += [f"그 뒤 머지된 PR {len(numbers)}건에 {len(lessons)}줄이 남아 있어요.", ""]
         for number in numbers:
             rows = [row for row in lessons if row["number"] == number]
-            out.append(f"- #{number} {rows[0]['title']} (머지 {rows[0]['merged_at'][:10]})")
+            out.append(f"- #{number} {rows[0]['title']} (머지 {gate.kst(when(rows[0]['merged_at']))[:10]})")
             out += [f"  - {row['text']}" for row in rows]
         out += ["", "규칙으로 삼을 줄은 근거와 함께 REVIEW.md의 '규칙'에 넣고(초안을 사용자에게 보이고 확정받은 뒤), 버릴 줄은 버려요.",
                 "어느 쪽이든 검토를 마쳤으면 REVIEW.md의 표식을 이 줄로 바꿔요(없으면 맨 아래에 더해요):",
@@ -398,6 +506,9 @@ def render_upkeep(report):
     changed = report["config_changed"]
     if not changed:
         out.append("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요. 게이트가 기본 브랜치에 올라가 있는지 확인해요.")
+    elif not changed["applied"]:
+        out += [f"{changed['why']} 그 커밋으로 마지막 변경일과 보정 주기를 셈하지 않았어요.",
+                "이대로는 audit --calibrate도 멈춰요. config.toml의 이력에서 병합 때 어느 쪽을 골랐는지 직접 확인해요."]
     else:
         out.append(f"config.toml의 마지막 변경: {changed['date']} ({changed['commit']}). "
                    f"보정 기준: {changed['since']} ({changed['days']}일 전).")
@@ -672,10 +783,14 @@ def render_audit(report, cfg):
     if report["prs"] < 20:
         out += ["", f"PR이 {report['prs']}건뿐이라 비율을 믿기 어려워요. 등급 조정 근거로 쓰기엔 부족해요."]
     if cycle:
-        if cycle.get("review_off_default"):  # 보정 기준 시각은 이 폴더의 REVIEW.md에 있는 보정 표식에서 왔다
-            out += ["", OFF_DEFAULT]
-        out += ["", "결과를 검토하고 사용자가 확정한 뒤에만 REVIEW.md의 보정 표식을 이 줄로 바꿔요(설정을 유지할 때도):",
-                cycle["mark"]]
+        if cycle.get("review_state"):  # 보정 기준 시각은 이 폴더의 REVIEW.md에 있는 보정 표식에서 왔다
+            out += ["", REVIEW_STATE[cycle["review_state"]]]
+        if cycle["mark"]:
+            out += ["", "결과를 검토하고 사용자가 확정한 뒤에만 REVIEW.md의 보정 표식을 이 줄로 바꿔요(설정을 유지할 때도):",
+                    cycle["mark"]]
+        else:
+            out += ["", checkout_warning(cycle["checkout"]) + " 그래서 보정 완료 표식을 내지 않았어요. "
+                    "기본 브랜치의 최신 커밋에서 다시 돌리면 나와요."]
     return "\n".join(out)
 
 
