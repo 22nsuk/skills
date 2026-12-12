@@ -3,6 +3,7 @@
 밀린 일을 알려 준다(upkeep: REVIEW.md로 옮기지 않은 교훈, 설정을 바꾼 뒤 지난 시간).
 
 모두 읽기만 한다. Python 3.11+, 로그인된 gh. learn의 --git은 로컬 Git 기록도 보고, upkeep의 --git은 그 폴더의 REVIEW.md를 읽는다.
+upkeep과 audit --calibrate는 최신 기본 브랜치를 받은 체크아웃에서 돌린다(그 폴더의 REVIEW.md와 이 스크립트를 쓴다).
 gate.py 옆에 두고 쓴다(스킬 폴더의 scripts/, 설치된 저장소의 .github/pr-risk-gate/).
 """
 import argparse
@@ -195,6 +196,8 @@ def scan_merged(repo, until):
 
     실행을 시작하기 전 완료된 초까지만 포함한다. API 실패/중복은 부분 결과로 완료 표식을 만들지 않고 실패한다.
     자동 코멘트는 이 경로를 쓰지 않는다.
+    못 잡는 것: 읽는 사이에 앞 페이지의 PR이 지워지거나 숨겨지면 뒤 페이지가 한 칸 당겨져 PR 한 건을 놓친다. 번호가 이슈와
+    함께 매겨져 빈 번호로는 알 수 없고, 목록 API에는 이어 읽을 커서가 없어 싸게 확인할 방법이 없다(드문 일이다).
     """
     root = gate.pull_endpoint(repo, 1).rsplit("/", 1)[0]
     found, seen, page = [], set(), 1
@@ -272,6 +275,14 @@ def review_text(git_dir):
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
+def off_default(repo, review):
+    """이 폴더의 REVIEW.md가 기본 브랜치의 것과 다른가. 게이트의 알림은 기본 브랜치의 것을 읽어서, 다르면 답도 달라진다.
+
+    기능 브랜치나 오래된 체크아웃에서 돌린 경우다. 아직 머지하지 않은 표식을 미리 적어 본 경우도 여기에 걸린다.
+    """
+    return gate.default_review(repo).replace("\r\n", "\n") != review.replace("\r\n", "\n")
+
+
 def calibration_marker(repo, revision, until):
     return "<!-- gate:calibrated " + " ".join((*calibration_key(repo, revision), utc_stamp(until))) + " -->"
 
@@ -293,7 +304,8 @@ def upkeep(repo, git_dir, now=None):
     now = now or datetime.now(timezone.utc)
     until = snapshot_end(now)
     review = review_text(git_dir)
-    through = gate.lessons_through(review)
+    through, skipped = gate.lesson_marks(review, now)
+    differs = off_default(repo, review)
     pulls = scan_merged(repo, until)
     lessons = gate.lessons_after(pulls, through)
     revision = config_revision(repo)
@@ -308,6 +320,7 @@ def upkeep(repo, git_dir, now=None):
                    "since": utc_stamp(since), "until": utc_stamp(until), "days": days, "merged_since": merged,
                    "due": days >= RECHECK_DAYS or (days >= RECHECK_SOON_DAYS and merged >= RECHECK_PRS)}
     return {"repo": repo, "review_exists": Path(git_dir, "REVIEW.md").is_file(), "through": through,
+            "skipped_marks": skipped, "review_off_default": differs,
             "scanned_until": utc_stamp(until), "lessons": lessons,
             "mark": lessons[-1]["merged_at"] if lessons else "", "config_changed": changed}
 
@@ -319,15 +332,25 @@ def calibrate(repo, git_dir, fix_days, now=None):
     revision = config_revision(repo)
     if not revision:
         raise gate.GateError("기본 브랜치에서 config.toml의 커밋을 찾지 못했어요.")
-    since = calibration_start(repo, revision, review_text(git_dir), until)
+    review = review_text(git_dir)
+    since = calibration_start(repo, revision, review, until)
     if since > until:
         raise gate.GateError("아직 확인할 수 있는 보정 기간이 없어요. 완료 표식을 갱신하지 마세요.")
-    raw = gate.gh(f"repos/{repo}/contents/{CONFIG_PATH}?ref={revision['sha']}")
+
+    def config_at(ref):
+        return base64.b64decode(gate.gh(f"repos/{repo}/contents/{CONFIG_PATH}?ref={ref}")["content"]).decode("utf-8")
+
     try:
-        cfg = gate.Config(tomllib.loads(base64.b64decode(raw["content"]).decode("utf-8")),
-                          source=f"{CONFIG_PATH}@{revision['sha']}")
+        text = config_at(revision["sha"])
+        cfg = gate.Config(tomllib.loads(text), source=f"{CONFIG_PATH}@{revision['sha']}")
+        current = config_at(quote(revision["branch"], safe=""))
     except (KeyError, TypeError, ValueError, UnicodeError) as error:
         raise gate.GateError("기본 브랜치의 설정 파일을 읽지 못했어요.") from error
+    # 경로 이력의 첫 커밋은 날짜순이고 단순화된 이력이라, 병합에서 한쪽을 고른 경우 지금 적용된 것과 다른 커밋일 수 있다.
+    # 그 커밋의 내용으로 백테스트한 결과에 지금 설정의 완료 표식을 달면 안 된다.
+    if text.replace("\r\n", "\n") != current.replace("\r\n", "\n"):
+        raise gate.GateError(f"고른 설정 커밋({revision['sha'][:7]})의 config.toml이 기본 브랜치({revision['branch']})의 "
+                             "지금 설정과 달라요. 실제로 적용된 커밋을 찾지 못했으니 보정 완료 표식을 갱신하지 마세요.")
     items = calibration_items(scan_merged(repo, until), revision, since, until)
     # 목록 API가 준 PR에는 changed_files가 없어서, 그대로 쓰면 파일 목록이 잘렸는지(GitHub은 3000개까지 준다) 알 수 없다.
     # 완료 표식이 이 검사에 기대므로 PR마다 한 번 더 받아 파일 수를 맞춰 본다.
@@ -339,14 +362,23 @@ def calibrate(repo, git_dir, fix_days, now=None):
         raise gate.GateError("보정 중 기본 브랜치의 설정이 바뀌었어요. 새 설정으로 다시 확인하세요.")
     report["calibration"] = {"branch": revision["branch"], "config_sha": revision["sha"],
                              "since": utc_stamp(since), "until": utc_stamp(until),
+                             "review_off_default": off_default(repo, review),
                              "mark": calibration_marker(repo, revision, until)}
     return report, cfg
+
+
+OFF_DEFAULT = ("이 폴더의 REVIEW.md가 기본 브랜치의 것과 달라요. 게이트의 알림은 기본 브랜치의 것을 읽어요. "
+               "기능 브랜치나 오래된 체크아웃이면 기본 브랜치로 바꿔 최신으로 받은 뒤 다시 돌려요"
+               "(아직 머지하지 않은 표식을 적어 본 것이면 그대로 둬도 돼요).")
 
 
 def render_upkeep(report):
     lessons, through = report["lessons"], report["through"]
     out = ["## 교훈 (PR 본문의 '다음에도 지킬 것')", ""]
-    out.append(f"REVIEW.md의 표식: {through}까지 검토함." if through
+    if report["review_off_default"]:
+        out.append(OFF_DEFAULT)
+    out += [f"쓰지 않은 표식: {gate.code(item['mark'], 100)} ({item['why']})" for item in report["skipped_marks"]]
+    out.append(f"REVIEW.md의 표식: {through}까지 검토함 (UTC)." if through
                else "REVIEW.md에 검토 표식이 아직 없어요. 전체 PR 페이지를 읽었어요."
                if report["review_exists"] else "이 폴더에 REVIEW.md가 없어요. 전체 PR 페이지를 읽었어요.")
     out.append(f"조회 범위: {report['scanned_until']}까지 머지된 PR.")
@@ -374,7 +406,7 @@ def render_upkeep(report):
             small = f" PR이 {RECHECK_PRS}건 미만이라 비율은 근거로 쓰지 않아요." if changed["merged_since"] < RECHECK_PRS else ""
             out += [f"백테스트를 다시 볼 때예요.{small}",
                     f"python {gate.OWN_DIR}learn.py audit --repo {report['repo']} --calibrate --git .",
-                    "대상 저장소 루트에서 실행해요. 결과를 검토하고 확정한 뒤에만 출력된 보정 표식을 REVIEW.md에 적어요."]
+                    "최신 기본 브랜치를 받은 대상 저장소 루트에서 실행해요. 결과를 검토하고 확정한 뒤에만 출력된 보정 표식을 REVIEW.md에 적어요."]
         else:
             out.append(f"아직 일러요. {RECHECK_DAYS}일이 지나거나, {RECHECK_SOON_DAYS}일이 지나고 PR이 {RECHECK_PRS}건 쌓이면 다시 봐요.")
     return "\n".join(out)
@@ -640,6 +672,8 @@ def render_audit(report, cfg):
     if report["prs"] < 20:
         out += ["", f"PR이 {report['prs']}건뿐이라 비율을 믿기 어려워요. 등급 조정 근거로 쓰기엔 부족해요."]
     if cycle:
+        if cycle.get("review_off_default"):  # 보정 기준 시각은 이 폴더의 REVIEW.md에 있는 보정 표식에서 왔다
+            out += ["", OFF_DEFAULT]
         out += ["", "결과를 검토하고 사용자가 확정한 뒤에만 REVIEW.md의 보정 표식을 이 줄로 바꿔요(설정을 유지할 때도):",
                 cycle["mark"]]
     return "\n".join(out)
@@ -709,7 +743,7 @@ def main(argv=None):
     two.add_argument("--compare", type=Path, help="후보 설정 파일. 같은 PR에 두 설정을 적용해 달라지는 PR을 보인다")
     three = sub.add_parser("upkeep", help="밀린 일을 본다: REVIEW.md로 옮기지 않은 교훈, 설정을 바꾼 뒤 지난 시간")
     three.add_argument("--repo", help="OWNER/REPO. 생략하면 --git 폴더의 origin에서 읽는다")
-    three.add_argument("--git", type=Path, default=Path("."), help="저장소를 받아 둔 폴더 (그 안의 REVIEW.md에서 어디까지 검토했는지 읽는다)")
+    three.add_argument("--git", type=Path, default=Path("."), help="최신 기본 브랜치를 받아 둔 폴더 (그 안의 REVIEW.md에서 어디까지 검토했는지 읽는다)")
     three.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:

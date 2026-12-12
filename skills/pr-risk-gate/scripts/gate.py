@@ -126,7 +126,10 @@ NEW_FILE = ("added", "renamed", "copied")
 #   - 다음에도 지킬 것 <!-- gate:lesson -->          learn이 REVIEW.md에 넣을 후보로 모은다
 MARKED = re.compile(r"^(.*?)<!--\s*gate:(sensitive|follows|lesson)\s*-->", re.MULTILINE)
 # REVIEW.md에 적는 표식. 이 날짜(또는 시각)까지 머지된 PR의 "다음에도 지킬 것"은 규칙으로 넣었든 버렸든 검토를 마쳤다는 뜻이다.
-LESSONS_THROUGH = re.compile(r"<!--\s*gate:lessons-through\s+(\d{4}-\d{2}-\d{2}(?:T[\d:]+Z)?)\s*-->")
+# 날짜와 시각은 UTC다. 시각은 upkeep이 출력하는 꼴(초까지 두 자리씩, Z)만 읽는다. 표식은 글자로 비교하므로
+# 시를 한 자리로 쓰면(T9:00:00Z) 그날 19시대까지 덮게 된다. 이 꼴이 아닌 표식은 쓰지 않고 upkeep이 알린다.
+LESSONS_MARK = re.compile(r"<!--\s*gate:lessons-through\b(.*?)-->", re.DOTALL)
+LESSONS_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?")
 CHECKED = re.compile(r"^\s*[-*]\s*\[[xX]\]\s*(.+)$")
 ITEM = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.*)$")
 # 등급이 틀렸다고 사람이 알리는 라벨. 등급을 바꾸지 않는다. 백테스트(learn.py audit)가 모아서 보여 준다.
@@ -800,14 +803,35 @@ def run_ci(repo, number, head, cfg, *, post):
     return result
 
 
-def lessons_through(review_text):
-    """REVIEW.md의 표식에 적힌, 교훈 검토를 마친 날짜나 시각(ISO). 표식이 없으면 빈 문자열. 여럿이면 가장 늦게까지 덮는 것.
+def lesson_marks(review_text, now=None):
+    """REVIEW.md의 교훈 표식. (쓸 표식, 쓰지 않은 표식들 [{"mark", "why"}]).
 
-    짧은 표식은 앞자리가 같은 긴 표식보다 넓게 덮는다(날짜만 적으면 그날 끝까지). 그래서 그냥 max를 쓰지 않고, 표식에 나오는
-    어떤 글자보다 큰 "~"를 붙여 비교한다. 2026-11-05~ > 2026-11-05T01:02:03Z~
+    쓸 표식은 교훈 검토를 마친 UTC 날짜나 시각(ISO)이다. 없으면 빈 문자열, 여럿이면 가장 늦게까지 덮는 것.
+    짧은 표식은 앞자리가 같은 긴 표식보다 넓게 덮는다(날짜만 적으면 그 UTC 날짜 끝까지). 그래서 그냥 max를 쓰지 않고,
+    표식에 나오는 어떤 글자보다 큰 "~"를 붙여 비교한다. 2026-11-05~ > 2026-11-05T01:02:03Z~
+    아직 오지 않은 때의 표식은 쓰지 않는다. 예시로 적은 2099-01-01 하나가 알림을 영영 끄지 않게.
     """
-    found = LESSONS_THROUGH.findall(review_text or "")
-    return max(found, key=lambda stamp: stamp + "~") if found else ""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    used, skipped = [], []
+    for match in LESSONS_MARK.finditer(review_text or ""):
+        stamp = match.group(1).strip()
+        try:
+            datetime.fromisoformat(stamp.replace("Z", "+00:00"))  # 2026-02-30 같은 없는 날
+            real = bool(LESSONS_STAMP.fullmatch(stamp))
+        except ValueError:
+            real = False
+        if not real:
+            skipped.append({"mark": match.group(0), "why": "UTC 날짜(YYYY-MM-DD)나 UTC 시각(YYYY-MM-DDTHH:MM:SSZ)이 아니에요"})
+        elif stamp > now[:len(stamp)]:
+            skipped.append({"mark": match.group(0), "why": f"아직 오지 않은 때예요(지금 {now} UTC)"})
+        else:
+            used.append(stamp)
+    return max(used, key=lambda stamp: stamp + "~", default=""), skipped
+
+
+def lessons_through(review_text, now=None):
+    """REVIEW.md의 표식 가운데 쓸 것(lesson_marks). 표식이 없거나 쓸 것이 없으면 빈 문자열."""
+    return lesson_marks(review_text, now)[0]
 
 
 def lessons_after(pulls, through):
@@ -830,29 +854,35 @@ def recently_closed(repo):
     return gh(f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100")
 
 
+def default_review(repo, ref=""):
+    """기본 브랜치(ref를 주면 그 커밋)의 REVIEW.md. 파일이 없으면 빈 문자열이고, 그 밖의 읽기 오류는 그대로 올린다."""
+    try:
+        found = gh(f"repos/{repo}/contents/REVIEW.md" + (f"?ref={ref}" if ref else ""))
+    except GateError as error:
+        if "HTTP 404" not in str(error):
+            raise
+        return ""  # REVIEW.md가 아직 없는 저장소. 교훈은 하나도 옮겨지지 않았다.
+    return base64.b64decode((found or {}).get("content") or "").decode("utf-8", "replace")
+
+
 def upkeep_note(repo, cfg):
     """REVIEW.md로 옮기지 않은 교훈이 쌓였으면 코멘트 꼬리말에 붙일 한 줄, 아니면 None.
 
-    알림일 뿐이다. 읽지 못하면 조용히 건너뛰고 분류는 그대로 간다.
+    알림일 뿐이다. 읽지 못하면 조용히 건너뛰고 분류는 그대로 간다. 교훈의 글은 옮기지 않고 개수만 적는다.
     """
     if cfg.remind_lessons < 1:
         return None
-    ref = os.environ.get("PR_GATE_REF", "")
     try:
-        try:
-            found = gh(f"repos/{repo}/contents/REVIEW.md" + (f"?ref={ref}" if ref else ""))
-            review = base64.b64decode((found or {}).get("content") or "").decode("utf-8", "replace")
-        except GateError as error:
-            if "HTTP 404" not in str(error):
-                return None
-            review = ""  # REVIEW.md가 아직 없는 저장소. 교훈은 하나도 옮겨지지 않았다.
+        review = default_review(repo, os.environ.get("PR_GATE_REF", ""))
         rows = lessons_after(recently_closed(repo), lessons_through(review))
     except Exception:  # 라벨을 단 뒤(병합 워크플로에서는 머지한 뒤)에 돈다. 알림 때문에 실행이 실패해 코멘트가 낡으면 안 된다
         return None
     if len(rows) < cfg.remind_lessons:
         return None
+    # upkeep은 그 폴더의 REVIEW.md와 learn.py를 쓴다. 기능 브랜치나 오래된 체크아웃이면 이 알림과 다른 답이 나온다.
     return (f"머지된 PR {len({row['number'] for row in rows})}건에 적힌 '다음에도 지킬 것' {len(rows)}줄이 아직 REVIEW.md로 옮겨지지 않았어요. "
-            f"(최근 갱신된 닫힌 PR 최대 100건 기준) 모아 보기: <code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
+            f"(최근 갱신된 닫힌 PR 최대 100건 기준) 최신 기본 브랜치를 받은 저장소 루트에서 모아 보기: "
+            f"<code>python {OWN_DIR}learn.py upkeep --repo {repo} --git .</code>")
 
 
 def publish(repo, number, result, labels, *, merge_note=None, cfg=None):
