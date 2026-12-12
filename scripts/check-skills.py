@@ -108,10 +108,16 @@ def check_mod(folder, readme):
 
 
 def summary(output):
-    """What a passing npm script reported: node's pass count if it printed one, else its last line."""
+    """What a passing npm script reported: node's pass count if it printed one, else its last line.
+
+    npm's output starts with its own `> package@version script` and `> command` lines; they are
+    not the script's output, so a script that printed nothing does not get the command as its summary.
+    """
     lines = [line.strip() for line in output.splitlines() if line.strip()]
+    while lines and lines[0].startswith("> "):
+        lines.pop(0)
     counts = [line for line in lines if re.fullmatch(r"\S+ pass \d+", line)]
-    return (counts or lines or ["no output"])[-1]
+    return (counts or lines or ["passed with no output"])[-1]
 
 
 def failing_tests(output):
