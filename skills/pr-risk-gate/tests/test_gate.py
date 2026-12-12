@@ -1126,6 +1126,7 @@ class GitHubSide(unittest.TestCase):
         # 한국 시각 0–9시에 한국 시각으로 적은 표식도 쓴다. 읽을 때 UTC로 바꿔 비교한다.
         self.assertEqual(check("2026-11-20T00:10:00+09:00"), (learn.when("2026-11-19T15:10:00Z"), []))
         self.assertEqual(check("2026-11-19T15:10:00Z"), (learn.when("2026-11-19T15:10:00Z"), []))
+        self.assertEqual(check("2026-11-20T00:30:00+09:00"), (now, []))  # 지금과 같은 초는 이미 온 때다
         # 날짜만 적은 표식은 쓰지 않는다. 그날 적은 뒤 머지된 PR까지 덮고, 어느 시간대의 하루인지도 알 수 없다.
         used, why = check("2026-11-20")
         self.assertIsNone(used)
@@ -1172,6 +1173,58 @@ class GitHubSide(unittest.TestCase):
                   f"<!-- gate:calibrated {key} 2026-11-06T09:00:00+09:00 -->\n"
                   f"<!-- gate:calibrated o/r main\n{'c' * 40} 2026-11-07T00:00:00Z -->\n")
         self.assertEqual(learn.calibration_start("o/r", revision, review, now), learn.when("2026-11-06T00:00:00Z"))
+
+    def test_a_future_calibration_marker_does_not_move_the_calibration_start(self):
+        # 예시로 적은 미래 표식 하나가 보정 기준을 그때로 옮기면 재보정 알림이 영영 꺼진다.
+        fake = self.use(FakeGitHub([]))
+        fake.config_changed = "2026-11-01T00:00:00Z"
+        revision = {"branch": "main", "sha": fake.config_sha, "at": fake.config_changed}
+        now = learn.when("2026-12-01T00:00:00Z")
+        past = f"<!-- gate:calibrated o/r main {fake.config_sha} 2026-11-06T09:00:00+09:00 -->"
+        future = f"<!-- gate:calibrated o/r main {fake.config_sha} 2099-01-01T00:00:00+09:00 -->"
+        self.assertEqual(learn.calibration_start("o/r", revision, f"{past}\n{future}\n", now), learn.when("2026-11-06T00:00:00Z"))
+        self.assertEqual(learn.calibration_start("o/r", revision, future, now), learn.when(fake.config_changed))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "REVIEW.md").write_text(future + "\n", encoding="utf-8")
+            changed = learn.upkeep("o/r", Path(tmp), now=now)["config_changed"]
+        self.assertEqual((changed["since"], changed["days"], changed["due"]), ("2026-11-01T09:00:00+09:00", 30, True))
+
+    def test_upkeep_shows_korean_dates_where_they_differ_from_utc(self):
+        # UTC 15시부터는 한국 날짜로 다음 날이다. 설정 변경일과 PR의 머지 날짜를 한국 날짜로 보인다.
+        fake = self.use(FakeGitHub([raw_pr(101, ["README.md"], state="closed", merged_at="2026-11-21T16:30:00Z",
+                                           body="- 교훈 <!-- gate:lesson -->")]))
+        fake.config_changed = "2026-11-20T15:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            report = learn.upkeep("o/r", Path(tmp), now=learn.when("2026-11-25T00:00:00Z"))
+        self.assertEqual((report["config_changed"]["date"], report["mark"]), ("2026-11-21", "2026-11-22T01:30:00+09:00"))
+        text = learn.render_upkeep(report)
+        self.assertIn("config.toml의 마지막 변경: 2026-11-21 (c0ffee1).", text)
+        self.assertIn("- #101 PR 101 (머지 2026-11-22)\n  - 교훈", text)
+
+    def test_review_state_calls_pending_only_later_markers_that_take_the_place_of_older_ones(self):
+        fake = self.use(FakeGitHub([]))
+        now = learn.when("2026-12-01T00:00:00Z")
+        old, new = "a" * 40, "b" * 40
+        lessons = "<!-- gate:lessons-through 2026-11-20T19:00:00+09:00 -->"
+        remote = f"# REVIEW.md\n{lessons}\n<!-- gate:calibrated o/r main {old} 2026-11-21T09:00:00+09:00 -->\n"
+        added = f"<!-- gate:calibrated o/r main {new} 2026-11-28T09:00:00+09:00 -->"
+
+        def state(local, default=remote):
+            fake.review_md = default
+            return learn.review_state("o/r", local, now)
+        # 설정을 바꾼 뒤 문서대로 새 설정 커밋의 보정 표식으로 옛 표식을 바꿔 적으면, 아직 머지하지 않은 더 늦은 표식이다.
+        self.assertEqual(state(remote.replace(f"{old} 2026-11-21T09:00:00+09:00", f"{new} 2026-11-28T09:00:00+09:00")), "pending")
+        self.assertEqual(state(remote + added + "\n"), "pending")
+        # 표식을 지우기만 한 것은 더 늦은 표식이 아니다(쓰지 않는 표식을 지운 것도).
+        self.assertEqual(state(remote, remote + "<!-- gate:lessons-through 2026-11-21 -->\n"), "differs")
+        # 한 종류의 표식을 지우고 다른 종류의 더 늦은 표식을 더하면, 지운 종류는 뒤로 간 것이다.
+        self.assertEqual(state(remote.replace(lessons + "\n", "") + added + "\n"), "differs")
+        # 같은 종류에서 가장 늦은 표식을 지우고 더 이른 표식만 남겨도 뒤로 간 것이다.
+        self.assertEqual(state(remote + added + "\n", remote + "<!-- gate:lessons-through 2026-11-25T19:00:00+09:00 -->\n"),
+                         "differs")
+        # 아직 오지 않은 때의 보정 표식은 더 늦은 표식이 아니다.
+        self.assertEqual(state(remote + f"<!-- gate:calibrated o/r main {new} 2099-01-01T00:00:00+09:00 -->\n"), "differs")
+        self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
 
     def test_comment_reminds_once_enough_lessons_wait_outside_review_md(self):
         fake = self.use(FakeGitHub([raw_pr(1, ["README.md"])] + self.lesson_prs(5)))
@@ -1367,6 +1420,10 @@ class GitHubSide(unittest.TestCase):
             report = learn.upkeep("o/r", plain, now=now)
             self.assertEqual(report["checkout"]["head"], "")
             self.assertIn("Git 체크아웃이 아니어서", learn.render_upkeep(report))
+            self.assertIsNone(learn.calibrate("o/r", plain, 7, now=now)[0]["calibration"]["mark"])
+            # API에서 최신 커밋을 읽지 못해(빈 값) HEAD도 빈 값이면, 둘이 같아도 확인한 것이 아니다.
+            fake.default_head = None
+            self.assertEqual(learn.upkeep("o/r", plain, now=now)["checkout"], {"head": "", "latest": "", "script_inside": False})
             self.assertIsNone(learn.calibrate("o/r", plain, 7, now=now)[0]["calibration"]["mark"])
         self.assertFalse(fake.did("POST") or fake.did("PATCH") or fake.did("PUT"))
 

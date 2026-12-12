@@ -290,7 +290,11 @@ def review_text(git_dir):
 
 
 def marker_time(mark, now):
-    """표식 하나의 (종류, 시각). 쓰지 않는 표식이면 None. 종류는 교훈 표식이면 "lessons", 보정 표식이면 그 저장소·브랜치·설정 커밋."""
+    """표식 하나의 (종류, 시각). 쓰지 않는 표식이면 None. 종류는 교훈 표식이면 "lessons", 보정 표식이면 그 저장소·브랜치.
+
+    보정 표식의 종류에 설정 커밋을 넣지 않는다. 설정을 바꾼 뒤 새 설정 커밋의 표식으로 옛 표식을 바꿔 적는 것도 "더 늦은
+    표식"이다. 보정 범위를 이을 때는 설정 커밋까지 맞춰 본다(calibration_start).
+    """
     used = gate.lessons_through(mark, now)
     if used:
         return "lessons", used
@@ -299,7 +303,7 @@ def marker_time(mark, now):
         at = when(found.group(4)) if found else None
     except ValueError:
         return None
-    return ((found.group(1).lower(), found.group(2), found.group(3)), at) if at and at <= now else None
+    return ((found.group(1).lower(), found.group(2)), at) if at and at <= now else None
 
 
 def review_state(repo, review, now):
@@ -851,7 +855,8 @@ def main(argv=None):
     two.add_argument("--days", type=int, help="일반 백테스트 기간 (기본 90)")
     two.add_argument("--max", type=int, help="일반 백테스트 최대 PR 수 (기본 200)")
     two.add_argument("--calibrate", action="store_true", help="기본 브랜치의 설정과 정확한 보정 기간으로 전체 백테스트")
-    two.add_argument("--git", type=Path, default=Path("."), help="보정 표식이 있는 REVIEW.md의 저장소 루트")
+    two.add_argument("--git", type=Path, default=Path("."),
+                     help="최신 기본 브랜치를 받아 둔 저장소 루트 (그 안의 REVIEW.md에서 보정 표식을 읽는다)")
     two.add_argument("--fix-days", type=int, default=7)
     two.add_argument("--json", action="store_true")
     two.add_argument("--prs", type=Path, help="받은 PR을 이 파일에 두고 다음부터 다시 받지 않는다 (설정을 바꿔 가며 볼 때)")
