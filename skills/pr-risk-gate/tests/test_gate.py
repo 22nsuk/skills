@@ -6,10 +6,13 @@ import base64
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from pathlib import Path
@@ -1990,6 +1993,52 @@ class Install(unittest.TestCase):
         # 설정을 못 받으면 기본값으로 분류하지 않고 실패한다.
         self.assertIn('fetch config.toml || { echo "::error::', text)
         self.assertNotIn("기본값으로 분류해요", text)
+
+    @unittest.skipUnless(sys.platform != "win32" and shutil.which("bash"), "Ubuntu 워크플로의 Bash 실행")
+    def test_workflow_runs_gate_only_after_pinned_downloads_succeed(self):
+        # 실제 run 블록으로 분류 스크립트·설정 다운로드의 분기와 Bash 종료 상태를 검증한다.
+        text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")
+        script = textwrap.dedent(text.split("        run: |\n", 1)[1])
+        stub = r"""
+gh() {
+    case "$*" in
+        "api repos/o/r/commits/main --jq .sha") echo pinned; return ;;
+        "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.github/pr-risk-gate/gate.py?ref=pinned")
+            code="$GATE_HTTP"; fixture=gate.py ;;
+        "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.github/pr-risk-gate/config.toml?ref=pinned")
+            code="$CONFIG_HTTP"; fixture=config.toml ;;
+        *) echo "unexpected gh invocation: $*" >&2; return 92 ;;
+    esac
+    if [[ "$code" != 200 ]]; then
+        echo "gh: simulated failure (HTTP $code)" >&2
+        return 1
+    fi
+    echo "$fixture"
+}
+python3() {
+    echo GATE_INVOKED
+    [[ "$#" == 8 && "$1" == -I && "$2" == "$RUNNER_TEMP/pr-risk-gate/gate.py" &&
+       "${*:3}" == "ci o/r 1 --head head1 --post" && "$PR_GATE_REF" == pinned &&
+       "$(cat "$2")" == gate.py && "$(cat "$RUNNER_TEMP/pr-risk-gate/config.toml")" == config.toml ]] || return 93
+}
+"""
+        cases = [
+            ("200", "200", 0, "GATE_INVOKED"),
+            ("404", "200", 0, "::notice::"),
+            ("500", "200", 1, "HTTP 500"),
+            *(("200", status, 1, "::error::") for status in ("404", "403", "500")),
+        ]
+        for gate_http, config_http, exit_code, message in cases:
+            with self.subTest(gate=gate_http, config=config_http), tempfile.TemporaryDirectory(prefix="gate run ") as tmp:
+                env = {"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "GITHUB_REPOSITORY": "o/r",
+                       "DEFAULT_BRANCH": "main", "PR_NUMBER": "1", "PR_HEAD": "head1",
+                       "GATE_HTTP": gate_http, "CONFIG_HTTP": config_http}
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", stub + script],
+                                      cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
+                out = done.stdout + done.stderr
+                self.assertEqual(done.returncode, exit_code, out)
+                self.assertIn(message, out)
+                self.assertEqual("GATE_INVOKED" in out, message == "GATE_INVOKED", out)
 
     def test_merge_workflow_runs_only_default_branch_code(self):
         text = (KIT / "assets" / "merge-workflow.yml").read_text(encoding="utf-8")
