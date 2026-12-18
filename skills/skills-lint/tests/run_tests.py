@@ -170,7 +170,7 @@ class LintTest(unittest.TestCase):
         self.write(os.path.join(self.repo, "alpha", "references", "a b.md"), "[up](../SKILL.md) [peer](a%20b.md) [missing](x.md)\n")
         self.skill("alpha", front("alpha") + "\n".join([
             "[valid](references/a%20b.md#section) [web](https://example.com/x.md) [fragment](#section) [example](url) [placeholder](<name>.md) ![](img/none.png)",
-            "```", "[code](none.md)", "```", "`[code](none.md)` <!-- [comment](none.md) -->", "[definition]: references/none.md"]))
+            "`[code](none.md)` <!-- [comment](none.md) -->", "```", "[code](none.md)", "```", "[definition]: references/none.md"]))
         got = sorted((i["code"], i["level"], i["message"].split(": ")[1], i["line"]) for i in self.lint()["issues"])
         self.assertEqual(got, [("broken-link", "error", "img/none.png", 5), ("broken-link", "error", "references/none.md", 10),
                                ("broken-link", "error", "x.md", 1)])
@@ -180,6 +180,36 @@ class LintTest(unittest.TestCase):
         self.skill("alpha", front("alpha"))
         self.write(os.path.join(self.repo, "alpha", "references", "doc.md"), body)
         return [i["line"] for i in self.lint()["issues"] if i["code"] == "broken-link"]
+
+    def test_list_markers_in_paragraphs(self):
+        for body, lines in (
+            ("text\n2. >     [real](a.md)", [2]),
+            ("text\n2. >\n       [real](a.md)", [3]),
+            ("> text\n> 12) >     [real](a.md)", [2]),
+            ("text\n1. >     [code](a.md)", []),
+            ("text\n\n2. >     [code](a.md)", []),
+            ("1. first\n2. >     [code](a.md)", []),
+            ("text\n+\n    [real](a.md)", [3]),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.links_in(body), lines)
+
+    def test_reference_definitions_in_containers(self):
+        body = ("> [guide]: missing.md\n> [ok]: ../SKILL.md\n>     [code](x.md)\n\n"
+                "- > [nested]: <missing file.md>\n  > [text][nested]\n\n"
+                "prose\n[literal]: ignored.md\n\n> prose\n> [literal]: ignored.md\n\n> ~~~\n> [code]: ignored.md\n> ~~~\n")
+        self.assertEqual(self.links_in(body), [1, 5])
+        self.assertEqual(self.links_in('> [ref]: bad.md "Title"\n\n> [literal]: see [real](a.md)'), [1, 3])
+
+    def test_html_block_boundaries(self):
+        for body, lines in (
+            ("> text\n<hr>\n    [code](x.md)\n\n[real](a.md)", [5]),
+            ("text\n<HR />\n[code](x.md)\n[ref]: x.md\n\n[real](a.md)", [6]),
+            ("> <div>\n> [code](x.md)\n[real](a.md)", [3]),
+            ("text <hr> [real](a.md)\n<hr-extra> [real](b.md)", [1, 2]),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.links_in(body), lines)
 
     def test_indented_code_is_not_a_link(self):
         code = "    [sample](no.md)"

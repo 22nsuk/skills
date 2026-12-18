@@ -221,20 +221,58 @@ def line_of(text, pos):
 
 
 QUOTE_MARKER = re.compile(r" {0,3}> ?")
-LIST_ITEM = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )|(?= {5})|$)")
-FOOTNOTE = re.compile(r" {0,3}\[\^[^\]\s]+\]:")  # Footnote bodies use four spaces.
+LIST_ITEM = re.compile(r" {0,3}(?:[-*+]|([0-9]{1,9})[.)])(?: {1,4}(?! )|(?= {5})|$)")
+FOOTNOTE = re.compile(r" {0,3}\[\^[^\]\s]+\]:")
 RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
-LEAF = re.compile(r" {0,3}(?:#{1,6}(?: |$)|`{3,}[^`]*$|~{3,}|<!--)")
+HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
+FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+REFERENCE = re.compile(
+    r""" {0,3}\[[^\]^\n][^\]\n]*\]: *(?:<([^>]+)>|(\S+))(?: +(?:"[^"]*"|'[^']*'|\([^)]*\)))? *""")
+# CommonMark type 6 HTML blocks interrupt paragraphs and run up to a blank line.
+HTML_BLOCK = re.compile(
+    r" {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
+    r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|"
+    r"iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|"
+    r"table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?= |/?>|$)", re.I)
+COMMENT_END = re.compile("-->")
+BLANK_LINE = re.compile(r"^ *$")
 
 
-def blank_code(text):
-    """Mask code blocks and HTML comments, preserving paragraph continuations."""
-    out, fence, comment, para = [], None, False, False
-    open_blocks = []  # Outermost first: None for a block quote, else a list item's or footnote's content width.
+def literal_end(text):
+    """Return the closing pattern when a literal block starts on this line."""
+    if fence := FENCE.match(text):
+        return re.compile(r"^ {0,3}" + fence[1] + fence[1][0] + "* *$")
+    if re.match(r" {0,3}<!--", text):
+        return COMMENT_END
+    if HTML_BLOCK.match(text):
+        return BLANK_LINE
+
+
+def container_start(text, paragraph):
+    """Return prefix length and continuation width (None for a quote)."""
+    if match := QUOTE_MARKER.match(text):
+        return match.end(), None
+    if match := FOOTNOTE.match(text):
+        return match.end(), 4
+    if (match := LIST_ITEM.match(text)) and not RULE.match(text):
+        # Only a nonempty bullet or an ordered list starting at 1 can interrupt prose.
+        if paragraph and (int(match[1] or 1) != 1 or not text[match.end():].strip()):
+            return None
+        width = match.end() + (not match[0].endswith(" "))
+        return width, width
+
+
+def link_content(text):
+    """Return visible Markdown and reference targets with original line numbers."""
+    lines, definitions = [], []
+    blocks = []  # Outermost first: None for a quote, otherwise the required indentation.
+    end = None
+    para = False
     for line in text.split("\n"):
+        lines.append("")
         s = line.expandtabs(4)
         pos = kept = 0
-        for width in open_blocks:  # Match each open container against this line's prefix.
+        for width in blocks:
             if width is None:
                 marker = QUOTE_MARKER.match(s, pos)
                 if not marker:
@@ -246,78 +284,57 @@ def blank_code(text):
                 break
             kept += 1
         rest = s[pos:]
-        empty = not rest.strip()
-        if kept < len(open_blocks):
-            starts_block = RULE.match(rest) or QUOTE_MARKER.match(rest) or LIST_ITEM.match(rest) \
-                or FOOTNOTE.match(rest) or LEAF.match(rest)
-            if para and not empty and not starts_block:
-                out.append(line)  # Lazy continuation: the paragraph and its containers stay open.
+        if kept < len(blocks):
+            # A paragraph can continue without its container prefix until another block starts.
+            if (para and rest.strip() and not container_start(rest, False)
+                    and not (RULE.match(rest) or HEADING.match(rest) or literal_end(rest))):
+                lines[-1] = rest
                 continue
-            del open_blocks[kept:]  # Leaving a container also closes its fences and comments.
-            fence, comment, para = None, False, False
-        if comment:
-            comment = "-->" not in rest
-            out.append(" " * len(line))
+            del blocks[kept:]
+            end, para = None, False
+        if end:
+            if end.search(rest):
+                end = None
             continue
-        if fence:
-            if re.fullmatch(" {0,3}" + re.escape(fence) + re.escape(fence[0]) + "* *", rest):
-                fence = None
-            out.append(" " * len(line))
-            continue
-        while not rest.startswith(" " * 4) and not RULE.match(rest):  # Open new containers, outermost first.
-            marker = QUOTE_MARKER.match(rest)
-            if marker:
-                open_blocks.append(None)
-            else:
-                marker = LIST_ITEM.match(rest)
-                if marker:
-                    open_blocks.append(len(marker.group(0)) + marker.group(0).endswith(tuple("-*+.)")))
-                else:
-                    marker = FOOTNOTE.match(rest)
-                    if not marker:
-                        break
-                    open_blocks.append(4)
+        while marker := container_start(rest, para):
+            length, width = marker
+            blocks.append(width)
+            rest = rest[length:]
             para = False
-            rest = rest[marker.end():]
-            if rest.startswith(" " * 5):  # Indented code starts one space after the marker.
-                rest = rest[1:]
-        body = rest.strip()
-        if not body:
+        if not rest.strip():
             para = False
-            out.append(line)
-            continue
-        if rest.startswith(" " * 4):
-            out.append(line if para else " " * len(line))
-            continue
-        if body.startswith("<!--"):  # A comment line starts no paragraph.
-            comment, para = "-->" not in body, False
-            out.append(" " * len(line))
-            continue
-        f = re.match(r"(`{3,})[^`]*$|(~{3,})", body)
-        fence = f and (f.group(1) or f.group(2))
-        underline = para and re.fullmatch(r"=+|-+", body)  # A setext underline needs a paragraph above it.
-        para = not fence and not underline and not re.match(r"#{1,6}(?: |$)", body) and not RULE.match(rest)
-        out.append(" " * len(line) if fence else line)
-    return "\n".join(out)
+        elif rest.startswith("    "):
+            if para:
+                lines[-1] = rest
+        elif end := literal_end(rest):
+            if end is COMMENT_END and end.search(rest):
+                end = None
+            para = False
+        elif not para and (ref := REFERENCE.fullmatch(rest)):
+            definitions.append((ref[1] or ref[2], len(lines)))
+        else:
+            underline = para and re.fullmatch(r" *(?:=+|-+) *", rest)
+            para = not (underline or HEADING.match(rest) or RULE.match(rest))
+            lines[-1] = rest
+    return "\n".join(lines), definitions
 
 
 def broken_links(path):
-    text = blank_code(read(path))
+    text, targets = link_content(read(path))
     for pattern in (r"<!--.*?-->", r"(`+)(?!`)[^\n]+?(?<!`)\1(?!`)"):
         text = blank(pattern, text)
     # Allow one level of balanced parentheses in unbracketed destinations.
-    hits = list(re.finditer(r"\]\([ \t]*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))"
-                            r"(?:[ \t]+[\"'][^\n]*?[\"'])?[ \t]*\)", text))
-    hits += re.finditer(r"^ {0,3}\[[^\]^\n][^\]\n]*\]:[ \t]*(?:<([^>\n]+)>|(\S+))", text, re.M)
-    for m in hits:
-        target = m.group(1) or m.group(2)
+    inline = (r"\]\([ \t]*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))"
+              r"(?:[ \t]+[\"'][^\n]*?[\"'])?[ \t]*\)")
+    targets.extend((m[1] or m[2], line_of(text, m.start())) for m in re.finditer(inline, text))
+    for target, line in targets:
         if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|[#/~]", target) or re.search(r"[{}<>$*…]|\.\.\.", target):
             continue
         rel = unquote(re.split(r"[#?]", target)[0])
         if rel.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel):
             continue
         if re.search(r"[./]", rel) and not os.path.exists(os.path.join(os.path.dirname(path), rel)):
-            yield target, line_of(text, m.start())
+            yield target, line
 
 
 HOME = r"(?:~|\$HOME|\$\{HOME\}|/Users/[\w.-]+|/home/[\w.-]+)"
