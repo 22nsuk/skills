@@ -29,7 +29,7 @@ python3 -I -X utf8 scripts/skills_lint.py --codex-home "~/.codex" --json
 python3 -I -X utf8 scripts/skills_lint.py --codex-home "~/.codex" --codex-list snapshot.json
 ```
 
-The scanner checks direct packages in `skills`, `skills/.system` and `plugins/cache/<market>/<plugin>/<version>/skills`. It skips linked cache hierarchy directories. The standard home also includes `~/.agents/skills`. Alternate homes stay isolated. Check project roots separately. Compare file counts with the intended locations, especially for custom layouts.
+The scanner checks direct packages in `skills`, `skills/.system` and `plugins/cache/<market>/<plugin>/<version>/skills`. It skips linked directories in the cache hierarchy, including `plugins` and `plugins/cache` themselves. This includes Windows junctions. The standard home also includes `~/.agents/skills`. Alternate homes stay isolated. Check project roots separately. Compare file counts with the intended locations, especially for custom layouts.
 
 The optional snapshot is a local UTF-8 JSON file from a trusted Codex app-server. Request `skills/list` with `{"cwds":["<absolute project path>"],"forceReload":true}`. Save the single entry in `result.data`, the single-entry result, or its JSON-RPC response. Each entry needs an absolute `cwd`, `errors: []`, and a `skills` array (also accepted as `rows` for saved inventories). Keep only `name`, absolute `path` ending in `SKILL.md`, and boolean `enabled` per row. Use the same machine and client for capture and interpretation. The linter reads the file offline and cannot verify its age.
 

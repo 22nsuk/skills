@@ -86,6 +86,13 @@ class LintTest(unittest.TestCase):
         for why, desc in good.items():
             self.assertEqual(self.one(front("alpha", desc)), [], why)
 
+    def test_mapping_with_inline_comment(self):
+        for suffix in ("", " # package metadata", "  # version: information"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.one(front("alpha", extra=f"metadata:{suffix}\n  version: '1'\n")), [])
+        self.assertEqual(self.one(front("alpha", extra="metadata: value # comment\n  version: '1'\n")),
+                         ["frontmatter-yaml"])
+
     def test_line_that_is_not_a_field_and_tab(self):
         self.assertEqual(self.one("---\nname: alpha\ndescription: x\ninvalid line\n---\n"), ["frontmatter-yaml"])
         self.assertEqual(self.one("---\nname: alpha\ndescription: x\nmetadata:\n\tversion: y\n---\n"), ["frontmatter-yaml"])
@@ -202,6 +209,18 @@ class LintTest(unittest.TestCase):
             self.assertEqual(self.links_in(body + "\n[real](no.md)\n"), [body.count("\n") + 2], why)
 
         self.assertEqual(self.links_in("- ```\n  [sample](no.md)\n\n[real](no.md)\n"), [4], "fence ends with item")
+
+    def test_fences_inside_blockquotes(self):
+        for why, body, lines in (
+            ("quoted", "> [real](a.md)\n> ```md\n> [sample](x.md)\n> ```\n> [real](b.md)\n", [1, 5]),
+            ("nested", "  > >~~~\n  > >[sample](x.md)\n  > >~~~~\n  > [real](a.md)\n", [4]),
+            ("leaving quote", "> ```\n> [sample](x.md)\n[real](a.md)\n", [3]),
+            ("leaving inner quote", ">> ~~~\n>> [sample](x.md)\n> [real](a.md)\n", [3]),
+            ("literal marker", "> ```\n> > ```\n> [sample](x.md)\n> ```\n[real](a.md)\n", [5]),
+            ("outer fence", "```\n> ```\n[sample](x.md)\n```\n[real](a.md)\n", [5]),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self.links_in(body), lines)
 
     def test_footnote_body_is_not_indented_code(self):
         note = "text[^env]\n\n[^env]: first paragraph\n\n"
@@ -433,6 +452,24 @@ class LintTest(unittest.TestCase):
         self.write(os.path.join(root, ".codex-plugin", "plugin.json"), json.dumps({"name": plugin}))
         self.skill(folder, text, os.path.join(root, "skills"))
         return root
+
+    def test_linked_cache_ancestors(self):
+        self.plugin("external", "1", "outside", front("outside"))
+        for part in ("plugins", "plugins/cache"):
+            with self.subTest(part=part):
+                home = self.p("alternate", os.path.basename(part))
+                self.skill("local", front("local"), os.path.join(home, "skills"))
+                target = os.path.join(home, part)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                source = self.p("home", ".codex", part)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(os.path.normpath(source), os.path.normpath(target))
+                else:
+                    self.link(source, target)
+                self.assertTrue(os.path.samefile(source, target))
+                result = self.lint("--codex-home", home)
+                self.assertEqual([item["name"] for item in result["items"]], ["local"])
 
     def test_plugin_paths_respect_explicit_ownership(self):
         d = self.plugin("one", "1", "alpha", front("alpha") +

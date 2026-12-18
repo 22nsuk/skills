@@ -101,8 +101,16 @@ def codex_roots(home):
     scopes = {home / "skills": "user", home / "skills/.system": "system"}
     if home == Path.home() / ".codex":
         scopes[Path.home() / ".agents/skills"] = "user"
+    # Check each component before looking up its child.
     cache = home / "plugins/cache"
-    if cache.is_dir():
+    for directory in (cache.parent, cache):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            break
+        if is_link(info) or not stat.S_ISDIR(info.st_mode):
+            break
+    else:
         scopes.update({Path(p): "cache" for p in cache_roots(cache)})
     return {str(p): kind for p, kind in scopes.items() if p.is_dir()}
 
@@ -212,12 +220,28 @@ def line_of(text, pos):
     return text.count("\n", 0, pos) + 1
 
 
+QUOTE_MARKER = re.compile(r" {0,3}> ?")
+
+
 def blank_code(text):
     """Mask code blocks and HTML comments, preserving paragraph continuations."""
     out, lists, fence, para = [], [], None, False  # Track list and footnote indentation.
     comment = False
+    quote_depth = 0
     for line in text.split("\n"):
         s = line.expandtabs(4)
+        # Within a fenced block, extra quote markers are literal code.
+        depth = pos = 0
+        while depth < quote_depth or not (fence or comment):
+            marker = QUOTE_MARKER.match(s, pos)
+            if not marker:
+                break
+            pos = marker.end()
+            depth += 1
+        if depth != quote_depth:
+            lists, fence, comment, para = [], None, False, False
+            quote_depth = depth
+        s = s[pos:]
         ind, body = len(s) - len(s.lstrip(" ")), s.strip()
         inner = lists[-1] if lists else 0
         if body and ind < inner:
@@ -461,7 +485,8 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
             add("frontmatter-yaml", "error", line, message)
         values = {}
         for key, (raw, line) in found.items():
-            nested = not raw.split("\n")[0].strip() and "\n" in raw
+            first, newline, _ = raw.partition("\n")
+            nested = newline and (not first.strip() or first.lstrip().startswith("#"))
             if nested and key not in TEXT_FIELDS:
                 continue
             values[key], problem = scalar(raw, key in TEXT_FIELDS)

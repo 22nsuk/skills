@@ -4,7 +4,7 @@ description: Lint skill packages and repositories for metadata, link, path, and 
 license: MIT
 metadata:
   compatibility: "Python 3.11+ with the standard library"
-  version: "1.2.0-local"
+  version: "1.2.1-local"
 ---
 
 # Skills Lint
