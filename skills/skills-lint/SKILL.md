@@ -18,7 +18,7 @@ Use the smallest requested scope. Replace `<skill>` with this skill's directory.
 ```bash
 python3 -I -X utf8 "<skill>/scripts/skills_lint.py" --root "<package-or-repository>"
 python3 -I -X utf8 "<skill>/scripts/skills_lint.py" --installed-root "<skills-directory>"
-python3 -I -X utf8 "<skill>/scripts/skills_lint.py" --codex-home "<Codex home>" --json
+python3 -I -X utf8 "<skill>/scripts/skills_lint.py" --codex-home "<Codex home>"
 ```
 
 - Use `--root` for a specific package or repository. It skips nested linked folders and treats duplicate names as errors.
@@ -33,7 +33,7 @@ Compare paths and registered names. Separate enabled, disabled and unlisted copi
 
 ## Verify and report
 
-1. Check the exit status and compare each root's skill count and paths with the intended targets. Exit 2 means the scan did not complete. Resolve the input or access problem before claiming coverage. Exit 1 means findings met the configured threshold. Exit 0 can still include warnings or suppressed exit failures. Use `--json` for individual paths and issue codes.
+1. Check the exit status and compare each root's skill count and paths with the intended targets. Exit 2 means the scan did not complete. Resolve the input or access problem before claiming coverage. Exit 1 means findings met the configured threshold. Exit 0 can still include warnings or suppressed exit failures. Add `--json` only for per-package paths or registration.
 2. Check each error against the source file and line, then confirm or explain it. Separate linter conventions from host requirements. Triage warnings as leads. A path can describe generated output, and two skills can intentionally share a phrase. Check actual installation paths and host discovery when those affect the decision.
 3. Report the scope, counts, confirmed findings with locations, false alarms and material gaps. Keep the user's language and format. Distinguish static results from loading, selection and behavior. Character counts do not measure tokens. A clean scan does not establish runtime success.
 
