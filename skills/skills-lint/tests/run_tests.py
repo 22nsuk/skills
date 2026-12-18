@@ -134,6 +134,17 @@ class LintTest(unittest.TestCase):
             self.assertEqual(self.one(front("alpha", value)), [], value)
         self.assertEqual(self.one(front("null")), ["name-missing"])
 
+    def test_description_scalar_types(self):
+        for value in ("false", "TRUE # flag", "42", "-7", "0x2A", "0o52", "+.5", "1e3", "-.Inf", ".NaN"):
+            with self.subTest(value=value):
+                self.skill("alpha", front("alpha", value))
+                result = self.lint()
+                self.assertEqual([(i["code"], i["level"], i["line"]) for i in result["issues"]],
+                                 [("frontmatter-yaml", "error", 3)])
+                self.assertEqual(result["desc_chars_invocable"], 0)
+        for value in ('"false"', '"42"', "'True'", "|-\n  42", ">-\n  false", "42 items", "false alarm", "yes", "1.2.3"):
+            self.assertEqual(self.one(front("alpha", value)), [], value)
+
     def test_description_length_boundary(self):
         self.assertEqual(self.one(front("alpha", "가" * 1024)), [])
         self.assertEqual(self.one(front("alpha", "가" * 1025)), ["description-length"])
@@ -147,7 +158,7 @@ class LintTest(unittest.TestCase):
 
     # Description estimates
     def test_description_cost_skips_manual_skills(self):
-        self.skill("alpha", front("alpha", "12345", "when_to_use: 678\n"))
+        self.skill("alpha", front("alpha", '"12345"', "when_to_use: 678\n"))
         self.skill("beta", front("beta", "x" * 100, "disable-model-invocation: true\n"))
         r = self.lint()
         self.assertEqual((r["skills"], r["invocable"], r["desc_chars_invocable"]), (2, 1, 8))

@@ -43,7 +43,7 @@ The optional snapshot is a local UTF-8 JSON file from a trusted Codex app-server
 
 | Finding | Interpretation |
 | --- | --- |
-| `frontmatter-missing`, `frontmatter-unclosed`, `frontmatter-yaml` | Check delimiters, duplicate top-level keys, indentation and common quoting mistakes. The parser handles a subset of YAML. Confirm unusual syntax with the host parser. |
+| `frontmatter-missing`, `frontmatter-unclosed`, `frontmatter-yaml` | Check delimiters, duplicate top-level keys, indentation, quoting and description type. The parser handles a subset of YAML. Confirm unusual syntax with the host parser. |
 | `name-missing`, `name-format`, `name-folder` | Require a matching folder name with 1–64 lowercase ASCII letters, digits and single internal hyphens. Repeat `--allow-name NAME` for approved format exceptions. |
 | `description-missing`, `description-length`, `compatibility-length` | Require a nonblank description of up to 1,024 characters. Limit top-level compatibility to 500 characters. |
 | `broken-link`, `dangling-symlink` | Resolve common Markdown links and reference definitions from their containing document. Check dangling installation links in installation mode. |
@@ -51,6 +51,8 @@ The optional snapshot is a local UTF-8 JSON file from a trusted Codex app-server
 | `field-unknown` | Warn about fields outside name, description, license, compatibility, metadata and allowed-tools. Individual hosts may accept a different set. |
 | `trigger-overlap` | Warn when normalized quoted phrases of 2–40 characters match across names. Semantic overlap and actual activation are outside this check. |
 | `stale-path`, `abs-path` | Warn about likely missing local scripts, references, assets and installation paths in SKILL.md, or machine-specific home paths in repository mode. |
+
+For portability, the linter applies YAML 1.2 Core scalar rules to plain descriptions. Quote text such as `"false"` or `"42"` to keep it a string. The Agent Skills reference parser uses StrictYAML, which can read the unquoted forms as strings. Block strings and ordinary descriptions such as `42 examples` remain valid.
 
 A same-named file in another package does not satisfy a local path. Explicit cross-skill references and runtime output paths can require manual review. Bare asset paths are ignored when the package has no assets directory. Paths in code examples may produce warnings. Link checks skip web URLs, fragments, placeholders and simple extensionless names. Use angle brackets around destinations with spaces or deeply nested parentheses. Link checks do not validate headings. The scanner handles single-line reference definitions inside lists and block quotes. It skips code, comments and CommonMark type 6 HTML blocks such as `<hr>` through the next blank line or container boundary. It implements a subset of Markdown.
 

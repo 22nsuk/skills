@@ -188,7 +188,14 @@ def fields(front):
     return out, bad
 
 
-def scalar(raw, text_field):
+# YAML 1.2 Core resolves these plain scalars as booleans or numbers.
+BOOL_OR_NUMBER = re.compile(
+    r"true|True|TRUE|false|False|FALSE|0o[0-7]+|0x[0-9a-fA-F]+|"
+    r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|"
+    r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+
+
+def scalar(raw, key):
     """Decode common YAML scalar forms and flag a limited set of syntax errors."""
     raw = raw.strip()
     if re.match(r"[>|][+-]?\d?[+-]?[ \t]*(?:#[^\n]*)?(?:\n|$)", raw):
@@ -204,7 +211,9 @@ def scalar(raw, text_field):
     plain = " ".join(re.split(r"(?:^|[ \t])#", line)[0].strip() for line in raw.split("\n")).strip()
     if plain in {"null", "Null", "NULL", "~"}:
         return "", None
-    if raw.startswith("- ") or raw[:1] and raw[0] in ("%@`[{*&!" if text_field else "%@`"):
+    if key == "description" and BOOL_OR_NUMBER.fullmatch(plain):
+        return None, "Expected a string. Quote boolean or numeric text."
+    if raw.startswith("- ") or raw[:1] and raw[0] in ("%@`[{*&!" if key in TEXT_FIELDS else "%@`"):
         return plain, f"Unexpected initial character '{raw[0]}' in unquoted value"
     if raw[:1] not in ("[", "{") and re.search(r":(?:\s|$)", plain):
         return plain, "Quote a value containing a colon followed by whitespace or end of line"
@@ -541,7 +550,7 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
             nested = newline and (not first.strip() or first.lstrip().startswith("#"))
             if nested and key not in TEXT_FIELDS:
                 continue
-            values[key], problem = scalar(raw, key in TEXT_FIELDS)
+            values[key], problem = scalar(raw, key)
             if problem:
                 add("frontmatter-yaml", "error", line, f"{key}: {problem}")
         for key in found.keys() - SPEC_FIELDS:
@@ -564,7 +573,9 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
                 if os.path.basename(os.path.abspath(loc)) != name:
                     actual = os.path.basename(os.path.abspath(loc))
                     add("name-folder", convention, at("name"), f"Name {name} differs from folder {actual}")
-        if not desc.strip():
+        if desc is None:  # Already reported a type error. Exclude it from the character count.
+            desc = ""
+        elif not desc.strip():
             add("description-missing", "error", at("description"), "Missing or blank description")
         elif len(desc) > DESC_LIMIT:
             add("description-length", "error", at("description"), f"Description has {len(desc)} characters (limit {DESC_LIMIT})")
