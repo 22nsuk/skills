@@ -221,70 +221,82 @@ def line_of(text, pos):
 
 
 QUOTE_MARKER = re.compile(r" {0,3}> ?")
+LIST_ITEM = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )|(?= {5})|$)")
+FOOTNOTE = re.compile(r" {0,3}\[\^[^\]\s]+\]:")  # Footnote bodies use four spaces.
+RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
+LEAF = re.compile(r" {0,3}(?:#{1,6}(?: |$)|`{3,}[^`]*$|~{3,}|<!--)")
 
 
 def blank_code(text):
     """Mask code blocks and HTML comments, preserving paragraph continuations."""
-    out, lists, fence, para = [], [], None, False  # Track list and footnote indentation.
-    comment = False
-    quote_depth = 0
+    out, fence, comment, para = [], None, False, False
+    open_blocks = []  # Outermost first: None for a block quote, else a list item's or footnote's content width.
     for line in text.split("\n"):
         s = line.expandtabs(4)
-        # Within a fenced block, extra quote markers are literal code.
-        depth = pos = 0
-        while depth < quote_depth or not (fence or comment):
-            marker = QUOTE_MARKER.match(s, pos)
-            if not marker:
+        pos = kept = 0
+        for width in open_blocks:  # Match each open container against this line's prefix.
+            if width is None:
+                marker = QUOTE_MARKER.match(s, pos)
+                if not marker:
+                    break
+                pos = marker.end()
+            elif s.startswith(" " * width, pos):
+                pos += width
+            elif s[pos:].strip():
                 break
-            pos = marker.end()
-            depth += 1
-        if depth != quote_depth:
-            lists, fence, comment, para = [], None, False, False
-            quote_depth = depth
-        s = s[pos:]
-        ind, body = len(s) - len(s.lstrip(" ")), s.strip()
-        inner = lists[-1] if lists else 0
-        if body and ind < inner:
-            fence, comment = None, False  # Leaving a list also closes its fences and comments.
+            kept += 1
+        rest = s[pos:]
+        empty = not rest.strip()
+        if kept < len(open_blocks):
+            starts_block = RULE.match(rest) or QUOTE_MARKER.match(rest) or LIST_ITEM.match(rest) \
+                or FOOTNOTE.match(rest) or LEAF.match(rest)
+            if para and not empty and not starts_block:
+                out.append(line)  # Lazy continuation: the paragraph and its containers stay open.
+                continue
+            del open_blocks[kept:]  # Leaving a container also closes its fences and comments.
+            fence, comment, para = None, False, False
         if comment:
-            comment = "-->" not in body
+            comment = "-->" not in rest
             out.append(" " * len(line))
             continue
         if fence:
-            if re.fullmatch(re.escape(fence) + re.escape(fence[0]) + "*", body) and ind < inner + 4:
+            if re.fullmatch(" {0,3}" + re.escape(fence) + re.escape(fence[0]) + "* *", rest):
                 fence = None
             out.append(" " * len(line))
             continue
+        while not rest.startswith(" " * 4) and not RULE.match(rest):  # Open new containers, outermost first.
+            marker = QUOTE_MARKER.match(rest)
+            if marker:
+                open_blocks.append(None)
+            else:
+                marker = LIST_ITEM.match(rest)
+                if marker:
+                    open_blocks.append(len(marker.group(0)) + marker.group(0).endswith(tuple("-*+.)")))
+                else:
+                    marker = FOOTNOTE.match(rest)
+                    if not marker:
+                        break
+                    open_blocks.append(4)
+            para = False
+            rest = rest[marker.end():]
+            if rest.startswith(" " * 5):  # Indented code starts one space after the marker.
+                rest = rest[1:]
+        body = rest.strip()
         if not body:
             para = False
             out.append(line)
             continue
-        item = re.match(r" *(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )|(?= {5})|$)", s)
-        note = re.match(r" *\[\^[^\]\s]+\]:", s)  # Footnote bodies use four spaces.
-        block = item or note or re.match(r"#{1,6}(?: |$)|```[^`]*$|~~~|<!--", body)
-        while lists and ind < lists[-1] and (block or not para):
-            lists.pop()
-        inner = lists[-1] if lists else 0
-        if ind >= inner + 4:
+        if rest.startswith(" " * 4):
             out.append(line if para else " " * len(line))
             continue
-        if item:
-            lists.append(len(item.group(0)) + item.group(0).endswith(tuple("-*+.)")))
-            body = s[item.end():].strip()
-            if s[item.end():].startswith(" " * 5):  # Indented code inside a list item.
-                out.append(" " * len(line))
-                para = False
-                continue
-        elif note:
-            lists.append(inner + 4)
-            body = s[note.end():].strip()
         if body.startswith("<!--"):  # A comment line starts no paragraph.
             comment, para = "-->" not in body, False
             out.append(" " * len(line))
             continue
         f = re.match(r"(`{3,})[^`]*$|(~{3,})", body)
         fence = f and (f.group(1) or f.group(2))
-        para = bool(body) and not fence and not re.match(r"#{1,6}(?: |$)|(?:=+|-+|\*{3,}|_{3,})$", body)
+        underline = para and re.fullmatch(r"=+|-+", body)  # A setext underline needs a paragraph above it.
+        para = not fence and not underline and not re.match(r"#{1,6}(?: |$)", body) and not RULE.match(rest)
         out.append(" " * len(line) if fence else line)
     return "\n".join(out)
 

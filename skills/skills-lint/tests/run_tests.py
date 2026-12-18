@@ -222,6 +222,31 @@ class LintTest(unittest.TestCase):
             with self.subTest(why=why):
                 self.assertEqual(self.links_in(body), lines)
 
+    def test_lazy_continuation_after_a_blockquote(self):
+        for why, body, lines in (
+            ("indented continuation", "> quoted text\n    [real](a.md)\n", [2]),
+            ("blank line makes it code", "> quoted text\n\n    [sample](x.md)\n", []),
+            ("tab", "> quoted text\n\t[real](a.md)\n", [2]),
+            ("one level dropped", "> > quoted text\n>     [real](a.md)\n", [2]),
+            ("item in quote", "> - item text\n    [real](a.md)\n", [2]),
+            ("back inside the quote", "> quoted text\n    [real](a.md)\n> [real](b.md)\n", [2, 3]),
+            ("fence is not a continuation", "> quoted text\n```\n[sample](x.md)\n```\n", []),
+        ):
+            with self.subTest(why=why):
+                self.assertEqual(self.links_in(body), lines)
+
+    def test_fences_in_blockquotes_inside_list_items(self):
+        for why, body in {
+            "numbered item": "1. one\n\n   > ```md\n   > [sample](x.md)\n   > ```\n",
+            "two-digit item": "10. one\n\n    > ```md\n    > [sample](x.md)\n    > ```\n",
+            "nested numbers": "1. one\n   1. two\n\n      > ```md\n      > [sample](x.md)\n      > ```\n",
+            "nested bullets": "- a\n  - b\n\n    > ```md\n    > [sample](x.md)\n    > ```\n",
+            "quote on the item line": "- > ```md\n  > [sample](x.md)\n  > ```\n",
+        }.items():
+            with self.subTest(why=why):
+                self.assertEqual(self.links_in(body), [])
+                self.assertEqual(self.links_in(body + "\n[real](no.md)\n"), [body.count("\n") + 2])
+
     def test_footnote_body_is_not_indented_code(self):
         note = "text[^env]\n\n[^env]: first paragraph\n\n"
         for why, body, lines in (
