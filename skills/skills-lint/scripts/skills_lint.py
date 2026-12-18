@@ -226,8 +226,15 @@ FOOTNOTE = re.compile(r" {0,3}\[\^[^\]\s]+\]:")
 RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
 HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
 FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+# A backslash keeps the next character from closing a label or title.
 REFERENCE = re.compile(
-    r""" {0,3}\[[^\]^\n][^\]\n]*\]: *(?:<([^>]+)>|(\S+))(?: +(?:"[^"]*"|'[^']*'|\([^)]*\)))? *""")
+    r""" {0,3}\[(?!\^)(?:[^\[\]\\]|\\.)+\]: *(?:<([^>]+)>|(\S+))"""
+    r"""(?: +(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))? *""")
+# Escapes, code spans and comments are literal. A link needs a bracket opened since the last blank line.
+INLINE = re.compile(r"\\[!-/:-@\[-`{-~]|(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|`+|<!--.*?-->|\n\n|[\[\]]", re.S)
+# Allow one level of balanced parentheses in unbracketed destinations.
+DESTINATION = re.compile(r"\([ \t]*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))"
+                         r"(?:[ \t]+[\"'][^\n]*?[\"'])?[ \t]*\)")
 # CommonMark type 6 HTML blocks interrupt paragraphs and run up to a blank line.
 HTML_BLOCK = re.compile(
     r" {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
@@ -321,12 +328,18 @@ def link_content(text):
 
 def broken_links(path):
     text, targets = link_content(read(path))
-    for pattern in (r"<!--.*?-->", r"(`+)(?!`)[^\n]+?(?<!`)\1(?!`)"):
-        text = blank(pattern, text)
-    # Allow one level of balanced parentheses in unbracketed destinations.
-    inline = (r"\]\([ \t]*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))"
-              r"(?:[ \t]+[\"'][^\n]*?[\"'])?[ \t]*\)")
-    targets.extend((m[1] or m[2], line_of(text, m.start())) for m in re.finditer(inline, text))
+    pos = depth = 0
+    while token := INLINE.search(text, pos):
+        pos = token.end()
+        if token[0] == "\n\n":
+            depth = 0
+        elif token[0] == "[":
+            depth += 1
+        elif token[0] == "]" and depth:
+            depth -= 1
+            if link := DESTINATION.match(text, pos):
+                targets.append((link[1] or link[2], line_of(text, token.start())))
+                pos = link.end()
     for target, line in targets:
         if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|[#/~]", target) or re.search(r"[{}<>$*…]|\.\.\.", target):
             continue

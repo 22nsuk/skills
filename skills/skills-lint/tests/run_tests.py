@@ -98,7 +98,7 @@ class LintTest(unittest.TestCase):
         self.assertEqual(self.one("---\nname: alpha\ndescription: x\nmetadata:\n\tversion: y\n---\n"), ["frontmatter-yaml"])
 
     def test_bom_and_crlf_are_read(self):
-        self.assertEqual(self.one("﻿" + front("alpha").replace("\n", "\r\n")), [])
+        self.assertEqual(self.one("\ufeff" + front("alpha").replace("\n", "\r\n")), [])
 
     # Field checks
     def test_name_rules(self):
@@ -200,6 +200,40 @@ class LintTest(unittest.TestCase):
                 "prose\n[literal]: ignored.md\n\n> prose\n> [literal]: ignored.md\n\n> ~~~\n> [code]: ignored.md\n> ~~~\n")
         self.assertEqual(self.links_in(body), [1, 5])
         self.assertEqual(self.links_in('> [ref]: bad.md "Title"\n\n> [literal]: see [real](a.md)'), [1, 3])
+
+    def test_escapes_in_reference_definitions(self):
+        for body, lines in (
+            ('[ref]: a.md "A \\"quote\\""', [1]),
+            ("> [ref]: a.md 'it\\'s'", [1]),
+            ("[ref]: a.md (a \\) b)", [1]),
+            ("[re\\]f]: a.md", [1]),
+            ('[ref]: a.md "A "bad" title"', []),
+            ('[ref]: a.md "title" trailing', []),
+            ("[re[f]: a.md", []),
+            ("[ref\\]: a.md", []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.links_in(body), lines)
+
+    def test_escaped_link_syntax_is_literal(self):
+        for body, lines in (
+            ("\\[example](a.md)", []),
+            ("[example\\](a.md)", []),
+            ("!\\[image](a.png)", []),
+            ("example](a.md)", []),
+            ("[\n\n\\[example](a.md)", []),
+            ("\\\\[real](a.md)", [1]),
+            ("\\![real](a.png)", [1]),
+            ("\\[literal] [real](a.md)", [1]),
+            ("[wrapped\ntext](a.md)", [2]),
+            ("[![image](a.png)](b.md)", [1, 1]),
+            ("\\`[real](a.md)\\`", [1]),
+            ("\\``[code](a.md)`", []),
+            ("\\<!-- [real](a.md) -->", [1]),
+            ("`<!--` [real](a.md) `-->`", [1]),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.links_in(body), lines)
 
     def test_html_block_boundaries(self):
         for body, lines in (
