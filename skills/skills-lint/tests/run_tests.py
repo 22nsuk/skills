@@ -123,6 +123,17 @@ class LintTest(unittest.TestCase):
     def test_required_fields(self):
         self.assertEqual(self.one("---\nlicense: MIT\n---\n"), ["description-missing", "name-missing"])
 
+    def test_plain_yaml_nulls_are_missing(self):
+        for value in ("null", "~", "Null # comment", "NULL"):
+            with self.subTest(value=value):
+                self.skill("alpha", front("alpha", value))
+                result = self.lint()
+                self.assertEqual([(i["code"], i["line"]) for i in result["issues"]], [("description-missing", 3)])
+                self.assertEqual(result["desc_chars_invocable"], 0)
+        for value in ('"null"', "'~'", "|-\n  null", ">-\n  ~", "nUlL", "null value"):
+            self.assertEqual(self.one(front("alpha", value)), [], value)
+        self.assertEqual(self.one(front("null")), ["name-missing"])
+
     def test_description_length_boundary(self):
         self.assertEqual(self.one(front("alpha", "가" * 1024)), [])
         self.assertEqual(self.one(front("alpha", "가" * 1025)), ["description-length"])
@@ -231,6 +242,26 @@ class LintTest(unittest.TestCase):
             ("\\``[code](a.md)`", []),
             ("\\<!-- [real](a.md) -->", [1]),
             ("`<!--` [real](a.md) `-->`", [1]),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.links_in(body), lines)
+
+    def test_inline_literals_do_not_change_link_brackets(self):
+        for body, lines in (
+            ("[before `code\n]` after](a.md)", [2]),
+            ("> [``a`\nlazy\n> ]``](a.md)", [3]),
+            ('[<span title="> ]">text</span>](a.md)', [1]),
+            ("[<i data-x=']'>text</i>](a.md)", [1]),
+            ("[<i data-x=]>text</i>](a.md)", [1]),
+            ("[x <![CDATA[]]]> <?pi ]?> <!DOCTYPE ]>](a.md)", [1]),
+            ("[a <!--> ]--> z](a.md)", []),
+            ("text `start\n[code](a.md)`", []),
+            ('text <span title="[sample](a.md)">\n[real](b.md)</span>', [2]),
+            ("x <i bad [real](a.md) >", [1]),
+            ("open `\n\n[real](a.md)\nend`", [3]),
+            ("- open `\n- [real](a.md)\n- end`", [2]),
+            ("open `\n# [real](a.md)\nend`", [2]),
+            ("open `\n--\n[real](a.md) end`", [3]),
         ):
             with self.subTest(body=body):
                 self.assertEqual(self.links_in(body), lines)

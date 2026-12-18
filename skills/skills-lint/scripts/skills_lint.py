@@ -202,6 +202,8 @@ def scalar(raw, text_field):
             value = m.group(1).replace('\\"', '"') if q == '"' else m.group(1).replace("''", "'")
             return " ".join(value.split("\n")), None
     plain = " ".join(re.split(r"(?:^|[ \t])#", line)[0].strip() for line in raw.split("\n")).strip()
+    if plain in {"null", "Null", "NULL", "~"}:
+        return "", None
     if raw.startswith("- ") or raw[:1] and raw[0] in ("%@`[{*&!" if text_field else "%@`"):
         return plain, f"Unexpected initial character '{raw[0]}' in unquoted value"
     if raw[:1] not in ("[", "{") and re.search(r":(?:\s|$)", plain):
@@ -230,8 +232,14 @@ FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 REFERENCE = re.compile(
     r""" {0,3}\[(?!\^)(?:[^\[\]\\]|\\.)+\]: *(?:<([^>]+)>|(\S+))"""
     r"""(?: +(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))? *""")
-# Escapes, code spans and comments are literal. A link needs a bracket opened since the last blank line.
-INLINE = re.compile(r"\\[!-/:-@\[-`{-~]|(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|`+|<!--.*?-->|\n\n|[\[\]]", re.S)
+# Only complete tags are literal. A quoted attribute can contain both ">" and brackets.
+ATTRIBUTE = r"""\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?"""
+HTML_TAG = rf"<[A-Za-z][A-Za-z0-9-]*(?:{ATTRIBUTE})*\s*/?>"
+HTML_SPECIAL = r"<!--(?:-?>|.*?-->)|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|<![A-Za-z][^>]*>"
+# Consume literals before counting brackets. Code delimiters must be equal, whole runs.
+INLINE = re.compile(
+    r"\\[!-/:-@\[-`{-~]|(`++).+?(?<!`)\1(?!`)|`+|"
+    rf"{HTML_TAG}|{HTML_SPECIAL}|[\[\]]", re.S)
 # Allow one level of balanced parentheses in unbracketed destinations.
 DESTINATION = re.compile(r"\([ \t]*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))"
                          r"(?:[ \t]+[\"'][^\n]*?[\"'])?[ \t]*\)")
@@ -269,14 +277,13 @@ def container_start(text, paragraph):
         return width, width
 
 
-def link_content(text):
-    """Return visible Markdown and reference targets with original line numbers."""
-    lines, definitions = [], []
+def link_targets(text):
+    """Keep inline syntax within one Markdown block and retain source line numbers."""
+    paragraph = []
     blocks = []  # Outermost first: None for a quote, otherwise the required indentation.
     end = None
-    para = False
-    for line in text.split("\n"):
-        lines.append("")
+    # A final blank line closes any pending paragraph.
+    for n, line in enumerate((text + "\n").split("\n"), 1):
         s = line.expandtabs(4)
         pos = kept = 0
         for width in blocks:
@@ -291,56 +298,59 @@ def link_content(text):
                 break
             kept += 1
         rest = s[pos:]
-        if kept < len(blocks):
-            # A paragraph can continue without its container prefix until another block starts.
-            if (para and rest.strip() and not container_start(rest, False)
-                    and not (RULE.match(rest) or HEADING.match(rest) or literal_end(rest))):
-                lines[-1] = rest
-                continue
-            del blocks[kept:]
-            end, para = None, False
-        if end:
+        left_container = kept < len(blocks)
+        if left_container:
+            end = None
+        elif end:
             if end.search(rest):
                 end = None
             continue
-        while marker := container_start(rest, para):
+        marker = container_start(rest, bool(paragraph) and not left_container)
+        if paragraph:
+            # Lazy continuations can omit container prefixes until another block starts.
+            underline = not left_container and re.fullmatch(r" {0,3}(?:=+|-+) *", rest)
+            if (rest.strip() and not marker and not underline
+                    and not (RULE.match(rest) or HEADING.match(rest) or literal_end(rest))):
+                paragraph.append(rest)
+                continue
+            yield from inline_targets("\n".join(paragraph), n - len(paragraph))
+            paragraph.clear()
+            if underline:
+                continue
+        del blocks[kept:]
+        while marker:
             length, width = marker
             blocks.append(width)
             rest = rest[length:]
-            para = False
-        if not rest.strip():
-            para = False
-        elif rest.startswith("    "):
-            if para:
-                lines[-1] = rest
-        elif end := literal_end(rest):
+            marker = container_start(rest, False)
+        if not rest.strip() or rest.startswith("    ") or RULE.match(rest):
+            continue
+        if end := literal_end(rest):
             if end is COMMENT_END and end.search(rest):
                 end = None
-            para = False
-        elif not para and (ref := REFERENCE.fullmatch(rest)):
-            definitions.append((ref[1] or ref[2], len(lines)))
+        elif ref := REFERENCE.fullmatch(rest):
+            yield ref[1] or ref[2], n
+        elif HEADING.match(rest):
+            yield from inline_targets(rest, n)
         else:
-            underline = para and re.fullmatch(r" *(?:=+|-+) *", rest)
-            para = not (underline or HEADING.match(rest) or RULE.match(rest))
-            lines[-1] = rest
-    return "\n".join(lines), definitions
+            paragraph.append(rest)
 
 
-def broken_links(path):
-    text, targets = link_content(read(path))
+def inline_targets(text, first_line):
     pos = depth = 0
     while token := INLINE.search(text, pos):
         pos = token.end()
-        if token[0] == "\n\n":
-            depth = 0
-        elif token[0] == "[":
+        if token[0] == "[":
             depth += 1
         elif token[0] == "]" and depth:
             depth -= 1
             if link := DESTINATION.match(text, pos):
-                targets.append((link[1] or link[2], line_of(text, token.start())))
+                yield link[1] or link[2], first_line + text.count("\n", 0, token.start())
                 pos = link.end()
-    for target, line in targets:
+
+
+def broken_links(path):
+    for target, line in link_targets(read(path)):
         if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|[#/~]", target) or re.search(r"[{}<>$*…]|\.\.\.", target):
             continue
         rel = unquote(re.split(r"[#?]", target)[0])
