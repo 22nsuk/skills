@@ -154,4 +154,4 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 
 ## 라이선스
 
-스킬에는 아직 별도 배포 라이선스를 지정하지 않았습니다. 모드는 각 폴더의 LICENSE를 따릅니다(cache-tax, manual-handoff 모두 MIT).
+pr-risk-gate에는 아직 별도 배포 라이선스를 지정하지 않았습니다. skills-lint와 모드는 각 폴더의 LICENSE를 따릅니다(skills-lint, cache-tax, manual-handoff 모두 MIT).
