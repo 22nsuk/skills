@@ -7,7 +7,7 @@
 | 스킬 | 하는 일 | 버전 |
 | --- | --- | --- |
 | [pr-risk-gate](skills/pr-risk-gate/) | PR을 건드린 경로로 auto·review·critical로 나눠 사람이 봐야 할 PR을 골라냅니다. 과거 PR 백테스트, GitHub Actions 설치, enforce 모드에서 CI를 통과한 auto PR의 머지, PR 올리기 전 5단계 로컬 리뷰, REVIEW.md 규칙 학습, 등급 설정에 쓸 신호를 받는 PR 템플릿과 피드백 라벨을 다룹니다. | 1.8.0 |
-| [skills-lint](skills/skills-lint/) | 스킬의 메타데이터, 링크, 경로와 이름 중복을 검사합니다. Codex 설치 폴더를 스캔하고 실제 등록 목록과 비교해 활성화 여부를 확인할 수 있습니다. Python 3.11 이상이 필요합니다. | 1.2.1-local |
+| [skills-lint](skills/skills-lint/) | 스킬의 메타데이터, 링크, 경로와 이름 중복을 검사합니다. Codex의 스킬 경로 설정을 점검하고 설치본과 실제 등록 목록을 비교합니다. Python 3.11 이상이 필요합니다. | 1.3.0 |
 
 각 스킬의 설계, 확인한 범위와 한계는 그 폴더의 README에 있습니다.
 

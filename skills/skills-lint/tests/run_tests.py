@@ -722,6 +722,200 @@ class LintTest(unittest.TestCase):
         self.assertEqual(r["trigger_overlaps"], [dict(phrase="do it", skills=["one:alpha", "two:alpha"])])
         self.assertIn("3 enabled", self.call(*args, "--codex-list", snap).stdout)
 
+    def test_quoted_commands_preserve_paths_and_boundaries(self):
+        self.write(self.p("repo", "alpha", "scripts", "has space.py"), "")
+        self.skill("alpha", front("alpha") +
+                   'python "scripts/has space.py"\n'
+                   'python3 -B "scripts/no file.py"\n'
+                   "Example: " + chr(96) + "node 'scripts/lost.mjs'" + chr(96) + "\n"
+                   'pwsh -File ".\\scripts\\run job.ps1"\n'
+                   'python "<skill>/scripts/task one.py"\n'
+                   "~~~bash\nbash 'scripts/check.sh'\n~~~\n"
+                   'Example: python scripts/missing.py\n'
+                   'You may need to run scripts/repair.py for larger inputs.\n'
+                   'Example: "scripts/fake.py"\n'
+                   'python "scripts/$output.py"\n'
+                   'Read [these notes](<references/real file.md>).\n')
+        r = self.lint()
+        self.assertEqual([(i["code"], i["line"]) for i in r["issues"]],
+                         [("broken-link", 17)] + [("stale-path", n) for n in (6, 7, 8, 9, 11, 13, 14)])
+        self.assertIn("scripts/no file.py", r["issues"][1]["message"])
+
+    def test_context_and_strongest_reference_per_owner(self):
+        d = self.plugin("tools", "1", "alpha", front("alpha") +
+                        "A build may justify a " + chr(96) + "scripts/do.py" + chr(96) + " helper.\n"
+                        "Run scripts/do.py from the app directory.\n"
+                        "python scripts/do.py\n"
+                        "Use <skill>/scripts/do.py\n"
+                        "Also <plugin-root>/scripts/do.py\n"
+                        "Use scripts/check.py from the app directory. Run scripts/local.py here.\n"
+                        "A task may need a " + chr(96) + "references/schema.md" + chr(96) + " guide.\n"
+                        "Read references/schema.md before running.\n"
+                        "Example: run scripts/build.py now.\n")
+        r = self.lint("--installed-root", os.path.join(d, "skills"))
+        self.assertEqual([i["line"] for i in r["issues"]], [8, 9, 10, 10, 12, 13])
+        self.assertIn("app directory", r["issues"][2]["message"])
+        self.assertNotIn("app directory", r["issues"][3]["message"])
+        self.assertFalse(r.get("notes"))
+
+    def test_documented_examples_are_notes_only(self):
+        q = chr(96)
+        self.skill("alpha", front("alpha") +
+                   "For example, a sample skill can use this layout:\n\n"
+                   "~~~text\nother/\n|-- SKILL.md\n|-- references/\n    |-- one.md\n~~~\n\n"
+                   f"When using one, read {q}references/one.md{q}.\n"
+                   f"- A task may justify a {q}scripts/task.py{q} helper.\n"
+                   f"- A skill may need a {q}references/schema.md{q} guide.\n")
+        r = self.lint()
+        self.assertEqual(r["counts"], {"error": 0, "warning": 0})
+        self.assertEqual([n["line"] for n in r["notes"]], [14, 15, 16])
+        cli = self.call("--root", self.repo, "--fail-on", "warning")
+        self.assertEqual(cli.returncode, 0)
+        self.assertIn("path-example", cli.stdout)
+
+    def test_layout_scope_and_commands_stay_strict(self):
+        q = chr(96)
+        layout = "For example, a skill can contain:\n~~~text\nother/\n|-- scripts/\n    |-- start.py\n~~~\n"
+        self.skill("alpha", front("alpha") + layout +
+                   f"Run {q}python scripts/start.py{q} and read {q}references/start.py{q}.\n\n"
+                   f"Use {q}scripts/other.py{q}.\n" + layout +
+                   f"Use <skill>/scripts/start.py.\n")
+        self.assertEqual([i["line"] for i in self.lint()["issues"]], [11, 13, 20])
+
+    def test_sample_tree_stops_at_markdown_block_boundaries(self):
+        layout = ("For example, a skill can contain:\n~~~text\nother/\n|-- references/\n"
+                  "    |-- guide.md\n~~~\nThis sample illustrates the layout.\n")
+        use = "Read `references/guide.md`.\n"
+        for boundary in ("## Required input\n", "\n## Required input\n", "   # Required\n",
+                         "===\n", "   \n", "- ", "> ", "---\n", "~~~text\n"):
+            with self.subTest(boundary=boundary):
+                before = front("alpha") + layout + boundary
+                self.skill("alpha", before + use)
+                cli = self.call("--root", self.repo, "--fail-on", "warning", "--json")
+                self.assertEqual(cli.returncode, 1, cli.stdout)
+                report = json.loads(cli.stdout)
+                self.assertEqual([(i["code"], i["line"]) for i in report["issues"]],
+                                 [("stale-path", before.count("\n") + 1)])
+                self.assertFalse(report.get("notes"))
+        self.skill("alpha", front("alpha") + layout + use)
+        self.assertEqual([n["code"] for n in self.lint()["notes"]], ["path-example"])
+
+    def test_cache_case_note_requires_unique_active_registration(self):
+        home = self.p("home", ".codex")
+        d = self.plugin("tools", "1", "alpha", front("Alpha"))
+        folder = os.path.join(d, "skills", "alpha")
+        args = ("--codex-home", home)
+        snap = self.p("list.json")
+        row = dict(name="tools:Alpha", path=os.path.join(folder, "SKILL.md"), enabled=True)
+
+        def scan(*rows):
+            self.write(snap, json.dumps(dict(cwd=self.home, skills=rows, errors=[])))
+            return self.lint(*args, "--codex-list", snap)
+
+        both = ["name-folder", "name-format"]
+        self.assertEqual(self.codes(*args), both)
+        for rows in ([], [dict(row, enabled=False)], [dict(row, name="tools:Other")],
+                     [row, dict(row, path=self.p("external", "SKILL.md"))]):
+            self.assertEqual([i["code"] for i in scan(*rows)["issues"]], both)
+        r = scan(row)
+        self.assertEqual(r["issues"], [])
+        self.assertEqual([n["code"] for n in r["notes"]], ["name-case"])
+        self.assertEqual(self.call(*args, "--codex-list", snap, "--fail-on", "warning").returncode, 0)
+        for scope, path in (("--root", folder), ("--installed-root", os.path.dirname(folder))):
+            self.assertEqual(self.lint(scope, path)["counts"]["error"], 2)
+        second = self.plugin("tools", "2", "alpha", front("Alpha"))
+        duplicate = dict(row, path=os.path.join(second, "skills", "alpha", "SKILL.md"))
+        self.assertCountEqual([i["code"] for i in scan(row, duplicate)["issues"]],
+                              both * 2 + ["registered-duplicate"])
+
+    def test_codex_config_paths_and_conflicts(self):
+        home = self.p("home", ".codex")
+        self.skill("alpha", front("alpha"), os.path.join(home, "skills"))
+        real = os.path.join(home, "skills", "alpha", "SKILL.md")
+        gone = os.path.join(home, "skills", "gone", "SKILL.md")
+        foreign = "/mnt/c/old/SKILL.md" if os.name == "nt" else r"C:\old\SKILL.md"
+        config = os.path.join(home, "config.toml")
+
+        def entry(path, enabled):
+            return f"[[skills.config]]\npath = {json.dumps(path)}\nenabled = {str(enabled).lower()}\n"
+
+        self.write(config, 'private_value = "never-echo-this"\n[[skills.config]]\nname = "app:alpha"\nenabled = false\n'
+                   + entry(gone, False) + entry(foreign, False) + entry(real, True)
+                   + entry(real, True) + entry(os.path.join(home, "skills", ".", "alpha", "SKILL.md"), False))
+        args = "--codex-home", home
+        r = self.lint(*args)
+        self.assertEqual([i["code"] for i in r["issues"]], ["config-conflict"])
+        self.assertCountEqual([n["code"] for n in r["notes"]], ["config-missing", "config-foreign", "config-duplicate"])
+        self.assertNotIn("never-echo-this", json.dumps(r))
+        self.write(config, entry(gone, True))
+        self.assertEqual(self.codes(*args), ["config-missing"])
+        self.assertEqual(self.call(*args, "--fail-on", "warning").returncode, 1)
+        self.assertEqual(self.codes("--installed-root", os.path.dirname(os.path.dirname(real))), [])
+        self.write(config, 'private_value = "never-echo-this')
+        failed = self.call(*args, "--json", "--fail-on", "never")
+        self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+        self.assertNotIn("never-echo-this", failed.stderr)
+
+    def test_command_inputs_outputs_and_labeled_sentences(self):
+        self.write(self.p("repo", "alpha", "scripts", "build.py"), "")
+        self.skill("alpha", front("alpha") +
+                   'python3 -I -X utf8 "scripts/some job (2).py"\n'
+                   'python scripts/build.py --out "assets/report.png" --output ./assets/gone.png\n'
+                   'python "scripts/build.py" --config "references/required file.json"\n'
+                   'Example: scripts/demo.py. Required: scripts/check.py.\n'
+                   'Examples: scripts/sample.py and scripts/stub.py\n'
+                   'Run "scripts/helper.py" from the app directory.\n'
+                   'Example: `python scripts/first.py`.\n'
+                   'Example: scripts/unused.py; then run scripts/last.py.\n')
+        r = self.lint()
+        self.assertEqual([(i["line"], i["message"].split(": ")[-1]) for i in r["issues"]],
+                         [(5, "scripts/some job (2).py"), (7, "references/required file.json"),
+                          (8, "scripts/check.py"), (10, "scripts/helper.py"),
+                          (11, "scripts/first.py"), (12, "scripts/last.py")])
+
+    def test_shared_assets_do_not_mask_local_paths(self):
+        d = self.plugin("tools", "1", "alpha", front("alpha") +
+                        "Run assets/common.js\nRun assets/absent.js\n"
+                        "Use ./assets/common.js\n"
+                        "Use <plugin-root>/scripts/check.py\n"
+                        "Run scripts/check.py from the skill directory.\n")
+        for path in ("assets/common.js", "scripts/check.py"):
+            self.write(os.path.join(d, path), "")
+        r = self.lint("--installed-root", os.path.join(d, "skills"))
+        self.assertEqual([i["line"] for i in r["issues"]], [6, 7, 9])
+
+    def test_codex_config_rejects_ignored_selectors_before_path_checks(self):
+        home = self.p("home", ".codex")
+        self.skill("alpha", front("alpha"), os.path.join(home, "skills"))
+        path = json.dumps(os.path.join(home, "skills", "alpha", "SKILL.md"))
+        config = os.path.join(home, "config.toml")
+        mixed = f'[[skills.config]]\npath = {path}\nname = "alpha"\nenabled = false\n'
+        self.write(config, mixed)
+        self.assertEqual(self.codes("--codex-home", home), ["config-invalid"])
+        self.write(config, mixed + f'[[skills.config]]\npath = {path}\nenabled = true\n')
+        cli = self.call("--codex-home", home, "--fail-on", "warning", "--json")
+        self.assertEqual(cli.returncode, 1, cli.stdout)
+        report = json.loads(cli.stdout)
+        self.assertEqual([i["code"] for i in report["issues"]], ["config-invalid"])
+        self.assertIn("entry 1", report["issues"][0]["message"])
+        self.assertFalse(report.get("notes"))
+        self.write(config, '[[skills.config]]\nenabled = false\n'
+                   '[[skills.config]]\nname = "   "\nenabled = false\n'
+                   '[[skills.config]]\nname = "alpha"\nenabled = "false"\n'
+                   '[[skills.config]]\nname = "app:alpha"\nenabled = false\n')
+        self.assertEqual(self.codes("--codex-home", home), ["config-invalid"] * 3)
+
+    def test_config_skips_indirect_paths_but_checks_repeated_settings(self):
+        home = self.p("home", ".codex")
+        self.skill("alpha", front("alpha"), os.path.join(home, "skills"))
+        self.write(os.path.join(home, "config.toml"),
+                   '[[skills.config]]\npath = "skills/test/SKILL.md"\nenabled = false\n'
+                   '[[skills.config]]\npath = "skills/test/SKILL.md"\nenabled = true\n'
+                   '[[skills.config]]\npath = "//server/data/SKILL.md"\nenabled = true\n')
+        r = self.lint("--codex-home", home)
+        self.assertEqual([i["code"] for i in r["issues"]], ["config-conflict"])
+        self.assertEqual([i["code"] for i in r["notes"]], ["config-skipped"] * 2)
+
     def test_english_summary_and_json_contract(self):
         self.skill("alpha", front("alpha") + "[file](missing.md)")
         r = self.call("--root", self.repo)
