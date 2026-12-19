@@ -419,14 +419,19 @@ RESOURCE_NOUN = re.compile(r"(?i)\x60 (?:helper|guide)\b")
 
 def explanatory_lines(text, start):
     """Keep source offsets even when expanding tabs to identify Markdown blocks."""
+    lines = []
     for line in TEXT_LINE.finditer(text, start):
         body = line[0].expandtabs(4)
         first = line.start() == start
         if first and (body.startswith("    ") or REFERENCE.fullmatch(body)):
             break
-        if not paragraph_continues(body, container_start(body, not first), SETEXT.fullmatch(body)):
+        if SETEXT.fullmatch(body):
+            # The underline makes the entire preceding block a heading, not an explanation.
+            return []
+        if not paragraph_continues(body, container_start(body, not first), False):
             break
-        yield line
+        lines.append(line)
+    return lines
 
 
 def example_paths(text):

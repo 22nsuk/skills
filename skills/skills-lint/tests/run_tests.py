@@ -800,6 +800,32 @@ class LintTest(unittest.TestCase):
         self.skill("alpha", front("alpha") + layout + use)
         self.assertEqual([n["code"] for n in self.lint()["notes"]], ["path-example"])
 
+    def test_sample_tree_does_not_treat_setext_titles_as_examples(self):
+        layout = ("For example, a skill can contain:\n~~~text\nother/\n|-- references/\n"
+                  "    |-- guide.md\n~~~\n")
+        before = front("alpha") + layout
+        title = "Required input: \x60references/guide.md\x60\n"
+        line = before.count("\n") + 1
+        args = ("--root", self.repo, "--fail-on", "warning", "--json")
+        for underline in ("====\n", "----\n"):
+            for continuation in ("", "for this task\n"):
+                with self.subTest(underline=underline, continuation=continuation):
+                    self.skill("alpha", before + title + continuation + underline)
+                    cli = self.call(*args)
+                    self.assertEqual(cli.returncode, 1, cli.stdout)
+                    report = json.loads(cli.stdout)
+                    self.assertEqual([(i["code"], i["line"]) for i in report["issues"]],
+                                     [("stale-path", line)])
+                    self.assertFalse(report.get("notes"))
+
+        self.skill("alpha", before + "In the sample, read \x60references/guide.md\x60.\n\n----\n")
+        cli = self.call(*args)
+        self.assertEqual(cli.returncode, 0, cli.stdout)
+        report = json.loads(cli.stdout)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual([(i["code"], i["line"]) for i in report["notes"]],
+                         [("path-example", line)])
+
     def test_cache_case_note_requires_unique_active_registration(self):
         home = self.p("home", ".codex")
         d = self.plugin("tools", "1", "alpha", front("Alpha"))
