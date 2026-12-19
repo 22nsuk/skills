@@ -41,10 +41,10 @@ The optional snapshot is a local UTF-8 JSON file from a trusted Codex app-server
 
 ### Skill settings
 
-Only `--codex-home` reads the selected home's regular `config.toml`. It checks path entries under `[[skills.config]]` and leaves name-based entries alone. Entry numbers start at one. The check compares normalized paths using host rules and tests local absolute paths for file existence. It never opens the configured target as part of this check.
+Only `--codex-home` reads the selected home's regular `config.toml`. It validates selectors under `[[skills.config]]` and checks file locations only for path entries. It does not resolve names against installed skills. Entry numbers start at one. The check compares normalized paths using host rules and tests local absolute paths for file existence. It never opens the configured target as part of this check.
 
 - `config-missing` and `config-foreign` warn about enabled paths without a file or using the other platform's absolute path syntax. Disabled entries produce notes because an intentional disable can outlive an installation.
-- `config-conflict` warns about different enabled flags for one path. `config-duplicate` notes repeated settings. `config-invalid` warns about malformed path or enabled values.
+- `config-conflict` warns about different enabled flags for one path. `config-duplicate` notes repeated settings. `config-invalid` warns unless an entry has exactly one nonempty string selector (`path` or `name`) and a boolean `enabled`. Invalid entries are excluded from path checks and comparisons.
 - `config-skipped` identifies linked configuration files and relative or network paths whose targets were not checked. An absent config is fine. Invalid TOML or an unexpected skills table structure stops the scan with exit 2.
 
 ## Rules and limits
@@ -67,7 +67,7 @@ A same-named file in another package does not satisfy a local path. Explicit cro
 Path hints ignore comments, fenced Markdown samples, simple example labels and some output destinations. An explicit plugin-root reference can establish ownership of a bare path. Explicit skill references and Markdown links still resolve locally.
 
 - Common commands in prose or shell and text fences are checked even after an example label. Quoted relative paths can contain spaces and Windows separators. Examples include `python3 -I -X utf8 "scripts/build report.py"` and `node 'scripts/check.mjs'`. This is a heuristic for common command forms and flags. Dynamic paths and full shell syntax are outside its scope.
-- `path-example` notes identify likely hypothetical guides and helpers or exact file mentions in the paragraph explaining a labeled sample tree. For a given owner and path, explicit local references take priority over commands, ordinary prose, working-directory hints and examples, in that order.
+- `path-example` notes identify likely hypothetical guides and helpers or exact file mentions in the first paragraph after a labeled sample tree. A new heading, list, quote or fence ends that paragraph even without a blank line. For a given owner and path, explicit local references take priority over commands, ordinary prose, working-directory hints and examples, in that order.
 - A command scoped to an app or project directory can still produce `stale-path`. Verify the file in the intended project before editing the package.
 
 ## Automation

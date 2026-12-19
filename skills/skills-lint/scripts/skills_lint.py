@@ -236,6 +236,7 @@ QUOTE_MARKER = re.compile(r" {0,3}> ?")
 LIST_ITEM = re.compile(r" {0,3}(?:[-*+]|([0-9]{1,9})[.)])(?: {1,4}(?! )|(?= {5})|$)")
 FOOTNOTE = re.compile(r" {0,3}\[\^[^\]\s]+\]:")
 RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
+SETEXT = re.compile(r" {0,3}(?:=+|-+) *")
 HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
 FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 # A backslash keeps the next character from closing a label or title.
@@ -287,6 +288,11 @@ def container_start(text, paragraph):
         return width, width
 
 
+def paragraph_continues(text, marker, underline):
+    return (bool(text.strip()) and not marker and not underline
+            and not (RULE.match(text) or HEADING.match(text) or literal_end(text)))
+
+
 def link_targets(text):
     """Keep inline syntax within one Markdown block and retain source line numbers."""
     paragraph = []
@@ -318,9 +324,8 @@ def link_targets(text):
         marker = container_start(rest, bool(paragraph) and not left_container)
         if paragraph:
             # Lazy continuations can omit container prefixes until another block starts.
-            underline = not left_container and re.fullmatch(r" {0,3}(?:=+|-+) *", rest)
-            if (rest.strip() and not marker and not underline
-                    and not (RULE.match(rest) or HEADING.match(rest) or literal_end(rest))):
+            underline = not left_container and SETEXT.fullmatch(rest)
+            if paragraph_continues(rest, marker, underline):
                 paragraph.append(rest)
                 continue
             yield from inline_targets("\n".join(paragraph), n - len(paragraph))
@@ -406,9 +411,22 @@ def path_context(text):
 # Bind a labeled sample tree to just its explanatory paragraph.
 EXAMPLE_TREE = re.compile(
     r"(?im)^(?:for example[,:]|example:)[^\n]*\n\s*(\x60{3,}|~{3,})(?:text)?[ \t]*\n"
-    r"([\w.-]+/\n(?:[^\n]+\n)+?)\1[ \t]*\n\s*(.+(?:\n[^\n]+)*)")
+    r"([\w.-]+/\n(?:[^\n]+\n)+?)\1[ \t]*\n(?:[ \t]*\n)*")
+TEXT_LINE = re.compile(r"^.*", re.M)
 TREE_ENTRY = re.compile(r"([ |│├└─\x60+-]+)([\w.-]+/?)\s*$")
 RESOURCE_NOUN = re.compile(r"(?i)\x60 (?:helper|guide)\b")
+
+
+def explanatory_lines(text, start):
+    """Keep source offsets even when expanding tabs to identify Markdown blocks."""
+    for line in TEXT_LINE.finditer(text, start):
+        body = line[0].expandtabs(4)
+        first = line.start() == start
+        if first and (body.startswith("    ") or REFERENCE.fullmatch(body)):
+            break
+        if not paragraph_continues(body, container_start(body, not first), SETEXT.fullmatch(body)):
+            break
+        yield line
 
 
 def example_paths(text):
@@ -427,9 +445,10 @@ def example_paths(text):
             else:
                 files.add("".join(part for _, part in stack) + name)
         else:
-            for ref in re.finditer(r"\x60([^\x60\n]+)\x60", match[3]):
-                if ref[1] in files:
-                    examples.add(match.start(3) + ref.start(1))
+            for line in explanatory_lines(text, match.end()):
+                for ref in re.finditer(r"\x60([^\x60]+)\x60", line[0]):
+                    if ref[1] in files:
+                        examples.add(line.start() + ref.start(1))
     return examples
 
 
@@ -688,7 +707,7 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
 
 
 def config_findings(home):
-    """Audit only skill path overrides. Never read the target or expand foreign paths."""
+    """Validate skill selectors and audit path overrides. Never read the target or expand foreign paths."""
     path = Path(home).expanduser().absolute() / "config.toml"
     try:
         info = path.lstat()
@@ -707,12 +726,17 @@ def config_findings(home):
         raise ValueError(f"Expected skills.config tables in {shown(path)}")
     seen = {}
     for index, entry in enumerate(entries, 1):
-        if "path" not in entry:
-            continue
-        raw, enabled = entry["path"], entry.get("enabled")
         label = f"skills.config entry {index}"
+        selectors = entry.keys() & {"path", "name"}
+        if len(selectors) != 1:
+            yield issue("config-invalid", "warning", path, 0, f"{label} needs exactly one of path or name")
+            continue
+        selector, = selectors
+        raw, enabled = entry[selector], entry.get("enabled")
         if not isinstance(raw, str) or not raw.strip() or "\0" in raw or not isinstance(enabled, bool):
-            yield issue("config-invalid", "warning", path, 0, f"{label} needs a path and boolean enabled")
+            yield issue("config-invalid", "warning", path, 0, f"{label} needs a nonempty {selector} and boolean enabled")
+            continue
+        if selector == "name":
             continue
         key = path_key(raw)
         if key in seen:

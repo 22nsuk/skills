@@ -782,6 +782,24 @@ class LintTest(unittest.TestCase):
                    f"Use <skill>/scripts/start.py.\n")
         self.assertEqual([i["line"] for i in self.lint()["issues"]], [11, 13, 20])
 
+    def test_sample_tree_stops_at_markdown_block_boundaries(self):
+        layout = ("For example, a skill can contain:\n~~~text\nother/\n|-- references/\n"
+                  "    |-- guide.md\n~~~\nThis sample illustrates the layout.\n")
+        use = "Read `references/guide.md`.\n"
+        for boundary in ("## Required input\n", "\n## Required input\n", "   # Required\n",
+                         "===\n", "   \n", "- ", "> ", "---\n", "~~~text\n"):
+            with self.subTest(boundary=boundary):
+                before = front("alpha") + layout + boundary
+                self.skill("alpha", before + use)
+                cli = self.call("--root", self.repo, "--fail-on", "warning", "--json")
+                self.assertEqual(cli.returncode, 1, cli.stdout)
+                report = json.loads(cli.stdout)
+                self.assertEqual([(i["code"], i["line"]) for i in report["issues"]],
+                                 [("stale-path", before.count("\n") + 1)])
+                self.assertFalse(report.get("notes"))
+        self.skill("alpha", front("alpha") + layout + use)
+        self.assertEqual([n["code"] for n in self.lint()["notes"]], ["path-example"])
+
     def test_cache_case_note_requires_unique_active_registration(self):
         home = self.p("home", ".codex")
         d = self.plugin("tools", "1", "alpha", front("Alpha"))
@@ -865,6 +883,27 @@ class LintTest(unittest.TestCase):
             self.write(os.path.join(d, path), "")
         r = self.lint("--installed-root", os.path.join(d, "skills"))
         self.assertEqual([i["line"] for i in r["issues"]], [6, 7, 9])
+
+    def test_codex_config_rejects_ignored_selectors_before_path_checks(self):
+        home = self.p("home", ".codex")
+        self.skill("alpha", front("alpha"), os.path.join(home, "skills"))
+        path = json.dumps(os.path.join(home, "skills", "alpha", "SKILL.md"))
+        config = os.path.join(home, "config.toml")
+        mixed = f'[[skills.config]]\npath = {path}\nname = "alpha"\nenabled = false\n'
+        self.write(config, mixed)
+        self.assertEqual(self.codes("--codex-home", home), ["config-invalid"])
+        self.write(config, mixed + f'[[skills.config]]\npath = {path}\nenabled = true\n')
+        cli = self.call("--codex-home", home, "--fail-on", "warning", "--json")
+        self.assertEqual(cli.returncode, 1, cli.stdout)
+        report = json.loads(cli.stdout)
+        self.assertEqual([i["code"] for i in report["issues"]], ["config-invalid"])
+        self.assertIn("entry 1", report["issues"][0]["message"])
+        self.assertFalse(report.get("notes"))
+        self.write(config, '[[skills.config]]\nenabled = false\n'
+                   '[[skills.config]]\nname = "   "\nenabled = false\n'
+                   '[[skills.config]]\nname = "alpha"\nenabled = "false"\n'
+                   '[[skills.config]]\nname = "app:alpha"\nenabled = false\n')
+        self.assertEqual(self.codes("--codex-home", home), ["config-invalid"] * 3)
 
     def test_config_skips_indirect_paths_but_checks_repeated_settings(self):
         home = self.p("home", ".codex")

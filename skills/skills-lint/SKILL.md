@@ -23,7 +23,7 @@ python3 -I -X utf8 "<skill>/scripts/skills_lint.py" --codex-home "<Codex home>"
 
 - Use `--root` for a specific package or repository. It skips nested linked folders and treats duplicate names as errors.
 - Use `--installed-root` for an installation directory containing skills. It follows immediate linked installations and treats duplicate names as warnings. Check that linked destinations are in scope. For this Codex installation, use the parent of this skill's directory. An alternate Codex home can differ from the login home.
-- Repeat `--root` or `--installed-root` for related paths. Use `--codex-home` once per environment for a Codex inventory across user, system and plugin cache folders and to check path overrides in that home’s `config.toml`. With no scope flag the default scan can include other tools and the current project.
+- Repeat `--root` or `--installed-root` for related paths. Use `--codex-home` once per environment for a Codex inventory across user, system and plugin cache folders and to check skill selectors and path overrides in that home’s `config.toml`. With no scope flag the default scan can include other tools and the current project.
 
 ## Check discovery when relevant
 
