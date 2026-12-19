@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
@@ -372,8 +373,20 @@ def broken_links(path):
 HOME = r"(?:~|\$HOME|\$\{HOME\}|/Users/[\w.-]+|/home/[\w.-]+)"
 REST = r"([A-Za-z0-9_./-]*)(?![^\x00-\x7f<{*$])"  # Avoid matching truncated paths.
 SKILL_REF = re.compile(HOME + r"/\.(?:claude|agents|codex|cursor)/skills/([A-Za-z0-9_.-]+)" + r"(?:/" + REST + r")?(?![\w<{*$])")
-OWN_REF = re.compile(r"(?:(?<![\w/.~}>$*\"'-])|(?<![\w/.])\./|(?:<[^>\n]*(?:skill|스킬)[^>\n]*>|\$\{?\w*SKILL\w*\}?)\"?/)"
-                     r"((?:scripts|references|assets)/[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.[A-Za-z0-9]{1,5})(?![\w/*<{$])", re.I)
+SKILL_PREFIX = r'(?:\./|(?:<[^>\n]*(?:skill|스킬)[^>\n]*>|\$\{?\w*SKILL\w*\}?)"?/)'
+OWN_REF = re.compile(
+    r"""(?:(?<![\w/.~}>$*"'-])(?P<quote>["'])?|(?<![\w/.])(?=\./|<|\$))"""
+    rf"(?P<root>{SKILL_PREFIX})?"
+    r"(?P<path>(?:scripts|references|assets)/(?(quote)[\w./ ()-]+|[A-Za-z0-9_./-]*[A-Za-z0-9_-])\.[a-z0-9]{1,5})"
+    r"(?(quote)(?P=quote)|(?![\w/*<{$]))", re.I)
+COMMAND = re.compile(
+    r"(?i)(?<![\w.-])(?:python(?:3(?:\.\d+)?)?|py|node|bash|sh|pwsh|powershell|ruby|run|execute)"
+    r"(?:\.exe)?(?:[ \t]+(?:-X[ \t]+\w+|-[\w.=-]+))*[ \t]+\x60?$"
+    r"|[ \t]--(?:input|config|file)(?:=|[ \t]+)$")
+OUTPUT_ARG = re.compile(r"(?:^|\s)(?:--out(?:put)?|-o)(?:=|[ \t]+)$")
+LABELED_SAMPLE = re.compile(r"(?i)^\s*(?:[-*+]\s+)?(?:\*\*)?examples?:(?!.*[.!?;]\s)")
+SKILL_DIR = re.compile(r"(?i)\x60?[ \t]+from (?:this |the )?skill (?:root|directory)\b")
+APP_DIR = re.compile(r"(?i)\x60?[ \t]+from (?:the )?(?:app|project|working) directory\b")
 ABS_REF = re.compile(r"(?<![\w/.:])/(?:Users|home)/([A-Za-z0-9_.-]+)(/[A-Za-z0-9_./-]*)?")
 
 
@@ -390,52 +403,122 @@ def path_context(text):
     return blank(r"^[ \t]*(\x60{3,}|~{3,})[ \t]*(?:markdown|md)[ \t]*\n.*?^[ \t]*\1[ \t]*$", text)
 
 
-def stale_paths(text, skill_dir, by_folder, repo_mode, plugin):
-    """Check local references against their owner. Report each missing local file once."""
-    seen = set()
-    text = path_context(text)
+# Bind a labeled sample tree to just its explanatory paragraph.
+EXAMPLE_TREE = re.compile(
+    r"(?im)^(?:for example[,:]|example:)[^\n]*\n\s*(\x60{3,}|~{3,})(?:text)?[ \t]*\n"
+    r"([\w.-]+/\n(?:[^\n]+\n)+?)\1[ \t]*\n\s*(.+(?:\n[^\n]+)*)")
+TREE_ENTRY = re.compile(r"([ |│├└─\x60+-]+)([\w.-]+/?)\s*$")
+RESOURCE_NOUN = re.compile(r"(?i)\x60 (?:helper|guide)\b")
+
+
+def example_paths(text):
+    examples = set()
+    for match in EXAMPLE_TREE.finditer(text):
+        files, stack = set(), []
+        for row in match[2].splitlines()[1:]:
+            entry = TREE_ENTRY.fullmatch(row)
+            if not entry:
+                break
+            indent, name = entry.groups()
+            while stack and stack[-1][0] >= len(indent):
+                stack.pop()
+            if name.endswith("/"):
+                stack.append((len(indent), name))
+            else:
+                files.add("".join(part for _, part in stack) + name)
+        else:
+            for ref in re.finditer(r"\x60([^\x60\n]+)\x60", match[3]):
+                if ref[1] in files:
+                    examples.add(match.start(3) + ref.start(1))
+    return examples
+
+
+# A later, stronger reference replaces a tentative location for the same owner and path.
+EXAMPLE, WORKDIR, PROSE, RUN, LOCAL = range(5)
+
+
+def local_paths(text, skill_dir, by_folder, plugin):
     normalized = text.replace("\\", "/")
+    examples = example_paths(text)
     attributed = set()
+    paths = {}
+
+    def record(root, rel, rank, pos):
+        key = (root, rel)
+        if key not in paths or rank > paths[key][0]:
+            paths[key] = rank, pos
+
     if plugin:
         for m in re.finditer(r"(?i)(?<![\w./])(?:\.\./\.\.|<plugin[ -]root>)/"
                              r"((?:scripts|references|assets)/[\w./-]+\.\w+)", normalized):
             rel = m[1].rstrip(".")
-            if ".." in rel.split("/"):
-                continue
-            attributed.add(rel)
-            if (plugin, rel) not in seen and not (plugin / rel).is_file():
-                yield "stale-path", f"Missing plugin file: {rel}", line_of(text, m.start())
-            seen.add((plugin, rel))
+            if ".." not in rel.split("/"):
+                attributed.add(rel)
+                record(plugin, rel, LOCAL, m.start())
+
     for m in OWN_REF.finditer(normalized):
-        rel = m.group(1)
+        rel = m["path"]
         prefix = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
         if re.search(r"\](?:\(|:)[ \t]*<?$", prefix):
             continue
-        bare = m.start() == m.start(1)
-        if bare and re.match(r"(?i)^\s*(?:[-*+]\s+)?(?:\*\*)?examples?:", prefix):
+        if OUTPUT_ARG.search(prefix):
             continue
-        if bare and re.search(r"(?i)\b(?:copy|copying|write|save|export)\b[^\n]*\bto\s*[\x60'\" ]*$", prefix):
+        if m["root"]:
+            record(skill_dir, rel, LOCAL, m.start())
             continue
-        if bare and rel.startswith("assets/") and re.search(r"(?i)\bgenerated (?:directory|folder) contains\b", prefix):
+        command = COMMAND.search(prefix)
+        if m["quote"] and not command and not APP_DIR.match(text, m.end()):
             continue
-        if bare and plugin and (rel in attributed or re.search(r"(?i)\bplugin root\b[^.]*$", prefix)):
-            attributed.add(rel)
-            if (plugin, rel) not in seen and not (plugin / rel).is_file():
-                yield "stale-path", f"Missing plugin file: {rel}", line_of(text, m.start())
-            seen.add((plugin, rel))
-            continue
-        if rel in seen:
-            continue
-        # An explicit /other-skill attribution can qualify a bare reference in prose.
-        owner = re.search(r"(?:^|\s)/([\w.-]+?)(?:의|'s)?[ \t]+\x60?$", prefix)
-        if owner and owner[1] in by_folder and m.start() == m.start(1):
-            if any(os.path.isfile(os.path.join(p, rel)) for p in by_folder[owner[1]]):
+        if not command:
+            if LABELED_SAMPLE.match(prefix):
                 continue
-        if rel.startswith("assets/") and not os.path.isdir(os.path.join(skill_dir, "assets")) and m.start() == m.start(1):
-            continue  # A bare assets path may describe generated output.
-        seen.add(rel)
-        if not os.path.isfile(os.path.join(skill_dir, rel)):
-            yield "stale-path", f"Missing local file: {rel}", line_of(text, m.start())
+            if re.search(r"(?i)\b(?:copy|copying|write|save|export)\b[^\n]*\bto\s*[\x60'\" ]*$", prefix):
+                continue
+            if rel.startswith("assets/") and re.search(r"(?i)\bgenerated (?:directory|folder) contains\b", prefix):
+                continue
+        if plugin and (re.search(r"(?i)\bskill (?:root|directory)\b[^.]*$", prefix)
+                       or SKILL_DIR.match(text, m.end())):
+            record(skill_dir, rel, LOCAL, m.start())
+            continue
+        if plugin and (rel in attributed or re.search(r"(?i)\bplugin root\b[^.]*$", prefix)):
+            attributed.add(rel)
+            record(plugin, rel, PROSE, m.start())
+            continue
+        owner = re.search(r"(?:^|\s)/([\w.-]+?)(?:의|'s)?[ \t]+\x60?$", prefix)
+        if owner and any(os.path.isfile(os.path.join(p, rel)) for p in by_folder.get(owner[1], [])):
+            continue
+        if rel.startswith("assets/") and not os.path.isdir(os.path.join(skill_dir, "assets")):
+            # Bare asset commands can use shared plugin assets. Explicit local paths never do.
+            if not command or (plugin and (plugin / rel).is_file()):
+                continue
+        if APP_DIR.match(text, m.end()):
+            rank = WORKDIR
+        elif command:
+            rank = RUN
+        elif m.start() in examples or (
+                re.search(r"(?i)\bmay (?:justify|need) an? \x60$", prefix)
+                and RESOURCE_NOUN.match(text, m.end())):
+            rank = EXAMPLE
+        else:
+            rank = PROSE
+        record(skill_dir, rel, rank, m.start())
+
+    for (root, rel), (rank, pos) in paths.items():
+        if os.path.isfile(os.path.join(root, rel)):
+            continue
+        line = line_of(text, pos)
+        if rank == EXAMPLE:
+            yield "path-example", f"Illustrative resource: {rel}", line
+        elif rank == WORKDIR:
+            yield "stale-path", f"Check the app directory or project working directory for: {rel}", line
+        else:
+            owner = "plugin" if root == plugin else "local"
+            yield "stale-path", f"Missing {owner} file: {rel}", line
+
+
+def stale_paths(text, skill_dir, by_folder, repo_mode, plugin):
+    text = path_context(text)
+    yield from local_paths(text, skill_dir, by_folder, plugin)
     covered = []
     for m in SKILL_REF.finditer(text):
         name, rest = m.group(1).rstrip("."), (m.group(2) or "").rstrip(".")
@@ -586,7 +669,7 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
         rec["desc_chars"] = len(desc) + len(values.get("when_to_use", ""))
         rec["triggers"] = triggers(desc)
     for code, message, line in stale_paths(text, skill_dir, by_folder, repo_mode, plugin):
-        add(code, "warning", line, message)
+        add(code, "info" if code == "path-example" else "warning", line, message)
 
     def scan_error(error):
         raise error
@@ -602,6 +685,74 @@ def check(skill_dir, locations, by_folder, repo_mode, allow_names, source=None):
                 for target, line in broken_links(os.path.join(base, f)):
                     add("broken-link", "error", line, f"Missing link target: {target}", os.path.join(base, f))
     return rec, issues
+
+
+def config_findings(home):
+    """Audit only skill path overrides. Never read the target or expand foreign paths."""
+    path = Path(home).expanduser().absolute() / "config.toml"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if is_link(info):
+        yield issue("config-skipped", "info", path, 0, "Linked config was not inspected")
+        return
+    try:
+        config = tomllib.loads(read(path))
+    except tomllib.TOMLDecodeError:
+        raise ValueError(f"Invalid TOML in {shown(path)}") from None
+    section = config.get("skills", {})
+    entries = section.get("config", []) if isinstance(section, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ValueError(f"Expected skills.config tables in {shown(path)}")
+    seen = {}
+    for index, entry in enumerate(entries, 1):
+        if "path" not in entry:
+            continue
+        raw, enabled = entry["path"], entry.get("enabled")
+        label = f"skills.config entry {index}"
+        if not isinstance(raw, str) or not raw.strip() or "\0" in raw or not isinstance(enabled, bool):
+            yield issue("config-invalid", "warning", path, 0, f"{label} needs a path and boolean enabled")
+            continue
+        key = path_key(raw)
+        if key in seen:
+            first, previous = seen[key]
+            if enabled == previous:
+                yield issue("config-duplicate", "info", path, 0, f"{label} repeats entry {first}")
+            else:
+                yield issue("config-conflict", "warning", path, 0, f"{label} conflicts with entry {first}")
+            continue
+        seen[key] = index, enabled
+        target = Path(raw)
+        level = "warning" if enabled else "info"
+        if raw.startswith(("//", "\\\\")) or not target.is_absolute():
+            foreign = (raw.startswith("/") and not raw.startswith("//") if os.name == "nt"
+                       else bool(re.match(r"^[a-zA-Z]:[\\/]", raw)))
+            if foreign:
+                yield issue("config-foreign", level, path, 0, f"{label} uses a foreign absolute path")
+            else:
+                yield issue("config-skipped", "info", path, 0, f"{label} uses a relative or network path")
+            continue
+        if not target.is_file():
+            yield issue("config-missing", level, path, 0, f"{label} has no file at {shown(raw)}")
+
+
+def annotate_registration(rec, findings, enabled):
+    """Keep cache convention warnings unless the loader confirms a case-only difference."""
+    for finding in findings:
+        finding["registration"] = rec["registration"]
+    name, folder, registered = rec["name"], rec["folder"], rec["registered_name"]
+    if (rec["source"] != "cache" or rec["registration"] != "enabled"
+            or len(rec["locations"]) != 1 or enabled[registered] != 1
+            or registered != f"{rec['plugin']}:{name}" or not name.isascii()
+            or name == folder or name.lower() != folder
+            or len(folder) > NAME_LIMIT or not NAME_RE.fullmatch(folder)):
+        return
+    findings[:] = [i for i in findings if i["code"] != "name-format"]
+    for finding in findings:
+        if finding["code"] == "name-folder":
+            finding.update(code="name-case", level="info",
+                           message=f"Registered {registered} uses {name} in folder {folder}")
 
 
 def registration_summary(snapshot, skills, places, issues):
@@ -628,7 +779,7 @@ def registration_summary(snapshot, skills, places, issues):
     return dict(cwd=cwd, counts=counts, unmatched_rows=len(rows) - counts["enabled"] - counts["disabled"])
 
 
-def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapshot=None):
+def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapshot=None, codex_home=None):
     issues, places, per_root = [], {}, []
     for root in roots:
         found, dangling = (find_in_repo(root), []) if repo_mode else find_installed(root)
@@ -642,6 +793,10 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
             places.setdefault(real, []).append(p)
             reals.add(real)
         per_root.append((root, reals))
+    if codex_home:
+        if not places and not issues:
+            raise ValueError("No skill folders found")
+        issues.extend(config_findings(codex_home))
     by_folder = {}
     for p in (p for locs in places.values() for p in locs):
         by_folder.setdefault(os.path.basename(p), []).append(p)
@@ -651,13 +806,9 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
         rec, found = check(locs[0], locs, by_folder, repo_mode, allow_names, source)
         skills[real] = rec
         package_issues[real] = found
-        issues += found
 
     registration = registration_summary(snapshot, skills, places, issues)
-    if snapshot:
-        for real, findings in package_issues.items():
-            for finding in findings:
-                finding["registration"] = skills[real]["registration"]
+    enabled = Counter(row["name"] for row in snapshot[1].values() if row["enabled"]) if snapshot else None
     by_name, by_phrase, cached = {}, {}, {}
     for real, s in skills.items():
         if s.get("source") == "cache":
@@ -669,6 +820,7 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
         else:
             by_name.setdefault((None, s["name"]), []).append(real)
         if snapshot:
+            annotate_registration(s, package_issues[real], enabled)
             if s["registration"] != "enabled" or s["allow_implicit_invocation"] is False:
                 continue
             trigger_name = s["registered_name"]
@@ -678,6 +830,8 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
             trigger_name = s["name"]
         for phrase in s["triggers"]:
             by_phrase.setdefault(phrase, {})[trigger_name] = real
+    for findings in package_issues.values():
+        issues.extend(findings)
     for (_, name), group in by_name.items():
         if len(group) > 1:
             same = len({read(os.path.join(real, "SKILL.md")) for real in group}) == 1
@@ -691,6 +845,8 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
                             f"Shared quoted phrase '{o['phrase']}': {', '.join(o['skills'])}"))
 
     issues.sort(key=lambda i: (i["level"] != "error", i["file"], i["line"], i["code"]))
+    notes = [i for i in issues if i["level"] == "info"]
+    issues = [i for i in issues if i["level"] != "info"]
     on = [s for s in skills.values() if s["invocable"]]
     result = dict(
         schema=1, mode="root" if repo_mode else "installed", skills=len(skills), invocable=len(on),
@@ -703,7 +859,9 @@ def lint(roots, repo_mode, allow_names, require_each=False, scopes=None, snapsho
         counts={lv: sum(i["level"] == lv for i in issues) for lv in ("error", "warning")},
         issues=issues,
         items=sorted(({k: v for k, v in s.items() if k != "triggers"} for s in skills.values()), key=lambda s: (s["name"], s["path"])))
-    if scopes:
+    if notes:
+        result["notes"] = notes
+    if scopes is not None:
         versions = [dict(plugin=p, name=n, paths=paths) for (p, n), paths in sorted(cached.items())
                     if len({Path(x).parents[1] for x in paths}) > 1]
         result.update(mode="codex", registration=registration, cache_versions=versions,
@@ -728,8 +886,8 @@ def report(r):
     out.append("  Longest: " + (", ".join(f"{x['name']} ({x['desc_chars']:,})" for x in r["longest"]) or "none"))
     if r["scripts_without_tests"]:
         out.append("[Scripts without detected test layout] " + ", ".join(r["scripts_without_tests"]))
-    for level, title in (("error", "Errors"), ("warning", "Warnings")):
-        rows = [i for i in r["issues"] if i["level"] == level]
+    for level, title in (("error", "Errors"), ("warning", "Warnings"), ("info", "Notes")):
+        rows = r.get("notes", []) if level == "info" else [i for i in r["issues"] if i["level"] == level]
         if rows:
             out += ["", f"[{title} {len(rows)}]"]
             for i in rows:
@@ -769,7 +927,7 @@ def main(argv):
         scopes = codex_roots(a.codex_home) if a.codex_home else None
         snapshot = load_snapshot(a.codex_list) if a.codex_list else None
         result = lint(scopes if scopes is not None else roots, bool(a.root), set(a.allow_name),
-                      require_each=bool(explicit), scopes=scopes, snapshot=snapshot)
+                      require_each=bool(explicit), scopes=scopes, snapshot=snapshot, codex_home=a.codex_home)
     except (OSError, ValueError) as exc:
         print(f"Scan incomplete: {exc}", file=sys.stderr)
         return 2
