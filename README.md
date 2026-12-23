@@ -21,8 +21,11 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 | --- | --- | --- |
 | [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.7.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
+| [prompt-enhancer](mods/prompt-enhancer/) | 대충 쓴 초안을 CLAUDE.md, 설치된 스킬, 지금까지의 대화를 참고해 구체적인 프롬프트로 다시 써서 입력창에 넣습니다. `/enhance <초안>`이나 입력창 위 버튼으로 실행하며, 다듬을 때마다 모델을 호출합니다. robinade가 만든 한국어판의 사본입니다. | 0.2.0-ko.4 |
 
 `mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.7.0까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`와 Codex CLI 플러그인은 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 포크에서 원본에 보낸 PR은 원본 저장소의 [author:22nsuk PR 목록](https://github.com/karanb192/cache-tax/pulls?q=is%3Apr+author%3A22nsuk)에서 볼 수 있습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
+
+`mods/prompt-enhancer/`는 [robinade/claude-mods-ko](https://github.com/robinade/claude-mods-ko)(MIT)의 `prompt-enhancer/` 폴더를 커밋 `9ec0f2d`에서 옮긴 사본입니다. 서브모듈은 저장소 전체만 연결할 수 있는데 원본은 여러 모드를 한 저장소에 담고 있어서 폴더만 복사했습니다. 원본의 업데이트는 자동으로 들어오지 않습니다.
 
 ## 설치
 
@@ -60,7 +63,7 @@ Copy-Item -Recurse skills\skills\pr-risk-gate "$HOME\.claude\skills\"
 
 ### 모드
 
-모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다. 설치 경로는 모드마다 다릅니다. 아래 두 경로는 실제로 설치해 쓰면서 확인한 것입니다.
+모드는 스킬 위치에 복사하지 않고, 위 `skills` 플러그인에도 들어 있지 않습니다. 설치 경로는 모드마다 다릅니다. 아래 경로는 실제로 설치해 쓰면서 확인한 것입니다.
 
 **cache-tax (포크): 내 폴더 마켓플레이스.** cache-tax README의 "Install" 명령은 원본 배포본(`cache-tax@claude-code-mods`)을 설치합니다. 포크는 PC의 폴더 하나를 마켓플레이스로 등록해서 설치합니다. 폴더를 만들고 그 안의 `.claude-plugin/marketplace.json`에 포크를 `github` 소스로 적은 항목 하나를 둡니다. 마켓플레이스 이름은 정하기 나름이고, 아래는 `22nsuk-mods`로 쓴 예입니다.
 
@@ -94,6 +97,13 @@ claude plugin update cache-tax@22nsuk-mods
 이렇게 설치한 사본은 포크의 기본 브랜치를 따릅니다. 이 저장소의 서브모듈이 가리키는 커밋과는 따로 움직이므로, 설치본의 버전은 `claude plugin list`나 포크의 `plugin.json`으로 확인합니다. 플러그인의 `version`이 그대로면 Claude Code는 새 커밋이 있어도 설치된 사본을 바꾸지 않습니다([버전과 업데이트](https://code.claude.com/docs/en/plugins/loading#versions-and-updates)). 그래서 포크는 동작이 바뀌는 변경마다 버전을 올립니다.
 
 **manual-handoff: ZIP 업로드.** `mods/manual-handoff/`에서 `python tools/package.py build ../manual-handoff-v<버전>.zip`으로 ZIP을 만들고, Claude의 사용자 지정 메뉴에 있는 플러그인 업로드(가져오기)에서 그 ZIP 파일을 그대로 선택합니다. 가져온 뒤 Code 세션에서 `/handoff help`가 실행되는지 봅니다. 자세한 절차와 주의할 점은 [manual-handoff README](mods/manual-handoff/README.md)에 있습니다.
+
+**prompt-enhancer: 원본 마켓플레이스.** 아래 명령은 이 저장소의 사본이 아니라 원본 저장소의 최신 버전을 설치합니다. 사본을 쓰려면 아래의 `--plugin-dir`로 불러옵니다.
+
+```text
+claude plugin marketplace add https://github.com/robinade/claude-mods-ko.git
+claude plugin install prompt-enhancer@claude-mods-ko
+```
 
 그 밖에:
 
@@ -132,7 +142,7 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 
 ## 모드를 더할 때
 
-1. 이 저장소에서 만드는 모드는 `mods/<이름>/`에 플러그인 루트를 둡니다. 다른 저장소(포크 포함)에서 개발하는 모드는 복사하지 않고 서브모듈로 연결합니다: `git submodule add -b main <저장소 URL> mods/<이름>`
+1. 이 저장소에서 만드는 모드는 `mods/<이름>/`에 플러그인 루트를 둡니다. 다른 저장소(포크 포함)에서 개발하는 모드는 복사하지 않고 서브모듈로 연결합니다: `git submodule add -b main <저장소 URL> mods/<이름>`. 모드가 그 저장소의 하위 폴더라서 서브모듈로 연결할 수 없으면 폴더를 복사하고, 원본 주소·커밋·LICENSE를 함께 남깁니다(예: prompt-enhancer).
 2. `.claude-plugin/plugin.json`의 `name`을 폴더 이름과 같게 합니다.
 3. 위 "모드" 표에 한 줄을 더하고, 표나 본문에 `mods/<이름>/` 경로를 적습니다.
 4. `python scripts/check-skills.py`를 실행합니다. 매니페스트의 이름·버전·설명과 `hooks/hooks.json`이 가리키는 모듈 파일을 확인합니다. 모드에 `package.json`의 `test`·`test:mutations` 스크립트나 `tools/test_*.py`가 있으면 그것도 실행하며(스크립트는 npm으로 돌리므로 Node.js가 필요합니다), CI도 같은 명령을 Ubuntu와 Windows에서 돌립니다. `claude` CLI가 필요한 검사는 실행하지 않으니 그 README의 검사 명령을 따로 돌립니다.
@@ -154,4 +164,4 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 
 ## 라이선스
 
-pr-risk-gate에는 아직 별도 배포 라이선스를 지정하지 않았습니다. skills-lint와 모드는 각 폴더의 LICENSE를 따릅니다(skills-lint, cache-tax, manual-handoff 모두 MIT).
+pr-risk-gate에는 아직 별도 배포 라이선스를 지정하지 않았습니다. skills-lint와 모드는 각 폴더의 LICENSE를 따릅니다(skills-lint, cache-tax, manual-handoff, prompt-enhancer 모두 MIT).
