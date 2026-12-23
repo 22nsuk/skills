@@ -634,3 +634,39 @@ test('a rewrite the box would not take stays behind its button until it lands', 
   expect(await ui.find({ key: 'use' })).toBeUndefined()
   await ui.unmount()
 })
+
+test('a new request that fails, before or after the model call, keeps the held rewrite', async ($, on) => {
+  const w = wired(on, '', () => REPLY)
+  const ui = await $.ui.mount(BAND)
+  w.box = '다음에 할 일'
+  await $.command.run({ command: 'enhance', args: '로그인 고쳐줘' } as never)
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+
+  // Nothing to rewrite, then only a collapsed paste: no model call is made.
+  for (const [draft, why] of [['', /초안을 입력/], ['[Pasted text #1 +45 lines]', /접혀 있어/]] as const) {
+    w.box = draft
+    await ui.press({ key: 'enhance' })
+    expect(await ui.find({ type: 'Text', text: why })).toBeDefined()
+    expect(await ui.find({ key: 'use' })).toBeDefined()
+  }
+  expect(w.asks).toHaveLength(1)
+
+  // The model call itself fails.
+  w.during = async () => {
+    throw new Error('overloaded')
+  }
+  w.box = '새 초안'
+  await ui.press({ key: 'enhance' })
+  expect(await ui.find({ type: 'Text', text: /다듬기 실패/ })).toBeDefined()
+  expect((await ui.find({ key: 'changes' }))?.children).toHaveLength(3)
+
+  await ui.press({ key: 'use' })
+  expect(w.box).toBe('Fix the login bug in src/auth.ts')
+  expect(await ui.find({ key: 'use' })).toBeUndefined()
+
+  // With nothing held, the same failure is a plain error.
+  await ui.press({ key: 'enhance' })
+  expect(await ui.find({ type: 'Text', text: /다듬기 실패/ })).toBeDefined()
+  expect(await ui.find({ key: 'use' })).toBeUndefined()
+  await ui.unmount()
+})

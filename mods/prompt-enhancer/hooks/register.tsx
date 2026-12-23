@@ -59,8 +59,10 @@ const HELD_HINT = '다듬는 동안 입력이 바뀌어서 덮어쓰지 않고 �
 // out while the model was working.
 let sends = 0
 
+// Says why nothing came of a request. A rewrite held from an earlier one keeps its button.
 async function fail($: EngineInterface, why: string) {
-  await update($, phase, () => 'error')
+  const kept = await read($, held)
+  await update($, phase, () => (kept ? 'held' : 'error'))
   await update($, note, () => why)
   $.ui.toast(why)
 }
@@ -92,8 +94,6 @@ async function rewrite($: EngineInterface, draft: string, before: string) {
   const sentBefore = sends
   await update($, phase, () => 'enhancing')
   await update($, note, () => '')
-  await update($, held, () => '')
-  await update($, changes, () => [])
 
   const card = await modelCard($)
   const taste = tasteHint(await loadTaste($))
@@ -280,7 +280,11 @@ export const register: Register = on => {
       argumentHint: '<초안>',
     })
     // A reload cuts a running rewrite but keeps $.state: don't stay on "다듬는 중…".
-    await update($, phase, p => (p === 'enhancing' ? 'idle' : p))
+    if ((await read($, phase)) === 'enhancing') {
+      const kept = await read($, held)
+      await update($, note, () => (kept ? HELD_HINT : ''))
+      await update($, phase, () => (kept ? 'held' : 'idle'))
+    }
     return next(e)
   })
 
