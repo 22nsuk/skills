@@ -21,11 +21,11 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 | --- | --- | --- |
 | [cache-tax](https://github.com/22nsuk/cache-tax) | 쉬는 동안 1시간 프롬프트 캐시를 따뜻하게 유지하고, 캐시가 식은 상태로 보내기 전에 예상 재작성 비용을 보여 주며 묻습니다. 워밍은 모델 요청이라 토큰이 듭니다. 원본에 smart 자동 워밍을 더한 포크입니다. | 2.7.2 |
 | [manual-handoff](mods/manual-handoff/) | 수동 `/handoff`로 새 대화용 인계 자료를 만듭니다. 압축·초기화·자동 전송·모델 전환은 하지 않습니다. | 0.1.3 |
-| [prompt-enhancer](mods/prompt-enhancer/) | 대충 쓴 초안을 CLAUDE.md, 설치된 스킬, 지금까지의 대화를 참고해 구체적인 프롬프트로 다시 써서 입력창에 넣습니다. `/enhance <초안>`이나 입력창 위 버튼으로 실행하며, 다듬을 때마다 모델을 호출합니다. robinade가 만든 한국어판의 사본입니다. | 0.2.0-ko.4 |
+| [prompt-enhancer](mods/prompt-enhancer/) | 대충 쓴 초안을 CLAUDE.md, 설치된 스킬, 지금까지의 대화를 참고해 구체적인 프롬프트로 다시 써서 입력창에 넣습니다. `/enhance <초안>`이나 입력창 위 버튼으로 실행하며, 다듬을 때마다 모델을 호출합니다. robinade가 만든 한국어판을 고친 사본이며 Opus 5.6 카드를 더했습니다. | 0.2.0-ko.4.1 |
 
 `mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.7.0까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`와 Codex CLI 플러그인은 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 포크에서 원본에 보낸 PR은 원본 저장소의 [author:22nsuk PR 목록](https://github.com/karanb192/cache-tax/pulls?q=is%3Apr+author%3A22nsuk)에서 볼 수 있습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
-`mods/prompt-enhancer/`는 [robinade/claude-mods-ko](https://github.com/robinade/claude-mods-ko)(MIT)의 `prompt-enhancer/` 폴더를 커밋 `9ec0f2d`에서 옮긴 사본입니다. 서브모듈은 저장소 전체만 연결할 수 있는데 원본은 여러 모드를 한 저장소에 담고 있어서 폴더만 복사했습니다. 원본의 업데이트는 자동으로 들어오지 않습니다.
+`mods/prompt-enhancer/`는 [robinade/claude-mods-ko](https://github.com/robinade/claude-mods-ko)(MIT)의 `prompt-enhancer/` 폴더를 커밋 `9ec0f2d`에서 옮겨 이 저장소에서 고친 사본입니다. 바꾼 것은 [모드 README의 "원본과 다른 점"](mods/prompt-enhancer/README.md#원본과-다른-점)에 있습니다. 서브모듈은 저장소 전체만 연결할 수 있는데 원본은 여러 모드를 한 저장소에 담고 있어서 폴더만 복사했습니다. 원본의 업데이트는 자동으로 들어오지 않으므로, 받을 때는 이 수정이 지워지지 않게 변경을 골라 옮깁니다.
 
 ## 설치
 
