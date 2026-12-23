@@ -234,7 +234,8 @@ test('a collapsed paste is not sent to the model; the band says how to enhance i
   expect(calls).toBe(0)
   await ui.unmount()
 
-  // /enhance gets the paste already expanded, so it goes through.
+  // /enhance gets the paste already expanded, so it goes through. Entering it empties the box.
+  box = ''
   const r = await $.command.run({ command: 'enhance', args: 'Build an island adventure' } as never)
   expect(calls).toBe(1)
   expect(r.text).toContain('입력창에 넣었어요')
@@ -419,18 +420,31 @@ test('notes on applied card points come first and survive the three-line cut', a
   }
 })
 
-// One prompt box wired to the band, with what it was asked and what was sent.
+// One prompt box wired to the band, with what the model was asked. A test sets `read`,
+// `during` (while the model works), `refuseFill` or `refuseSend` for what it needs.
 const wired = (on: On, draft: string, reply: () => string) => {
-  const w = { box: draft, asks: [] as string[] }
+  const w = {
+    box: draft,
+    asks: [] as string[],
+    read: () => w.box,
+    during: async () => {},
+    refuseFill: false,
+    refuseSend: false,
+  }
   on('ui.render', EMPTY_BAND)
-  on('prompt.read', () => ({ value: { text: w.box, cursor: w.box.length } }))
+  on('prompt.read', () => {
+    const text = w.read()
+    return { value: { text, cursor: text.length } }
+  })
   on('prompt.fill', (_$, e) => {
+    if (w.refuseFill) return { isFilled: false, refusal: 'dialog', text: w.box }
     w.box = e.text
     return { isFilled: true, text: w.box }
   })
-  on('prompt.submit', (_$, e) => ({ text: e.text }))
-  on('model.fork', (_$, e) => {
+  on('prompt.submit', (_$, e) => (w.refuseSend ? { drop: 'cache is cold' } : { text: e.text }))
+  on('model.fork', async (_$, e) => {
     w.asks.push(e.prompt)
+    await w.during()
     return { value: { isAnswered: true, text: reply(), usage } }
   })
   return w
@@ -445,7 +459,7 @@ test('text typed during a rewrite is kept; the rewrite waits behind a button', a
   const ui = await $.ui.mount(BAND)
   await ui.press({ key: 'enhance' })
   expect(w.box).toBe('로그인 고쳐줘 그리고 로그아웃도')
-  expect(await ui.find({ type: 'Text', text: /덮어쓰지 않았어요/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /덮어쓰지 않고 보관했어요/ })).toBeDefined()
 
   await ui.press({ key: 'use' })
   expect(w.box).toBe('로그인 버그를 src/auth.ts에서 고쳐 주세요. 완료 기준: 테스트 통과.')
@@ -532,4 +546,91 @@ test('before the first reply, the user CLAUDE.md is found on Windows and in CLAU
   }
   expect(systems[0]).toContain('/Users/a/.claude/CLAUDE.md')
   expect(systems[1]).toContain('/cfg/CLAUDE.md')
+})
+
+test('an edit made between the press and the first model call is kept too', async ($, on) => {
+  const w = wired(on, '로그인 고쳐줘', () => 'REWRITE')
+  // The user edits right after the button read the draft.
+  w.read = () => {
+    w.read = () => w.box
+    const text = w.box
+    w.box = '로그인 고쳐줘 그리고 로그아웃도'
+    return text
+  }
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'enhance' })
+  expect(w.asks[0]).toContain('<rough_prompt>\n로그인 고쳐줘\n</rough_prompt>')
+  expect(w.box).toBe('로그인 고쳐줘 그리고 로그아웃도')
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('text typed right after /enhance was entered is kept', async ($, on) => {
+  const w = wired(on, '다음에 할 일', () => 'REWRITE')
+  const r = await $.command.run({ command: 'enhance', args: '로그인 고쳐줘' } as never)
+  expect(w.box).toBe('다음에 할 일')
+  expect(r.text).toContain('보관')
+})
+
+test('a prompt sent during a rewrite holds the result back instead of filling the emptied box', async ($, on) => {
+  const w = wired(on, '로그인 고쳐줘', () => 'REWRITE')
+  w.during = async () => {
+    const text = w.box
+    w.box = ''
+    await $.prompt.submit(enter(text))
+  }
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'enhance' })
+  expect(w.box).toBe('')
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+  await ui.press({ key: 'use' })
+  expect(w.box).toBe('REWRITE')
+  await ui.unmount()
+})
+
+test('a refused send keeps the held rewrite and teaches nothing; an accepted one lets both go', async ($, on) => {
+  mock.store(on, {})
+  on('session.root', () => ({ value: '/proj' }))
+  const w = wired(on, '로그인 고쳐줘', () => KO_REPLY)
+  w.refuseSend = true
+  const ui = await $.ui.mount(BAND)
+
+  // A rewrite in the box: refused, it is still the rewrite waiting to be sent.
+  await ui.press({ key: 'enhance' })
+  const rewrite = w.box
+  await $.prompt.submit(enter(rewrite))
+  expect(await ui.find({ key: 'changes' })).toBeDefined()
+  w.refuseSend = false
+  await $.prompt.submit(enter(rewrite))
+  expect(await ui.find({ key: 'changes' })).toBeUndefined()
+  await ui.press({ key: 'enhance' })
+  expect(w.asks[1]).toContain('최근 다시 쓴 1개 중 사용자는 1개를 그대로 보냈고')
+
+  // A held rewrite: refused, its button stays.
+  await $.command.run({ command: 'enhance', args: '로그인 고쳐줘' } as never)
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+  w.refuseSend = true
+  await $.prompt.submit(enter('다른 일'))
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+  w.refuseSend = false
+  await $.prompt.submit(enter('다른 일'))
+  expect(await ui.find({ key: 'use' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a rewrite the box would not take stays behind its button until it lands', async ($, on) => {
+  const w = wired(on, '로그인 고쳐줘', () => 'REWRITE')
+  w.refuseFill = true
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'enhance' })
+  expect(await ui.find({ type: 'Text', text: /넣지 못했어요/ })).toBeDefined()
+  await ui.press({ key: 'use' })
+  expect(w.box).toBe('로그인 고쳐줘')
+  expect(await ui.find({ key: 'use' })).toBeDefined()
+
+  w.refuseFill = false
+  await ui.press({ key: 'use' })
+  expect(w.box).toBe('REWRITE')
+  expect(await ui.find({ key: 'use' })).toBeUndefined()
+  await ui.unmount()
 })

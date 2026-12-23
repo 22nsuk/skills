@@ -53,7 +53,11 @@ const RULES = `너는 개발자가 Claude Code에 보낼 거친 초안 프롬프
 const COLLAPSED_PASTE = /\[Pasted text #\d+(?: \+\d+ lines?)?\]/
 const PASTE_HINT = '붙여 넣은 긴 글은 접혀 있어 읽을 수 없어요. /enhance 뒤에 붙여 넣거나, 한 번 더 붙여 넣어 펼친 뒤 눌러 주세요'
 
-const HELD_HINT = '다듬는 동안 입력창이 바뀌어서 덮어쓰지 않았어요'
+const HELD_HINT = '다듬는 동안 입력이 바뀌어서 덮어쓰지 않고 보관했어요'
+
+// Prompts the user has sent since this module loaded, so a rewrite can tell that one went
+// out while the model was working.
+let sends = 0
 
 async function fail($: EngineInterface, why: string) {
   await update($, phase, () => 'error')
@@ -61,21 +65,31 @@ async function fail($: EngineInterface, why: string) {
   $.ui.toast(why)
 }
 
-// Rewrites `draft` and puts the result in the prompt box. A call that rejects (a blocked
+// Keeps a finished rewrite behind the band's button until the box takes it.
+async function hold($: EngineInterface, text: string, why: string) {
+  await update($, enhanced, () => '')
+  await update($, held, () => text)
+  await update($, note, () => why)
+  await update($, phase, () => 'held')
+  $.ui.toast(why)
+}
+
+// Rewrites `draft` and puts the result in the prompt box. `before` is what the box held
+// when the draft was taken from it: anything else there later is the user's. A call that rejects (a blocked
 // model, say) ends as an error the band can leave, never as a band stuck on "다듬는 중…".
-async function enhance($: EngineInterface, draft: string) {
+async function enhance($: EngineInterface, draft: string, before: string) {
   try {
-    await rewrite($, draft)
+    await rewrite($, draft, before)
   } catch (err) {
     await fail($, `다듬기 실패: ${clipChars(err instanceof Error ? err.message : String(err), ERROR_CHARS)}`)
   }
 }
 
-async function rewrite($: EngineInterface, draft: string) {
+async function rewrite($: EngineInterface, draft: string, before: string) {
   draft = draft.trim()
   if (!draft) return fail($, '먼저 프롬프트 초안을 입력해 주세요')
   if (COLLAPSED_PASTE.test(draft)) return fail($, PASTE_HINT)
-  const before = await boxText($)
+  const sentBefore = sends
   await update($, phase, () => 'enhancing')
   await update($, note, () => '')
   await update($, held, () => '')
@@ -111,16 +125,10 @@ async function rewrite($: EngineInterface, draft: string) {
   const reply = splitReply(r.text)
   if (!reply.text) return fail($, '다듬기에 실패했어요: 빈 응답')
   await update($, changes, () => reply.notes)
-  // Text typed while the model was working is the user's: keep it, and let them choose.
+  // Text typed since the draft was taken is the user's, and so is a box they emptied by
+  // sending: keep both, and let them choose.
   const now = await boxText($)
-  if (now.trim() && !sameText(now, before)) {
-    await update($, enhanced, () => '')
-    await update($, held, () => reply.text)
-    await update($, note, () => HELD_HINT)
-    await update($, phase, () => 'held')
-    $.ui.toast(HELD_HINT)
-    return
-  }
+  if (sends !== sentBefore || (now.trim() && !sameText(now, before))) return hold($, reply.text, HELD_HINT)
   await place($, reply.text)
 }
 
@@ -133,16 +141,26 @@ async function boxText($: EngineInterface): Promise<string> {
   }
 }
 
-// Puts a finished rewrite in the prompt box, over what is there.
+// Puts a finished rewrite in the prompt box, over what is there. Refused, it is held for
+// another try, unless the session has no box at all.
 async function place($: EngineInterface, text: string) {
-  const filled = await $.prompt.fill({ text, mode: 'replace' })
-  if (!filled.isFilled) {
-    return fail($, `입력창에 넣지 못했어요 (${filled.refusal ?? '이유 모름'})`)
+  let why = '이유 모름'
+  try {
+    const filled = await $.prompt.fill({ text, mode: 'replace' })
+    if (filled.isFilled) {
+      await update($, enhanced, () => text)
+      await update($, held, () => '')
+      await update($, note, () => '')
+      await update($, phase, () => 'ready')
+      return
+    }
+    why = filled.refusal ?? why
+  } catch (err) {
+    why = clipChars(err instanceof Error ? err.message : String(err), ERROR_CHARS)
   }
-  await update($, enhanced, () => text)
-  await update($, held, () => '')
-  await update($, note, () => '')
-  await update($, phase, () => 'ready')
+  const message = `입력창에 넣지 못했어요 (${why})`
+  if (why === 'no_composer') return fail($, message)
+  await hold($, text, message)
 }
 
 // Splits the model's reply into the rewrite and its "what changed" bullets.
@@ -192,15 +210,26 @@ async function loadTaste($: EngineInterface): Promise<TasteRecord[]> {
   }
 }
 
-// Compares what was sent with the last rewrite and remembers the outcome.
-async function recordSend($: EngineInterface, sentText: string) {
-  if ((await read($, phase)) === 'enhancing') return // sent while a rewrite runs: it reports itself
-  const rewrite = await read($, enhanced)
-  await update($, enhanced, () => '')
-  await update($, held, () => '')
-  await update($, note, () => '')
-  await update($, changes, () => [])
-  await update($, phase, () => 'idle')
+// What waited in the band when a prompt was sent.
+type Waiting = { phase: Phase; enhanced: string; held: string }
+async function waiting($: EngineInterface): Promise<Waiting> {
+  return { phase: await read($, phase), enhanced: await read($, enhanced), held: await read($, held) }
+}
+
+// Once a prompt has entered the session: clears the band, compares what was sent with the
+// rewrite that waited, and remembers the outcome.
+async function recordSend($: EngineInterface, sentText: string, was: Waiting) {
+  if (was.phase === 'enhancing') return // sent while a rewrite runs: that one reports itself
+  // Leave alone whatever a newer rewrite put there while the prompt was on its way in.
+  const is = await waiting($)
+  if (is.phase === was.phase && is.enhanced === was.enhanced && is.held === was.held) {
+    await update($, enhanced, () => '')
+    await update($, held, () => '')
+    await update($, note, () => '')
+    await update($, changes, () => [])
+    await update($, phase, () => 'idle')
+  }
+  const rewrite = was.enhanced
   if (!rewrite) return
 
   const sent = sentText.trim()
@@ -255,21 +284,29 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The user's own Enter: learn from how the rewrite was sent. A slash command is not
-  // the rewrite, so it leaves the band as it is.
+  // The user's own Enter: learn from how the rewrite was sent, once it was. A prompt that
+  // another hook refused changes nothing here, so the rewrite stays to be sent again. A
+  // slash command is not the rewrite, so it leaves the band as it is.
   on('prompt.submit', async ($, e, next) => {
     const o = e.origin
-    if ((o.kind === 'composer' || o.kind === 'bridge') && !e.command) {
+    if (!(o.kind === 'composer' || o.kind === 'bridge') || e.command) return next(e)
+    sends++
+    let was: Waiting | undefined
+    try {
+      was = await waiting($)
+    } catch {}
+    const result = await next(e)
+    if (was && result.drop === undefined) {
       try {
-        await recordSend($, e.text)
+        await recordSend($, e.text, was)
       } catch {}
     }
-    return next(e)
+    return result
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'enhance' }, async ($, e) => {
     if (!e.args.trim()) return { text: '다듬을 초안을 함께 적어 주세요. 예: /enhance 로그인 버그 고쳐줘' }
-    await enhance($, e.args)
+    await enhance($, e.args, '') // the box is empty once the command is entered
     const why = await read($, note)
     return { text: why || '다듬은 프롬프트를 입력창에 넣었어요. 확인하고 Enter로 보내세요.' }
   })
@@ -283,7 +320,10 @@ export const register: Register = on => {
     const p = await read($, phase)
     const busy = p === 'enhancing'
 
-    const enhanceDraft = async () => enhance($, (await $.prompt.read()).text)
+    const enhanceDraft = async () => {
+      const draft = (await $.prompt.read()).text
+      await enhance($, draft, draft)
+    }
 
     // Only over a held rewrite: replaces what the user typed, because they asked.
     const useHeld = async () => {
