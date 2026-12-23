@@ -23,13 +23,19 @@
 - **Opus 5.6 카드를 더했어요.** 아래 [모델별 프롬프트 카드](#모델별-프롬프트-카드)에 있어요.
 - **취향 기록을 바로잡았어요.** 다듬은 글을 버리고 보낸 다른 프롬프트, 거부된 전송, 슬래시 명령은 기록하지 않고, 길이 취향은 평균 대신 중앙값으로 정해요.
 - **새 세션의 첫 다듬기에서 사용자 CLAUDE.md를 더 잘 찾아요.** `HOME`이 없는 Windows에서는 `USERPROFILE`을 보고, `CLAUDE_CONFIG_DIR`이 있으면 그 폴더를 봐요.
-- Windows의 `\` 경로 때문에 실패하던 테스트를 고쳤어요. Windows에서 다시 돌려 보지는 않았어요.
+- Windows의 `\` 경로 때문에 실패하던 테스트를 고쳤어요. Windows(Claude Code 2.1.322)에서 38개 모두 통과했어요.
 
 테스트: `claude plugin validate mods/prompt-enhancer`, `claude plugin test mods/prompt-enhancer`. 이 저장소의 CI는 이 모드의 테스트를 돌리지 않아요.
 
 ## 설치
 
-아래 명령은 **원본**을 설치해요. 이 사본을 쓰려면 이 저장소를 받은 폴더에서 `claude --plugin-dir mods/prompt-enhancer`로 실행해요(그 세션에만 적용). 원본도 설치돼 있으면 `/enhance`와 밴드가 겹치니 원본은 꺼 두세요.
+### 이 사본
+
+PC의 폴더 하나를 마켓플레이스로 등록해서 설치해요. `marketplace.json`에 넣을 항목과 명령은 [저장소 README의 설치 안내 중 모드 절](https://github.com/22nsuk/skills/blob/main/README.md#모드-1)에 있어요. 설치하지 않고 한 세션만 써 보려면 이 저장소를 받은 폴더에서 `claude --plugin-dir mods/prompt-enhancer`로 실행해요.
+
+원본도 설치돼 있으면 `/enhance`와 밴드가 겹쳐요. 둘 중 하나만 켜 두세요.
+
+### 원본
 
 터미널에서 Claude Code를 열고, 입력창에:
 

@@ -98,12 +98,27 @@ claude plugin update cache-tax@22nsuk-mods
 
 **manual-handoff: ZIP 업로드.** `mods/manual-handoff/`에서 `python tools/package.py build ../manual-handoff-v<버전>.zip`으로 ZIP을 만들고, Claude의 사용자 지정 메뉴에 있는 플러그인 업로드(가져오기)에서 그 ZIP 파일을 그대로 선택합니다. 가져온 뒤 Code 세션에서 `/handoff help`가 실행되는지 봅니다. 자세한 절차와 주의할 점은 [manual-handoff README](mods/manual-handoff/README.md)에 있습니다.
 
-**prompt-enhancer: 원본 마켓플레이스.** 아래 명령은 이 저장소의 사본이 아니라 원본 저장소의 최신 버전을 설치합니다. 사본을 쓰려면 아래의 `--plugin-dir`로 불러옵니다.
+**prompt-enhancer (고친 사본): 내 폴더 마켓플레이스.** cache-tax와 같은 `22nsuk-mods`를 씁니다. 사본은 이 저장소의 하위 폴더에 있으므로 소스를 `git-subdir`로 적습니다. 위 `marketplace.json`의 `plugins` 배열에 아래 항목을 더합니다.
+
+```json
+{
+  "name": "prompt-enhancer",
+  "source": {
+    "source": "git-subdir",
+    "url": "https://github.com/22nsuk/skills.git",
+    "path": "mods/prompt-enhancer"
+  }
+}
+```
+
+마켓플레이스를 이미 등록했다면 새로 읽은 뒤 설치합니다. 처음이라면 첫 줄 대신 위의 `claude plugin marketplace add`로 등록합니다.
 
 ```text
-claude plugin marketplace add https://github.com/robinade/claude-mods-ko.git
-claude plugin install prompt-enhancer@claude-mods-ko
+claude plugin marketplace update 22nsuk-mods
+claude plugin install prompt-enhancer@22nsuk-mods
 ```
+
+원본(`prompt-enhancer@claude-mods-ko`)도 설치돼 있으면 `claude plugin disable prompt-enhancer@claude-mods-ko`로 끕니다. 업데이트 명령은 cache-tax와 같고 플러그인 이름만 `prompt-enhancer@22nsuk-mods`로 바꿉니다. 설치본은 이 저장소의 `main`을 따르고, `version`이 올라간 변경만 받습니다. 원본을 그대로 쓰는 방법은 [prompt-enhancer README](mods/prompt-enhancer/README.md#설치)에 있습니다.
 
 그 밖에:
 
