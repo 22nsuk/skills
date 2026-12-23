@@ -4,20 +4,24 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Phase, TasteRecord } from '../types'
 import { cardFits, guideFirst } from './card'
 import { whyNoReply } from './modelhint'
+import { isRelated, median } from './taste'
 import { clipChars, fitWidth, sameText, truncateWidth } from './text'
 
 const phase = atom({ plugin: 'prompt-enhancer', key: 'phase' } as const, 'idle' as Phase)
 const note = atom({ plugin: 'prompt-enhancer', key: 'note' } as const, '')
 const enhanced = atom({ plugin: 'prompt-enhancer', key: 'enhanced' } as const, '')
+// A finished rewrite not put in the box because the user typed there meanwhile.
+const held = atom({ plugin: 'prompt-enhancer', key: 'held' } as const, '')
 const changes = atom({ plugin: 'prompt-enhancer', key: 'changes' } as const, [] as string[])
 
 const MARK = '<<<CHANGES>>>'
 const CARDS_DIR = 'cards' // one prompting card per model, under the plugin's folder
 const KEEP = 10 // taste records kept per project
 const CLIP = 300 // characters kept of each side of an edit example
+const ERROR_CHARS = 120 // characters kept of an unexpected error's message
 const NOTE_COLUMNS = 80 // terminal columns a "what changed" note may take (Hangul counts 2)
 // Korean says in about half the characters what English does, so a smaller
-// average edit already means the user is cutting or adding.
+// typical edit already means the user is cutting or adding.
 const TASTE_DELTA = 25
 // Before the first reply there is nothing to fork, so the rewrite is one direct
 // completion. A rewrite runs about as long as its draft (a 5,000-character English
@@ -31,10 +35,13 @@ export const rewriteTokens = (draft: string) =>
   Math.min(MAX_TOKENS, Math.max(MIN_TOKENS, Math.ceil(Array.from(draft).length * 1.5)))
 
 const RULES = `너는 개발자가 Claude Code에 보낼 거친 초안 프롬프트를 명확하고 구체적인 프롬프트로 다시 쓴다. 사용자는 한국어 사용자다.
-- 언어: 초안이 한국어면 결과도 자연스러운 한국어로 쓴다(번역투·직역체 금지). 초안이 다른 언어면 그 언어를 따른다. 파일 경로, 코드, 명령어, 스킬 이름(/skill-name), 고유명사는 원문 그대로 둔다.
+- 언어: 초안이 한국어면 결과도 자연스러운 한국어로 쓴다(번역투·직역체 금지). 초안이 다른 언어면 그 언어를 따른다. 파일 경로, 코드, 명령어, 스킬 이름(/skill-name), 고유명사, 입력 표식([Image #1], @파일경로)은 원문 그대로 둔다.
 - 작성자의 의도를 지킨다. 초안이 암시하지 않은 요구사항은 지어내지 않는다.
-- 프로젝트 맥락에서 맞는 구체적인 파일, 명령, 스킬(/skill-name 형태), 규칙을 짚는다.
-- 목표, 범위, 제약, '완료'의 기준을 적는다. 짧아도 된다. 군더더기는 넣지 않는다.
+- 프로젝트 맥락에서 맞는 구체적인 파일, 명령, 스킬(/skill-name 형태)을 짚는다.
+- 초안만으로 분명하지 않은 것만 더한다: 볼 곳, 범위, '완료'의 기준. 이미 분명하면 더하지 않는다.
+- CLAUDE.md와 AGENTS.md의 규칙, Claude가 원래 하는 일(코드 먼저 읽기, 결과 요약하기)은 되풀이하지 않는다. 받는 Claude가 이미 알고 있다.
+- 초안에 없는 제약("수정하지 마", "의존성 추가 금지" 등)을 새로 정했으면 반드시 메모에 적는다.
+- 길이는 초안의 일 크기에 맞춘다. 한 줄 초안은 보통 2~5줄이면 된다.
 - 작업을 막는 모호함만 Claude에게 묻게 하고, 나머지는 합리적인 가정으로 정해 진행하게 한다. 정한 가정은 밝히게 한다.
 - 초안에 붙여 넣은 자료(문서, 로그, 메일, 웹 글)는 지우거나 줄이지 않는다. 사용자 요청과 나눠 <참고_자료> 블록에 원문 그대로 둔다. <model_guide>가 빼라고 한 자료만 예외다.
 - <model_guide>가 있으면 그 카드의 항목을 초안이 해당할 때만 반영한다.
@@ -46,19 +53,32 @@ const RULES = `너는 개발자가 Claude Code에 보낼 거친 초안 프롬프
 const COLLAPSED_PASTE = /\[Pasted text #\d+(?: \+\d+ lines?)?\]/
 const PASTE_HINT = '붙여 넣은 긴 글은 접혀 있어 읽을 수 없어요. /enhance 뒤에 붙여 넣거나, 한 번 더 붙여 넣어 펼친 뒤 눌러 주세요'
 
+const HELD_HINT = '다듬는 동안 입력창이 바뀌어서 덮어쓰지 않았어요'
+
 async function fail($: EngineInterface, why: string) {
   await update($, phase, () => 'error')
   await update($, note, () => why)
   $.ui.toast(why)
 }
 
-// Rewrites `draft` and puts the result in the prompt box.
+// Rewrites `draft` and puts the result in the prompt box. A call that rejects (a blocked
+// model, say) ends as an error the band can leave, never as a band stuck on "다듬는 중…".
 async function enhance($: EngineInterface, draft: string) {
+  try {
+    await rewrite($, draft)
+  } catch (err) {
+    await fail($, `다듬기 실패: ${clipChars(err instanceof Error ? err.message : String(err), ERROR_CHARS)}`)
+  }
+}
+
+async function rewrite($: EngineInterface, draft: string) {
   draft = draft.trim()
   if (!draft) return fail($, '먼저 프롬프트 초안을 입력해 주세요')
   if (COLLAPSED_PASTE.test(draft)) return fail($, PASTE_HINT)
+  const before = await boxText($)
   await update($, phase, () => 'enhancing')
   await update($, note, () => '')
+  await update($, held, () => '')
   await update($, changes, () => [])
 
   const card = await modelCard($)
@@ -90,12 +110,38 @@ async function enhance($: EngineInterface, draft: string) {
   }
   const reply = splitReply(r.text)
   if (!reply.text) return fail($, '다듬기에 실패했어요: 빈 응답')
-  const filled = await $.prompt.fill({ text: reply.text, mode: 'replace' })
+  await update($, changes, () => reply.notes)
+  // Text typed while the model was working is the user's: keep it, and let them choose.
+  const now = await boxText($)
+  if (now.trim() && !sameText(now, before)) {
+    await update($, enhanced, () => '')
+    await update($, held, () => reply.text)
+    await update($, note, () => HELD_HINT)
+    await update($, phase, () => 'held')
+    $.ui.toast(HELD_HINT)
+    return
+  }
+  await place($, reply.text)
+}
+
+// What the prompt box holds; '' when it can't be read, which holds nothing back.
+async function boxText($: EngineInterface): Promise<string> {
+  try {
+    return (await $.prompt.read()).text
+  } catch {
+    return ''
+  }
+}
+
+// Puts a finished rewrite in the prompt box, over what is there.
+async function place($: EngineInterface, text: string) {
+  const filled = await $.prompt.fill({ text, mode: 'replace' })
   if (!filled.isFilled) {
     return fail($, `입력창에 넣지 못했어요 (${filled.refusal ?? '이유 모름'})`)
   }
-  await update($, enhanced, () => reply.text)
-  await update($, changes, () => reply.notes)
+  await update($, enhanced, () => text)
+  await update($, held, () => '')
+  await update($, note, () => '')
   await update($, phase, () => 'ready')
 }
 
@@ -148,14 +194,19 @@ async function loadTaste($: EngineInterface): Promise<TasteRecord[]> {
 
 // Compares what was sent with the last rewrite and remembers the outcome.
 async function recordSend($: EngineInterface, sentText: string) {
+  if ((await read($, phase)) === 'enhancing') return // sent while a rewrite runs: it reports itself
   const rewrite = await read($, enhanced)
-  if (!rewrite) return
   await update($, enhanced, () => '')
+  await update($, held, () => '')
+  await update($, note, () => '')
   await update($, changes, () => [])
   await update($, phase, () => 'idle')
+  if (!rewrite) return
 
   const sent = sentText.trim()
   const edited = !sameText(sent, rewrite)
+  // The rewrite was dropped for another prompt: that says nothing about how to write.
+  if (edited && !isRelated(sent, rewrite)) return
   const rec: TasteRecord = { edited, delta: Array.from(sent).length - Array.from(rewrite).length }
   if (edited) {
     rec.rewrite = clip(rewrite)
@@ -178,9 +229,9 @@ function tasteHint(recs: TasteRecord[]): string {
     `이 프로젝트에서 최근 다시 쓴 ${recs.length}개 중 사용자는 ${recs.length - edits.length}개를 그대로 보냈고 ${edits.length}개를 고쳐서 보냈다.`,
   ]
   if (edits.length) {
-    const avg = Math.round(edits.reduce((n, r) => n + r.delta, 0) / edits.length)
-    if (avg < -TASTE_DELTA) lines.push(`고칠 때 평균 약 ${-avg}자를 줄였다: 더 짧게 써라.`)
-    else if (avg > TASTE_DELTA) lines.push(`고칠 때 평균 약 ${avg}자를 늘렸다: 더 자세히 써라.`)
+    const mid = Math.round(median(edits.map(r => r.delta)))
+    if (mid < -TASTE_DELTA) lines.push(`고칠 때 보통 약 ${-mid}자를 줄였다: 더 짧게 써라.`)
+    else if (mid > TASTE_DELTA) lines.push(`고칠 때 보통 약 ${mid}자를 늘렸다: 더 자세히 써라.`)
     lines.push('최근 수정 예시(네가 쓴 것, 그다음 사용자가 실제로 보낸 것). 무엇을 빼고, 남기고, 더하는지 파악해라:')
     for (const r of edits.slice(-3)) {
       lines.push(`<rewrite>${r.rewrite ?? ''}</rewrite>\n<sent>${r.sent ?? ''}</sent>`)
@@ -199,14 +250,16 @@ export const register: Register = on => {
       description: '대충 쓴 초안을 구체적인 프롬프트로 다시 써서 입력창에 넣어요',
       argumentHint: '<초안>',
     })
+    // A reload cuts a running rewrite but keeps $.state: don't stay on "다듬는 중…".
+    await update($, phase, p => (p === 'enhancing' ? 'idle' : p))
     return next(e)
   })
 
-  // The user's own Enter, or this band's Send: learn from how the rewrite was sent.
+  // The user's own Enter: learn from how the rewrite was sent. A slash command is not
+  // the rewrite, so it leaves the band as it is.
   on('prompt.submit', async ($, e, next) => {
     const o = e.origin
-    const mine = o.kind === 'composer' || o.kind === 'bridge' || (o.kind === 'plugin' && o.name === 'prompt-enhancer')
-    if (mine) {
+    if ((o.kind === 'composer' || o.kind === 'bridge') && !e.command) {
       try {
         await recordSend($, e.text)
       } catch {}
@@ -232,29 +285,25 @@ export const register: Register = on => {
 
     const enhanceDraft = async () => enhance($, (await $.prompt.read()).text)
 
-    const send = async () => {
-      const text = (await $.prompt.read()).text.trim()
-      if (!text) return
-      await $.prompt.fill({ text: '', mode: 'replace' })
-      await update($, phase, () => 'idle')
-      // Recorded here too: our own submit may not pass back through our prompt.submit hook.
-      await recordSend($, text).catch(() => {})
-      await $.prompt.submit({ text, asUser: true })
+    // Only over a held rewrite: replaces what the user typed, because they asked.
+    const useHeld = async () => {
+      const text = await read($, held)
+      if (text) await place($, text)
     }
 
     const label =
       p === 'enhancing' ? '다듬는 중…' :
-      p === 'ready' ? '다듬었어요 — 확인·수정 후 보내기' :
-      p === 'error' ? await read($, note) :
+      p === 'ready' ? '다듬었어요 — 확인·수정 후 Enter로 보내기' :
+      p === 'error' || p === 'held' ? await read($, note) :
       '프롬프트 다듬기'
-    const notes = p === 'ready' ? await read($, changes) : []
+    const notes = p === 'ready' || p === 'held' ? await read($, changes) : []
 
     const row = (
       <Box>
         <Text dimColor>{label} </Text>
         {busy ? null : <Button key="enhance" label="다듬기 (e)" hotkey="e" onPress={enhanceDraft} />}
-        <Text> </Text>
-        {busy ? null : <Button key="send" label="보내기 (s)" hotkey="s" onPress={send} />}
+        {p === 'held' ? <Text> </Text> : null}
+        {p === 'held' ? <Button key="use" label="다듬은 글로 바꾸기 (r)" hotkey="r" onPress={useHeld} /> : null}
       </Box>
     )
     // One line per note, cut to the band's width in terminal columns (Hangul takes two).
@@ -279,10 +328,12 @@ export const register: Register = on => {
 async function projectContext($: EngineInterface): Promise<string> {
   const parts: string[] = []
 
-  const home = await $.env.get('HOME')
-  if (home) {
+  // Windows sets USERPROFILE; HOME is there only in some shells.
+  const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || (home && `${home}/.claude`)
+  if (config) {
     try {
-      parts.push(`# 사용자 지침\n${await $.fs.read(`${home}/.claude/CLAUDE.md`)}`)
+      parts.push(`# 사용자 지침\n${await $.fs.read(`${config}/CLAUDE.md`)}`)
     } catch {}
   }
   for (const f of await $.fs.ancestors({ names: ['CLAUDE.md', 'AGENTS.md'] })) {
