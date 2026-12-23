@@ -31,7 +31,7 @@
 
 ### 이 사본
 
-PC의 폴더 하나를 마켓플레이스로 등록해서 설치해요. `marketplace.json`에 넣을 항목과 명령은 [저장소 README의 모드 절](../../README.md#모드)에 있어요. 설치하지 않고 한 세션만 써 보려면 이 저장소를 받은 폴더에서 `claude --plugin-dir mods/prompt-enhancer`로 실행해요.
+PC의 폴더 하나를 마켓플레이스로 등록해서 설치해요. `marketplace.json`에 넣을 항목과 명령은 [저장소 README의 설치 안내 중 모드 절](https://github.com/22nsuk/skills/blob/main/README.md#모드-1)에 있어요. 설치하지 않고 한 세션만 써 보려면 이 저장소를 받은 폴더에서 `claude --plugin-dir mods/prompt-enhancer`로 실행해요.
 
 원본도 설치돼 있으면 `/enhance`와 밴드가 겹쳐요. 둘 중 하나만 켜 두세요.
 
