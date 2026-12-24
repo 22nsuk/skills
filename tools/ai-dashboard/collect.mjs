@@ -15,6 +15,8 @@ import { pathToFileURL } from "node:url";
 const MINUTE = 60_000;
 // The longest gap between two records of a running Codex task was 5 minutes on the PC this was built for.
 export const SILENT_AFTER = 10 * MINUTE;
+// A running Mixdog task went more than 6 minutes without a heartbeat there.
+export const MIXDOG_SILENT_AFTER = 20 * MINUTE;
 const TAIL_BYTES = 2 * 1024 * 1024;
 export const MIXDOG_SCHEMA = 22;
 
@@ -27,7 +29,8 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-const TIDY = /(보관|아카이브|archive|worktree|워크트리|지울까요|삭제할까요|정리할까요|닫을까요)/i;
+const TIDY = /(보관|아카이브|archive|worktree|워크트리|(지울|삭제할|정리할|닫을)까요|(지우|삭제하|정리하|닫으)려면|(지워|삭제해|정리해|닫아)도)/i;
+const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
 
 /** The sentence near the end of a reply that asks for an answer, or null. A guess made from wording. */
 export function findAsk(text) {
@@ -47,7 +50,7 @@ export function findAsk(text) {
 }
 
 /** "tidy" for a question that is only about archiving or cleaning up, else "decision". */
-export const askKind = (ask) => (TIDY.test(ask) ? "tidy" : "decision");
+export const askKind = (ask) => (TIDY.test(ask) && !WORK.test(ask) ? "tidy" : "decision");
 
 const asked = (ask) => ({ state: "needs", kind: askKind(ask), ask });
 
@@ -105,34 +108,55 @@ const textOf = (content) =>
         .map((block) => block.text)
         .join("\n");
 
-/** State of one entry of `claude agents --json`, with the records of its transcript's tail. */
-export function claudeState(entry, records) {
-  let reply = null;
-  let lastAt = null;
-  let bridge = null;
+// What a command such as /compact leaves behind. A skill command starts with <command-message> and is real input.
+const COMMAND_RECORD = /^\s*<(command-name|local-command-)/;
+
+/** Whether a user record is something the person wrote, not a tool result, command output, notice or summary. */
+function fromPerson(record) {
+  if (record.isMeta || record.isCompactSummary) return false;
+  const origin = record.turnOrigin?.kind ?? record.turnOrigin;
+  if (typeof origin === "string" && origin !== "human") return false;
+  const text = textOf(record.message?.content);
+  return Boolean(text.trim()) && !COMMAND_RECORD.test(text);
+}
+
+/** The last reply in a transcript that the person has not answered, when it was written, and the session's link id. */
+export function claudeTail(records) {
+  const tail = { reply: null, replyId: null, lastAt: null, bridge: null };
   for (const record of records) {
-    if (record.type === "bridge-session" && record.bridgeSessionId) bridge = record.bridgeSessionId;
+    if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
     if (record.isSidechain || (record.type !== "assistant" && record.type !== "user")) continue;
-    lastAt = time(record.timestamp) ?? lastAt;
+    const text = textOf(record.message?.content);
     if (record.type === "assistant") {
-      const text = textOf(record.message?.content);
-      if (text.trim()) reply = text;
-    } else if (!record.isMeta && textOf(record.message?.content).trim()) {
-      reply = null; // The person wrote after that reply, so its question is answered.
+      if (text.trim()) Object.assign(tail, { reply: text, replyId: record.uuid ?? null });
+    } else if (fromPerson(record)) {
+      Object.assign(tail, { reply: null, replyId: null }); // Its question is answered.
+    } else if (text.trim()) {
+      continue; // A command or notice is not work on the task.
     }
+    tail.lastAt = time(record.timestamp) ?? tail.lastAt;
   }
-  const found = { lastAt, bridge };
+  return tail;
+}
+
+/**
+ * State of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
+ * `summary` is the desktop app's own judgement of a reply; it counts only while it is about the last reply.
+ */
+export function claudeState(entry, { reply, replyId }, summary) {
   // A background session reports `state`, an open one `status`.
-  if (entry.status === "waiting" || entry.state === "blocked") {
-    return { ...found, state: "needs", kind: "decision", ask: findAsk(reply), reason: entry.waitingFor || "waiting" };
+  if (entry?.status === "waiting" || entry?.state === "blocked") {
+    return { state: "needs", kind: "decision", ask: findAsk(reply), reason: entry.waitingFor || "waiting" };
   }
-  if (entry.status === "busy" || entry.state === "working") return { ...found, state: "running" };
-  if (entry.state === "failed") return { ...found, state: "check", reason: "failed" };
-  if (entry.status === "idle" || ["done", "stopped"].includes(entry.state)) {
-    const ask = findAsk(reply);
-    return { ...found, ...(ask ? asked(ask) : { state: "done" }) };
+  if (entry?.status === "busy" || entry?.state === "working") return { state: "running" };
+  if (entry?.state === "failed") return { state: "check", reason: "failed" };
+  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { state: "check", reason: "unknown" };
+  const ask = findAsk(reply);
+  if (replyId && summary?.summarizes_uuid === replyId) {
+    if (summary.status_category === "blocked") return asked(oneLine(summary.needs_action, 160) || ask);
+    if (["completed", "review_ready"].includes(summary.status_category) && !summary.asks_user) return { state: "done" };
   }
-  return { ...found, state: "check", reason: "unknown" };
+  return ask ? asked(ask) : { state: "done" };
 }
 
 function claudeAgents() {
@@ -156,25 +180,59 @@ export function claudeUrl(bridge) {
   return match ? `https://claude.ai/code/session_${match[1]}` : null;
 }
 
-export async function collectClaude({ home, listAgents = claudeAgents }) {
-  const entries = await listAgents();
+const list = (dir) => {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/** What the desktop app keeps about its sessions, by session id. It also knows the ones that are not open. */
+function desktopSessions(root, since) {
+  const sessions = new Map();
+  for (const app of list(root).filter((name) => name.startsWith("claude_"))) {
+    const base = path.join(root, app, "claude-code-sessions");
+    for (const file of list(base).flatMap((one) => list(path.join(base, one)).flatMap((two) =>
+      list(path.join(base, one, two)).filter((name) => /^local_.*\.json$/.test(name)).map((name) => path.join(base, one, two, name))))) {
+      try {
+        if (fs.statSync(file).mtimeMs < since) continue;
+        const session = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (session.cliSessionId) sessions.set(session.cliSessionId, session);
+      } catch {
+        // The app may be writing or removing it. The next reading has it.
+      }
+    }
+  }
+  return sessions;
+}
+
+export async function collectClaude({ home, desktop, since, listAgents = claudeAgents }) {
+  const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
+  const sessions = desktop ? desktopSessions(desktop, since) : new Map();
   const projects = path.join(home, "projects");
-  const folders = fs.existsSync(projects) ? fs.readdirSync(projects) : [];
-  const items = entries.map((entry) => {
-    const id = entry.sessionId ?? entry.id ?? String(entry.pid);
+  const folders = list(projects);
+  const items = [];
+  for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
+    const entry = entries.get(id) ?? null;
+    const session = sessions.get(id);
+    if (!entry && !(session.lastActivityAt >= since)) continue;
+    if (session?.isArchived && !(entry?.status === "busy" || entry?.state === "working")) continue;
     const file = folders.map((folder) => path.join(projects, folder, `${id}.jsonl`)).find((name) => fs.existsSync(name));
-    const { bridge, lastAt, ...state } = claudeState(entry, file ? readTail(file) : []);
-    return {
+    let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
+    if (file && !tail.reply) tail = claudeTail(readTail(file));
+    const cwd = entry?.cwd ?? session?.cwd;
+    items.push({
       id: `claude:${id}`,
       tool: "claude",
-      title: oneLine(entry.name || folderName(entry.cwd) || id),
-      folder: folderName(entry.cwd),
-      lastAt: lastAt ?? time(entry.startedAt),
-      url: claudeUrl(bridge),
-      ...state,
-    };
-  });
-  return { items };
+      title: oneLine(entry?.name || session?.title || folderName(cwd) || id),
+      folder: folderName(cwd),
+      lastAt: tail.lastAt ?? time(session?.lastActivityAt) ?? time(entry?.startedAt),
+      url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
+      ...claudeState(entry, tail, session?.postTurnSummary),
+    });
+  }
+  return { items, ...(desktop && !sessions.size ? { warning: "desktop app session list not found" } : {}) };
 }
 
 // ---- Codex ------------------------------------------------------------------------------------
@@ -238,7 +296,8 @@ export async function collectCodex({ home, now, since }) {
   } finally {
     db.close();
   }
-  const mine = rows.filter((row) => row.thread_source === "user" || (!row.thread_source && ["vscode", "cli"].includes(row.source)));
+  const mine = rows.filter((row) => row.thread_source === "user"
+    || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source)));
   const children = new Map();
   for (const row of rows) {
     const parent = codexParent(row.source);
@@ -247,6 +306,8 @@ export async function collectCodex({ home, now, since }) {
   }
   const items = mine.map((row) => {
     let state = codexTail(row.rollout_path, now);
+    // Old records are compressed or removed. A task that has been still for a day is not running.
+    if (state.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) state = { state: "done", lastAt: null };
     const running = children.get(row.id) ?? 0;
     if (running && state.state !== "needs") state = { state: "running", lastAt: state.lastAt };
     return {
@@ -265,18 +326,45 @@ export async function collectCodex({ home, now, since }) {
 
 // ---- Mixdog -----------------------------------------------------------------------------------
 
+/** The last reply of a Mixdog session. The store has only its first 160 characters; the log has all of it. */
+function mixdogReply(db, home, session) {
+  const rows = db.prepare(`SELECT file_no, frame_offset, frame_len FROM history
+    WHERE session = ? AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 40`).all(session);
+  for (const row of rows) {
+    const fd = fs.openSync(path.join(home, "sessions", session, `log.${String(row.file_no).padStart(6, "0")}`), "r");
+    try {
+      const frame = Buffer.alloc(row.frame_len);
+      const text = frame.toString("utf8", 0, fs.readSync(fd, frame, 0, frame.length, row.frame_offset));
+      const record = JSON.parse(text.slice(text.indexOf("{")));
+      const content = record.role === "assistant" ? textOf(record.body?.inline?.content) : "";
+      if (content.trim()) return content;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return null;
+}
+
 export async function collectMixdog({ home, now, since }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
   const db = await openDb(file);
   let rows, waiting, version;
+  const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && row.row_count > 0;
   try {
     version = db.prepare("PRAGMA user_version").get().user_version;
     rows = db.prepare(`SELECT s.id, s.parent_session_id AS parent, s.source_type, s.visibility, s.cwd, s.title, s.user_name,
-        s.updated_at, s.archived, s.summary,
+        s.updated_at, s.archived, s.summary, s.row_count,
         (SELECT t.phase FROM turns t WHERE t.session = s.id ORDER BY t.started_ordinal DESC LIMIT 1) AS phase
       FROM sessions s WHERE s.deleted = 0 AND s.closed = 0 AND s.updated_at >= ? ORDER BY s.updated_at DESC`).all(since);
     waiting = new Set(db.prepare("SELECT DISTINCT session FROM approvals").all().map((row) => row.session));
+    for (const row of rows.filter((one) => isMine(one) && one.phase === "completed")) {
+      try {
+        row.reply = mixdogReply(db, home, row.id);
+      } catch {
+        // Fall back on the preview below.
+      }
+    }
   } finally {
     db.close();
   }
@@ -288,7 +376,7 @@ export async function collectMixdog({ home, now, since }) {
     }
     // `activity` stands still during a long turn; the heartbeat and updated_at do not.
     row.lastAt = Math.max(time(row.updated_at) ?? 0, time(row.summary.lastHeartbeatAt) ?? 0) || null;
-    row.fresh = row.lastAt !== null && now - row.lastAt <= SILENT_AFTER;
+    row.fresh = row.lastAt !== null && now - row.lastAt <= MIXDOG_SILENT_AFTER;
   }
   const byParent = Map.groupBy(rows.filter((row) => row.parent), (row) => row.parent);
   const below = (id, seen = new Set([id])) =>
@@ -297,7 +385,7 @@ export async function collectMixdog({ home, now, since }) {
       return [row, ...below(row.id, seen)];
     });
   const items = rows
-    .filter((row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived)
+    .filter(isMine)
     .map((row) => {
       const agents = below(row.id);
       const running = agents.filter((agent) => agent.phase === "started" && agent.fresh);
@@ -308,7 +396,7 @@ export async function collectMixdog({ home, now, since }) {
       else if (row.phase === "failed") state = { state: "check", reason: "failed" };
       else if (row.phase === "interrupted") state = { state: "done", reason: "interrupted" };
       else {
-        const ask = findAsk(row.summary.lastMessagePreview);
+        const ask = findAsk(row.reply ?? row.summary.lastMessagePreview);
         if (ask) state = asked(ask);
       }
       return {
@@ -331,7 +419,8 @@ export async function collectMixdog({ home, now, since }) {
 export async function snapshot({ now = Date.now(), days = 7, env = process.env, homedir = os.homedir(), listAgents } = {}) {
   const since = now - days * 24 * 60 * MINUTE;
   const jobs = {
-    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), listAgents }),
+    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, listAgents,
+      desktop: env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Claude-Data") : null }),
     codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since }),
     mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since }),
   };

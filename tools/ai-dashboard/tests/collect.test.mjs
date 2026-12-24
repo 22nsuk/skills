@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  askKind, claudeState, claudeUrl, codexParent, codexState, findAsk, oneLine, readTail, snapshot, toAscii,
+  askKind, claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, oneLine, readTail, snapshot, toAscii,
 } from "../collect.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -44,25 +44,59 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
 test("questions about archiving or cleaning up are kept apart", () => {
   assert.equal(askKind("이 세션을 보관할까요?"), "tidy");
   assert.equal(askKind("Archive this session?"), "tidy");
+  assert.equal(askKind("지우려면 말씀해 주세요."), "tidy");
   assert.equal(askKind("수정 커밋을 푸시할까요?"), "decision");
+  assert.equal(askKind("PR을 병합하고 워크트리를 정리할까요?"), "decision");
+});
+
+test("claudeTail finds the reply the person has not answered", () => {
+  const ask = say("assistant", "푸시할까요?", 3, { uuid: "r1" });
+  const reply = (...records) => claudeTail([ask, ...records]).reply;
+  assert.deepEqual(claudeTail([ask]), { reply: "푸시할까요?", replyId: "r1", lastAt: NOW - 180_000, bridge: null });
+  assert.equal(reply(say("user", "응", 2)), null);
+  assert.equal(reply(say("user", "응", 2, { turnOrigin: { kind: "human" } })), null);
+  assert.equal(reply(say("user", "<command-message>review</command-message>", 2)), null, "a skill command is a new task");
+  // None of these is an answer.
+  const others = [
+    { type: "user", timestamp: ago(1), message: { content: [{ type: "tool_result", content: "ok" }] } },
+    say("user", "<command-name>/keepwarm</command-name>"),
+    say("user", "<local-command-stdout>ok</local-command-stdout>"),
+    say("user", "caveat", 1, { isMeta: true }),
+    say("user", "summary", 1, { isCompactSummary: true, turnOrigin: "human" }),
+    say("user", "done", 1, { turnOrigin: "task_notification" }),
+    say("assistant", "계속할까요?", 1, { isSidechain: true }),
+  ];
+  for (const record of others) assert.equal(reply(record), "푸시할까요?", JSON.stringify(record));
+  assert.equal(claudeTail([ask, others[1]]).lastAt, NOW - 180_000, "a command is not work on the task");
 });
 
 test("claudeState", () => {
   const idle = { status: "idle" };
-  assert.equal(claudeState({ status: "busy" }, [say("assistant", "할까요?")]).state, "running");
-  assert.equal(claudeState(idle, [say("assistant", "끝났습니다.")]).state, "done");
-  assert.deepEqual(claudeState(idle, [say("assistant", "푸시할까요?", 3)]),
-    { lastAt: NOW - 180_000, bridge: null, state: "needs", kind: "decision", ask: "푸시할까요?" });
-  assert.equal(claudeState(idle, [say("assistant", "푸시할까요?", 3), say("user", "응", 2)]).state, "done");
-  // A tool result is a user record without text: it does not answer the question.
-  const toolResult = { type: "user", timestamp: ago(1), message: { content: [{ type: "tool_result", content: "ok" }] } };
-  assert.equal(claudeState(idle, [say("assistant", "푸시할까요?"), toolResult]).state, "needs");
-  assert.equal(claudeState(idle, [say("assistant", "끝."), say("assistant", "계속할까요?", 1, { isSidechain: true })]).state, "done");
-  const waiting = claudeState({ status: "waiting", waitingFor: "permission prompt" }, []);
-  assert.deepEqual([waiting.state, waiting.reason], ["needs", "permission prompt"]);
-  assert.equal(claudeState({ state: "blocked" }, []).state, "needs");
-  assert.equal(claudeState({ state: "failed" }, []).state, "check");
-  assert.equal(claudeState({ status: "something new" }, []).state, "check");
+  const ends = (reply) => ({ reply, replyId: "r1" });
+  assert.equal(claudeState({ status: "busy" }, ends("할까요?")).state, "running");
+  assert.deepEqual(claudeState(idle, ends("푸시할까요?")), { state: "needs", kind: "decision", ask: "푸시할까요?" });
+  for (const entry of [idle, null]) {
+    assert.equal(claudeState(entry, ends("끝났습니다.")).state, "done");
+    assert.equal(claudeState(entry, ends(null)).state, "done");
+  }
+  assert.deepEqual(claudeState({ status: "waiting", waitingFor: "permission prompt" }, ends(null)),
+    { state: "needs", kind: "decision", ask: null, reason: "permission prompt" });
+  assert.equal(claudeState({ state: "blocked" }, ends(null)).state, "needs");
+  assert.equal(claudeState({ state: "failed" }, ends(null)).state, "check");
+  assert.equal(claudeState({ status: "something new" }, ends(null)).state, "check");
+});
+
+test("claudeState trusts the desktop app's summary only while it is about the last reply", () => {
+  const tail = { reply: "승인하시길 권합니다.", replyId: "r2" };
+  const blocked = { summarizes_uuid: "r2", status_category: "blocked", needs_action: "병합 승인" };
+  assert.deepEqual(claudeState(null, tail, blocked), { state: "needs", kind: "decision", ask: "병합 승인" });
+  assert.equal(claudeState(null, tail, { ...blocked, summarizes_uuid: "r1" }).state, "done");
+  assert.equal(claudeState({ status: "busy" }, tail, blocked).state, "running");
+  const completed = { summarizes_uuid: "r2", status_category: "completed" };
+  const question = { reply: "이 세션을 보관할까요?", replyId: "r2" };
+  assert.equal(claudeState(null, question, completed).state, "done");
+  assert.equal(claudeState(null, question, { ...completed, asks_user: true }).kind, "tidy");
+  assert.equal(claudeState(null, question, { ...completed, status_category: "new" }).state, "needs");
 });
 
 test("claudeUrl takes only a session id", () => {
@@ -124,6 +158,9 @@ function codexHome(dir) {
   add("run", "vscode", "user", [event("task_started", 2)]);
   add("parent", "vscode", "user", [event("task_complete", 4)]);
   add("child", spawned("parent"), "subagent", [event("task_started", 1)]);
+  add("follow", "vscode", "mcp_app_follow_up", [event("task_complete", 4)]);
+  add("gone", "vscode", "user", [], { minutes: 60 * 48 });
+  fs.rmSync(path.join(home, "rollout-gone.jsonl"));
   add("exec", "exec", null, [event("task_started", 1)]);
   add("old", "vscode", "user", [event("task_complete", 4)], { minutes: 60 * 24 * 30 });
   add("archived", "vscode", "user", [event("task_complete", 4)], { archived: 1 });
@@ -136,21 +173,38 @@ function mixdogHome(dir, version) {
   const db = new DatabaseSync(path.join(index, "store.sqlite"));
   db.exec(`PRAGMA user_version = ${version};
     CREATE TABLE sessions (id TEXT, parent_session_id TEXT, source_type TEXT, visibility TEXT, cwd TEXT, title TEXT, user_name TEXT,
-      updated_at REAL, activity REAL, archived INTEGER, closed INTEGER, deleted INTEGER, summary TEXT);
+      updated_at REAL, activity REAL, archived INTEGER, closed INTEGER, deleted INTEGER, summary TEXT, row_count INTEGER);
+    CREATE TABLE history (session TEXT, ordinal INTEGER, superseded_rev INTEGER, file_no INTEGER, frame_offset INTEGER, frame_len INTEGER);
     CREATE TABLE turns (session TEXT, started_ordinal INTEGER, phase TEXT);
     CREATE TABLE approvals (session TEXT, aid TEXT)`);
-  const add = (id, phases, { parent = null, minutes = 1, summary = {}, archived = 0 } = {}) => {
-    db.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id, parent, parent ? "cli" : "lead",
-      parent ? "agent-only" : "ordinary", "C:\\work\\Skills", `제목 ${id}`, null, NOW - minutes * 60_000, 1, archived, 0, 0, JSON.stringify(summary));
+  const add = (id, phases, { parent = null, minutes = 1, summary = {}, archived = 0, count = 2, log = null } = {}) => {
+    db.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id, parent, parent ? "cli" : "lead",
+      parent ? "agent-only" : "ordinary", "C:\\work\\Skills", `제목 ${id}`, null, NOW - minutes * 60_000, 1, archived, 0, 0, JSON.stringify(summary), count);
+    if (log) {
+      const file = path.join(dir, ".mixdog", "data", "sessions", id, "log.000000");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      let offset = 0;
+      log.forEach(([role, content], i) => {
+        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, body: { inline: { content } } })}\n`);
+        fs.appendFileSync(file, frame);
+        db.prepare("INSERT INTO history VALUES (?,?,?,?,?,?)").run(id, i, null, 0, offset, frame.length);
+        offset += frame.length;
+      });
+    }
     phases.forEach((phase, i) => db.prepare("INSERT INTO turns VALUES (?,?,?)").run(id, i, phase));
   };
   add("lead", ["completed"]);
   add("agent", ["completed", "started"], { parent: "lead" });
   add("grandchild", ["started"], { parent: "agent" });
   add("stuck", ["started"], { minutes: 30 });
+  add("quiet", ["started"], { minutes: 15 });
+  add("empty", [], { count: 0 });
   add("beating", ["started"], { minutes: 30, summary: { lastHeartbeatAt: NOW - 60_000 } });
   add("failed", ["completed", "failed"]);
   add("asks", ["completed"], { summary: { lastMessagePreview: "어느 쪽으로 할까요?" } });
+  const preview = { lastMessagePreview: "긴 답변의 앞부분" };
+  add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
+  add("answered", ["completed"], { summary: { lastMessagePreview: "할까요?" }, log: [["assistant", "할까요?"], ["user", "응"], ["assistant", "끝."]] });
   add("approve", ["started"]);
   add("filed", ["completed"], { archived: 1 });
   db.prepare("INSERT INTO approvals VALUES ('approve', 'a1')").run();
@@ -173,13 +227,39 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     [["claude", true, undefined], ["codex", true, undefined], ["mixdog", true, undefined]]);
   const claude = result.items.find((item) => item.tool === "claude");
   assert.deepEqual([claude.title, claude.folder, claude.kind, claude.url], ["정리", "skills", "tidy", "https://claude.ai/code/session_01Ab"]);
-  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running" });
+  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", follow: "done", gone: "done" });
   assert.equal(result.items.find((item) => item.id === "codex:parent").children, 1);
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
   assert.deepEqual(states(result, "mixdog"), {
     lead: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", approve: "needs",
+    quiet: "running", asksLate: "needs", answered: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
+});
+
+test("Claude sessions that are not open come from the desktop app's list", async () => {
+  const dir = tempDir();
+  const local = path.join(dir, "Local");
+  const base = path.join(local, "Claude-Data", "claude_x", "claude-code-sessions", "a", "b");
+  const add = (id, extra, reply = "끝났습니다.") => {
+    jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("assistant", reply, 5, { uuid: `${id}-r` })]);
+    fs.mkdirSync(base, { recursive: true });
+    fs.writeFileSync(path.join(base, `local_${id}.json`), JSON.stringify({ cliSessionId: id, title: `제목 ${id}`, cwd: "C:\\work\\Skills",
+      lastActivityAt: NOW - 60_000, isArchived: false, bridgeSessionIds: ["session_01Old", "session_01New"], ...extra }));
+  };
+  add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인" } });
+  add("closed", {}, "진행할까요?");
+  add("filed", { isArchived: true });
+  add("old", { lastActivityAt: NOW - 30 * 24 * 60 * 60_000 });
+  fs.writeFileSync(path.join(base, "local_cut.json"), '{"cliSessionId":');
+  const run = (env) => take({ homedir: dir, env, listAgents: async () => [{ sessionId: "open", name: "열림", status: "idle", startedAt: NOW }] });
+  const result = await run({ LOCALAPPDATA: local });
+  assert.deepEqual(states(result, "claude"), { open: "needs", closed: "needs" });
+  const closed = result.items.find((item) => item.id === "claude:closed");
+  assert.deepEqual([closed.title, closed.folder, closed.url], ["제목 closed", "Skills", "https://claude.ai/code/session_01New"]);
+  const without = await run({ LOCALAPPDATA: dir });
+  assert.deepEqual(states(without, "claude"), { open: "done" });
+  assert.match(without.sources[0].warning, /not found/);
 });
 
 test("an app that cannot be read is reported and the others stay", async () => {
