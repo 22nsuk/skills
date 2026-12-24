@@ -2,7 +2,10 @@
 // Reads what Claude, Codex (the ChatGPT desktop app) and Mixdog keep on this PC and prints one JSON
 // snapshot of the work in them. It only reads: no app file is written and no session is started.
 //
-//   node collect.mjs [--days 7] [--pretty]
+//   node collect.mjs [--days 7] [--prs] [--pretty]
+//
+// --prs adds the pull requests of each task and asks GitHub for their state through `gh`. That takes
+// seconds, so the page does it less often.
 //
 // The output is ASCII (other characters as \uXXXX), so a reader that splits it into chunks cannot
 // break a character. Needs Node 22.13 or newer for node:sqlite.
@@ -96,6 +99,61 @@ const folderName = (cwd) => (cwd ? String(cwd).replace(/[\\/]+$/, "").split(/[\\
 async function openDb(file) {
   const { DatabaseSync } = await import("node:sqlite");
   return new DatabaseSync(file, { readOnly: true, timeout: 1000 });
+}
+
+// ---- pull requests ----------------------------------------------------------------------------
+
+const PULL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g;
+
+/** The pull requests named in some texts, each once. */
+export function pullsIn(...texts) {
+  const found = new Map();
+  for (const [url, owner, repo, number] of texts.join("\n").matchAll(PULL)) {
+    found.set(url.toLowerCase(), { url, owner, repo, number: Number(number), state: null });
+  }
+  return [...found.values()];
+}
+
+function gh(input) {
+  return new Promise((resolve, reject) => {
+    const child = execFile("gh", ["api", "graphql", "--input", "-"],
+      { timeout: 25_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      (error, stdout, stderr) => {
+        // One pull request that cannot be read makes gh fail, but the others are in the output.
+        try {
+          const { data } = JSON.parse(stdout);
+          if (data) return resolve(data);
+        } catch {
+          // Not an answer: report the error below.
+        }
+        reject(new Error(error?.code === "ENOENT" ? "gh is not on PATH" : oneLine(stderr || error?.message || "gh gave no answer", 200)));
+      });
+    child.stdin.on("error", () => {}); // gh ended before it read the query; the callback reports why.
+    child.stdin.end(input);
+  });
+}
+
+const CHECKS = { SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending" };
+
+/** Fills in the state of pull requests from GitHub, in place. Those it cannot read keep what they had. */
+export async function readPulls(pulls, ask = gh) {
+  const byUrl = Map.groupBy(pulls, (pull) => pull.url.toLowerCase());
+  const groups = [...byUrl.values()];
+  for (let start = 0; start < groups.length; start += 100) {
+    const part = groups.slice(start, start + 100);
+    const fields = part.map(([{ owner, repo, number }], i) => `p${i}: repository(owner: "${owner}", name: "${repo}") {
+      pullRequest(number: ${number}) { state isDraft title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }`);
+    const data = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
+    part.forEach((same, i) => {
+      const found = data[`p${i}`]?.pullRequest;
+      if (!found) return;
+      const open = found.state === "OPEN";
+      const checks = CHECKS[found.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
+      const state = { state: open && found.isDraft ? "draft" : found.state.toLowerCase(), title: oneLine(found.title),
+        ...(open && checks ? { checks } : {}), ...(open && found.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
+      for (const pull of same) Object.assign(pull, state);
+    });
+  }
 }
 
 // ---- Claude -----------------------------------------------------------------------------------
@@ -207,7 +265,11 @@ function desktopSessions(root, since) {
   return sessions;
 }
 
-export async function collectClaude({ home, desktop, since, listAgents = claudeAgents }) {
+/** The pull requests a Claude session opened. The app also lists ones the session only looked at. */
+const claudePulls = (session) => (session?.prs ?? []).filter((one) => one.own).flatMap((one) =>
+  pullsIn(one.url).map((pull) => ({ ...pull, state: one.state?.toLowerCase() ?? null }))).reverse();
+
+export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents }) {
   const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
   const sessions = desktop ? desktopSessions(desktop, since) : new Map();
   const projects = path.join(home, "projects");
@@ -232,6 +294,7 @@ export async function collectClaude({ home, desktop, since, listAgents = claudeA
       app: session?.sessionId ? `claude://claude.ai/epitaxy/${session.sessionId}` : null,
       url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
       ...claudeState(entry, tail, session?.postTurnSummary),
+      ...(prs ? { prs: claudePulls(session) } : {}),
     });
   }
   return { items, ...(desktop && !sessions.size ? { warning: "desktop app session list not found" } : {}) };
@@ -287,14 +350,21 @@ function codexTail(file, now) {
   }
 }
 
-export async function collectCodex({ home, now, since }) {
+export async function collectCodex({ home, now, since, prs }) {
   const file = path.join(home, "state_5.sqlite");
   if (!fs.existsSync(file)) throw new Error("state_5.sqlite not found");
   const db = await openDb(file);
   let rows;
+  const pulls = new Map();
   try {
     rows = db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at
       FROM threads WHERE archived = 0 AND updated_at >= ? ORDER BY updated_at DESC`).all(Math.floor(since / 1000));
+    if (prs) {
+      // Its payload may be a pull request, or a finished worktree with the ones opened from it.
+      const attached = db.prepare(`SELECT payload FROM thread_attachments
+        WHERE thread_id = ? AND attachment_type IN ('pull_request', 'archived_worktree') ORDER BY created_at DESC, id`);
+      for (const row of rows) pulls.set(row.id, pullsIn(...attached.all(row.id).map((one) => one.payload)));
+    }
   } finally {
     db.close();
   }
@@ -320,6 +390,7 @@ export async function collectCodex({ home, now, since }) {
       app: `codex://threads/${row.id}`,
       url: null,
       ...(running ? { children: running } : {}),
+      ...(prs ? { prs: pulls.get(row.id) } : {}),
       ...state,
       lastAt: state.lastAt ?? row.updated_at * 1000,
     };
@@ -348,7 +419,38 @@ function mixdogReply(db, home, session) {
   return null;
 }
 
-export async function collectMixdog({ home, now, since }) {
+/** The pull requests a Mixdog session opened: the addresses in what its `gh pr create` commands printed. */
+export function mixdogPulls(lines) {
+  const calls = new Set();
+  const tasks = new Set(); // A long command goes on in the background, and a later `task` call has its output.
+  const printed = [];
+  for (const line of lines) {
+    if (!/pr\W+create/.test(line) && !(tasks.size && line.includes('"toolCalls"')) && !(calls.size && line.includes('"toolCallId"'))) continue;
+    let item;
+    try {
+      item = JSON.parse(line.slice(line.indexOf("{"))).body?.inline;
+    } catch {
+      continue; // Being written.
+    }
+    for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
+      if ((name === "shell" && /pr\W+create/.test(args?.command)) || (name === "task" && tasks.has(args?.task_id))) calls.add(id);
+    }
+    if (!calls.delete(item?.toolCallId)) continue;
+    const text = textOf(item.content);
+    const task = /^task_id:\s*(\S+)/m.exec(text)?.[1];
+    if (task) tasks.add(task);
+    printed.push(text);
+  }
+  return pullsIn(...printed).reverse();
+}
+
+function mixdogLog(home, session) {
+  const dir = path.join(home, "sessions", session);
+  return list(dir).filter((name) => /^log\.\d+$/.test(name)).sort()
+    .flatMap((name) => fs.readFileSync(path.join(dir, name), "utf8").split("\n"));
+}
+
+export async function collectMixdog({ home, now, since, prs }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
   const db = await openDb(file);
@@ -411,6 +513,7 @@ export async function collectMixdog({ home, now, since }) {
         app: `mixdog://session/${row.id}`,
         url: null,
         ...(running.length ? { children: running.length } : {}),
+        ...(prs ? { prs: mixdogPulls(mixdogLog(home, row.id)) } : {}),
         ...state,
       };
     });
@@ -420,13 +523,13 @@ export async function collectMixdog({ home, now, since }) {
 // ---- snapshot ---------------------------------------------------------------------------------
 
 /** One source that fails does not hide the others: its error is reported beside their items. */
-export async function snapshot({ now = Date.now(), days = 7, env = process.env, homedir = os.homedir(), listAgents } = {}) {
+export async function snapshot({ now = Date.now(), days = 7, prs = false, askGitHub, env = process.env, homedir = os.homedir(), listAgents } = {}) {
   const since = now - days * 24 * 60 * MINUTE;
   const jobs = {
-    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, listAgents,
+    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, prs, listAgents,
       desktop: env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Claude-Data") : null }),
-    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since }),
-    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since }),
+    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs }),
+    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs }),
   };
   const items = [];
   const sources = await Promise.all(Object.entries(jobs).map(async ([id, job]) => {
@@ -441,7 +544,10 @@ export async function snapshot({ now = Date.now(), days = 7, env = process.env, 
     }
   }));
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
-  return { version: 1, generatedAt: now, days, sources, items };
+  let prError;
+  const pulls = items.flatMap((item) => item.prs ?? []);
+  if (pulls.length) await readPulls(pulls, askGitHub).catch((error) => { prError = oneLine(error.message, 200); });
+  return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
 }
 
 export const toAscii = (value, indent) =>
@@ -454,5 +560,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
     console.error("--days needs a number above 0");
     process.exit(2);
   }
-  process.stdout.write(`${toAscii(await snapshot({ days }), process.argv.includes("--pretty") ? 2 : undefined)}\n`);
+  process.stdout.write(`${toAscii(await snapshot({ days, prs: process.argv.includes("--prs") }), process.argv.includes("--pretty") ? 2 : undefined)}\n`);
 }

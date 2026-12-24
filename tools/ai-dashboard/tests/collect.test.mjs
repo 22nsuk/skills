@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  askKind, claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, oneLine, readTail, snapshot, toAscii,
+  askKind, claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, mixdogPulls, oneLine, pullsIn, readPulls, readTail, snapshot, toAscii,
 } from "../collect.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -142,12 +142,63 @@ test("oneLine and toAscii keep whole characters", () => {
   assert.deepEqual(JSON.parse(text), { a: "작업 😀" });
 });
 
+const url = (number, repo = "shop") => `https://github.com/me/${repo}/pull/${number}`;
+
+test("pullsIn takes each GitHub pull request once", () => {
+  assert.deepEqual(pullsIn(`see ${url(1)}/files and ${url(1)}`, `${url(2, "a.b-c")}, https://example.com/me/shop/pull/3`),
+    [{ url: url(1), owner: "me", repo: "shop", number: 1, state: null }, { url: url(2, "a.b-c"), owner: "me", repo: "a.b-c", number: 2, state: null }]);
+  assert.deepEqual(pullsIn(undefined), []);
+});
+
+test("mixdogPulls takes what `gh pr create` printed and not addresses that were only read", () => {
+  const line = (inline) => `0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", body: { inline } })}`;
+  const call = (id, name, args) => line({ role: "assistant", content: "", toolCalls: [{ id, name, arguments: args }] });
+  const result = (toolCallId, content) => line({ role: "tool", content, toolCallId });
+  const lines = [
+    call("a", "shell", { command: "gh pr view 9" }), result("a", url(9)),
+    call("b", "shell", { command: "gh pr create --fill" }), call("c", "shell", { command: "ls" }), result("c", url(8)), result("b", `done\n${url(1)}`),
+    call("d", "shell", { command: 'gh "pr" "create"' }), result("d", "background task\ntask_id: t1\n"),
+    call("e", "task", { action: "wait", task_id: "other" }), result("e", url(7)),
+    call("f", "task", { action: "wait", task_id: "t1" }), result("f", url(2)),
+    line({ role: "user", content: `gh pr create ${url(6)}` }), "0001 {\"pr create",
+  ];
+  assert.deepEqual(mixdogPulls(lines).map((pull) => pull.number), [2, 1]);
+});
+
+test("readPulls fills in the states and keeps what it had for one GitHub does not return", async () => {
+  const pulls = pullsIn(url(1), url(2), url(3), url(4), url(5));
+  const again = pullsIn(url(1))[0];
+  pulls[4].state = "merged";
+  const checks = (state) => ({ nodes: [{ commit: { statusCheckRollup: state && { state } } }] });
+  const answers = [
+    { state: "OPEN", isDraft: false, title: "a", mergeable: "CONFLICTING", commits: checks("FAILURE") },
+    { state: "OPEN", isDraft: true, title: "b", mergeable: "UNKNOWN", commits: checks(null) },
+    { state: "MERGED", isDraft: false, title: "c", mergeable: "UNKNOWN", commits: checks("FAILURE") },
+    { state: "CLOSED", isDraft: true, title: "d", mergeable: "CONFLICTING", commits: checks("SUCCESS") },
+  ];
+  let calls = 0;
+  await readPulls([...pulls, again], async (input) => {
+    calls++;
+    assert.match(JSON.parse(input).query, /p4: repository\(owner: "me", name: "shop"\)/);
+    return { ...Object.fromEntries(answers.map((pullRequest, i) => [`p${i}`, { pullRequest }])), p4: null };
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(pulls.map(({ state, checks: check, conflict }) => [state, check, conflict]), [
+    ["open", "fail", true], ["draft", undefined, undefined], ["merged", undefined, undefined], ["closed", undefined, undefined], ["merged", undefined, undefined]]);
+  assert.equal(again.state, "open");
+});
+
 function codexHome(dir) {
   const home = path.join(dir, ".codex");
   fs.mkdirSync(home, { recursive: true });
   const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
   db.exec(`CREATE TABLE threads (id TEXT, rollout_path TEXT, source TEXT, thread_source TEXT, cwd TEXT, title TEXT, name TEXT,
-    updated_at INTEGER, archived INTEGER)`);
+    updated_at INTEGER, archived INTEGER);
+    CREATE TABLE thread_attachments (id TEXT, thread_id TEXT, attachment_type TEXT, payload TEXT, created_at INTEGER)`);
+  const attach = db.prepare("INSERT INTO thread_attachments VALUES (?,?,?,?,?)");
+  attach.run("1", "run", "pull_request", JSON.stringify({ url: url(1), root: null }), 1);
+  attach.run("2", "run", "archived_worktree", JSON.stringify({ pullRequests: [{ payload: { url: url(2) } }, { payload: { url: url(1) } }] }), 2);
+  attach.run("3", "run", "image", JSON.stringify({ url: url(3) }), 3);
   const add = (id, source, threadSource, records, { minutes = 5, archived = 0 } = {}) => {
     const file = path.join(home, `rollout-${id}.jsonl`);
     jsonl(file, records);
@@ -263,6 +314,25 @@ test("Claude sessions that are not open come from the desktop app's list", async
   const without = await run({ LOCALAPPDATA: dir });
   assert.deepEqual(states(without, "claude"), { open: "done" });
   assert.match(without.sources[0].warning, /not found/);
+});
+
+test("with prs each task has its pull requests, also when GitHub cannot be asked", async () => {
+  const dir = tempDir();
+  codexHome(dir);
+  const local = path.join(dir, "Local");
+  const base = path.join(local, "Claude-Data", "claude_x", "claude-code-sessions", "a", "b");
+  fs.mkdirSync(base, { recursive: true });
+  fs.writeFileSync(path.join(base, "local_s.json"), JSON.stringify({ sessionId: "local_s", cliSessionId: "s", lastActivityAt: NOW,
+    prs: [{ url: url(4), own: true, state: "MERGED" }, { url: url(5), state: "OPEN" }, { url: url(6), own: true, state: "OPEN" }] }));
+  const options = { homedir: dir, env: { LOCALAPPDATA: local }, listAgents: async () => [] };
+  const prs = (result, id) => result.items.find((item) => item.id === id).prs?.map((pull) => [pull.number, pull.state]);
+  const result = await take({ ...options, prs: true, askGitHub: async () => { throw new Error("gh is not on PATH"); } });
+  assert.equal(result.prError, "gh is not on PATH");
+  assert.deepEqual(prs(result, "claude:s"), [[6, "open"], [4, "merged"]]);
+  assert.deepEqual(prs(result, "codex:run"), [[2, null], [1, null]]);
+  assert.deepEqual(prs(result, "codex:parent"), []);
+  const without = await take({ ...options, askGitHub: async () => assert.fail("GitHub is asked only with prs") });
+  assert.equal(prs(without, "codex:run"), undefined);
 });
 
 test("an app that cannot be read is reported and the others stay", async () => {

@@ -35,14 +35,18 @@ button{cursor:pointer}button:hover{border-color:var(--ink)}
 .cols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:28px 36px;margin-top:24px}
 section{margin-bottom:26px}
 ul{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
-li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
-li .meta,li .ask{grid-column:1}li button{grid-row:1/span 2;grid-column:2;align-self:start;font-size:14px;padding:0 10px}
+li{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(60px,auto);grid-template-rows:auto auto 1fr;gap:2px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
+li .meta,li .ask{grid-column:1;align-self:start}li button{grid-row:1/span 3;grid-column:3;align-self:start;font-size:14px;padding:0 10px}
 li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);font-weight:500}
+.prs{grid-row:1/span 3;grid-column:2;width:148px;display:grid;gap:4px;align-content:start}
+.prs a,.prs p{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--face);font-size:13px;text-decoration:none;overflow-wrap:anywhere}
+.prs a:hover{border-color:var(--ink)}.prs span{color:var(--soft)}.prs .bad{border-color:var(--hot)}.prs .bad span{color:var(--hotink);font-weight:500}
+.prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
 details{margin-top:12px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
 form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
 @media(max-width:820px){.cols{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:520px){.read{gap:8px}.read a{font-size:13px}}
+@media(max-width:520px){.prs{order:1;grid-row:auto;grid-column:1/-1;width:auto;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));margin-top:6px}.prs details{grid-column:1/-1}.read{gap:8px}.read a{font-size:13px}}
 </style>
 </head>
 <body>
@@ -92,24 +96,26 @@ const STATES = { needs: "내 답 대기", running: "진행 중", check: "확인 
 const EMPTY = { needs: "지금 답할 일이 없습니다.", running: "돌고 있는 작업이 없습니다.", check: "따로 확인할 작업이 없습니다.", done: "최근에 끝난 작업이 없습니다." };
 const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다." };
 const LINKS = [["클로드 듀엣", "https://claude.ai/duet"], ["클로드 코드", "https://claude.ai/code", "claude://claude.ai/epitaxy"], ["지피티", "https://chatgpt.com/", "codex://launch"]];
-const EVERY = 15000, MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const EVERY = 15000, PULLS_EVERY = 120000, MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
 const kept = (() => { try { return JSON.parse(localStorage.getItem("ai-dashboard") || "{}") || {}; } catch { return {}; } })();
 const save = () => { try { localStorage.setItem("ai-dashboard", JSON.stringify(kept)); } catch {} };
 kept.hidden ??= {}; kept.links ??= []; kept.days ??= 7; kept.path ??= "~/.ai-dashboard/collect.mjs";
 
 let desktop = null, data = null, sample = false, failure = "", busy = false, gate = "", tool = "", showAll = false;
+let pulls = {}, pullsAt = 0, pullsBusy = false, pullsNote = "";
+const unfolded = new Set();
 
 const example = () => {
   const now = Date.now(), one = (id, tool, state, title, folder, ago, more) => ({ id, tool, state, title, folder, lastAt: now - ago, ...more });
   return { generatedAt: now, sources: Object.keys(TOOLS).map((id) => ({ id, ok: true })), items: [
-    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { kind: "decision", ask: "수정 커밋을 PR에 푸시할까요?" }),
+    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { kind: "decision", ask: "수정 커밋을 PR에 푸시할까요?", prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
     one("e2", "codex", "needs", "주문 화면 개편", "shop", 3 * HOUR, { kind: "decision", ask: "A안과 B안 중 어느 쪽으로 할까요?" }),
     one("e3", "claude", "needs", "문서 정리", "docs", 20 * HOUR, { kind: "tidy", ask: "이 세션을 보관할까요?" }),
     one("e4", "mixdog", "running", "검색 속도 측정", "search", MIN, { children: 2 }),
-    one("e5", "codex", "running", "시험 추가", "shop", 2 * MIN),
+    one("e5", "codex", "running", "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
     one("e6", "mixdog", "check", "이미지 변환", "assets", 42 * MIN, { reason: "silent" }),
-    one("e7", "claude", "done", "의존성 업데이트", "search", 5 * HOUR),
+    one("e7", "claude", "done", "의존성 업데이트", "search", 5 * HOUR, { prs: [{ repo: "search", number: 17, state: "open", checks: "pass" }] }),
     one("e8", "codex", "done", "README 다듬기", "docs", 2 * DAY)] };
 };
 
@@ -121,11 +127,17 @@ const APP = /^(claude:\/\/claude\.ai\/epitaxy(\/local_[0-9a-f-]{36})?|claude:\/\
 const projectApp = (url) => { const id = /^https:\/\/claude\.ai\/code\/project\/([\w-]+)/.exec(url)?.[1]; return id && `claude://code/project/${id}`; };
 const place = (at) => Math.min(100, Math.max(0, Math.log1p(Math.max(0, Date.now() - at) / MIN) / Math.log1p(14 * 1440) * 100));
 
+const isOpen = (pull) => pull.state === "open" || pull.state === "draft";
+const pullsOf = (item) => { const all = pulls[item.id] ?? item.prs ?? []; return [...all.filter(isOpen), ...all.filter((pull) => !isOpen(pull))]; };
+const pullName = (pull) => `${pull.repo} #${pull.number}`;
+const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
+  : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
+
 function visible() {
   const words = $("find").value.trim().toLowerCase();
   return (data?.items ?? []).filter((item) => (!tool || item.tool === tool)
     && !(item.id in kept.hidden && kept.hidden[item.id] === item.lastAt && item.state !== "running")
-    && (!words || `${item.title} ${item.folder}`.toLowerCase().includes(words)));
+    && (!words || `${item.title} ${item.folder} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words)));
 }
 
 /** A link that opens in the app that owns the task. Without an app address it opens the web page, without either it is text. */
@@ -142,13 +154,30 @@ function link(name, url, app) {
   return node;
 }
 
+/** The pull requests of a task, open ones first; past three they fold. */
+function pullBox(item) {
+  const all = pullsOf(item);
+  if (!all.length) return null;
+  const chips = all.map((pull) => el(web(pull.url) ? "a" : "p", { className: pull.conflict || pull.checks === "fail" ? "bad" : "", title: pull.title ?? "",
+    ...(web(pull.url) ? { href: pull.url, target: "_blank", rel: "noopener" } : {}) }, pullName(pull), el("span", { textContent: pullState(pull) })));
+  const shown = all.length > 4 ? 3 : all.length;
+  const box = el("div", { className: "prs" }, ...chips.slice(0, shown));
+  box.setAttribute("role", "group"); box.setAttribute("aria-label", "연계된 PR");
+  if (shown < all.length) {
+    const more = el("details", { open: unfolded.has(item.id) }, el("summary", { textContent: `PR ${all.length - shown}개 더` }), ...chips.slice(shown));
+    more.ontoggle = () => { if (more.isConnected) unfolded[more.open ? "add" : "delete"](item.id); };
+    box.append(more);
+  }
+  return box;
+}
+
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
   const meta = [TOOLS[item.tool] ?? item.tool, item.folder, age(item.lastAt), item.children ? `하위 에이전트 ${item.children}개` : ""].filter(Boolean).join(" · ");
   const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: "치우기", title: "새 활동이 생기면 다시 나옵니다", onclick: () => { kept.hidden[item.id] = item.lastAt; save(); draw(); } });
   hide?.setAttribute("aria-label", `${item.title} 치우기`);
-  return el("li", {}, el("h3", {}, title), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta }));
+  return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta }));
 }
 
 const list = (items) => el("ul", {}, ...items.map(row));
@@ -192,6 +221,7 @@ function drawNotes() {
     if (!source.ok) notes.push(note(`${name} 작업을 읽지 못해 목록에 빠져 있습니다. (${source.error})`));
     else if (source.warning) notes.push(note(`${name}의 저장 형식이 바뀌어 빠지거나 틀린 상태가 있을 수 있습니다. (${source.warning})`));
   }
+  if (pullsNote && !failure) notes.push(note(pullsNote));
   const key = notes.map((one) => one.textContent).join("\n");
   if ($("notes").dataset.key !== key) { $("notes").dataset.key = key; $("notes").replaceChildren(...notes); }
   $("fresh").textContent = sample ? "예시 화면" : data ? `${new Date(data.generatedAt).toLocaleTimeString("ko-KR")} 기준` : "";
@@ -210,12 +240,13 @@ function run(command, args) {
   });
 }
 
+const collector = async () => kept.path.replace(/^~(?=[\\/])/, await desktop.os.homedir());
+
 async function load() {
   if (busy || !desktop?.childProcess) return;
   busy = true;
   try {
-    const home = await desktop.os.homedir();
-    const next = JSON.parse(await run("node", [kept.path.replace(/^~(?=[\\/])/, home), "--days", String(kept.days)]));
+    const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days)]));
     if (next.version !== 1 || !Array.isArray(next.items)) throw new Error("수집기 버전이 이 화면과 맞지 않습니다.");
     data = next; failure = ""; gate = "";
   } catch (error) {
@@ -223,6 +254,24 @@ async function load() {
     failure = `작업을 새로 읽지 못했습니다. ${data ? "아래는 마지막으로 읽은 내용입니다. " : ""}(${String(error.message).slice(0, 200)})`;
   }
   busy = false;
+  draw();
+  if (!failure) loadPulls();
+}
+
+/** Asks GitHub about the pull requests. It takes seconds, so it runs beside load() and less often. */
+async function loadPulls() {
+  if (pullsBusy || Date.now() - pullsAt < PULLS_EVERY) return;
+  pullsBusy = true; pullsAt = Date.now();
+  try {
+    const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"]));
+    pulls = Object.fromEntries(next.items.map((item) => [item.id, item.prs ?? []]));
+    pullsNote = next.prError ? `깃허브에서 PR 상태를 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
+    const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
+    if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
+  } catch (error) {
+    pullsNote = `연계된 PR을 읽지 못했습니다. (${String(error.message).slice(0, 200)})`;
+  }
+  pullsBusy = false;
   draw();
 }
 
@@ -257,7 +306,7 @@ async function start(was = {}) {
   tool = was.tool ?? ""; $("find").value = was.find ?? ""; $("linkname").value = was.linkname ?? ""; $("linkurl").value = was.linkurl ?? "";
   $("settings").open = !!was.settings; $("days").value = String(kept.days); $("path").value = kept.path;
   $("find").before(...[["", "전체"], ...Object.entries(TOOLS)].map(([value, name]) => el("button", { type: "button", value, textContent: name, onclick: () => { tool = value; draw(); } })));
-  $("find").oninput = draw; $("reload").onclick = load;
+  $("find").oninput = draw; $("reload").onclick = () => { pullsAt = 0; load(); };
   $("form").onsubmit = (event) => {
     event.preventDefault();
     const name = $("linkname").value.trim(), url = $("linkurl").value.trim();
@@ -265,7 +314,7 @@ async function start(was = {}) {
     if (url) kept.links.push([name, url]);
     kept.days = Number($("days").value); kept.path = $("path").value.trim() || "~/.ai-dashboard/collect.mjs";
     $("linkname").value = $("linkurl").value = ""; $("path").value = kept.path; $("formnote").textContent = "저장했습니다.";
-    save(); drawLinks(); load();
+    save(); drawLinks(); pullsAt = 0; load();
   };
   $("unhide").onclick = () => { kept.hidden = {}; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
