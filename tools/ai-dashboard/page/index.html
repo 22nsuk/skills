@@ -13,7 +13,7 @@
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Geist,"Noto Sans KR","Malgun Gothic",system-ui,sans-serif;overflow-x:clip}
 header,main,footer{max-width:1240px;margin:auto;padding:20px max(16px,3vw)}
-h1{font-size:20px;font-weight:600;margin:0}h2{font-size:18px;font-weight:600;margin:0 0 8px}h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere}
+h1{font-size:20px;font-weight:600;margin:0}h2{font-size:18px;font-weight:600;margin:0 0 8px}h2 small{font-size:14px;font-weight:400;color:var(--soft);margin-left:6px}h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere}
 p{margin:0}a{color:inherit}
 button,input,select{font:inherit;color:inherit;min-height:44px;border:1px solid var(--line);border-radius:6px;background:var(--face);padding:0 14px}
 button{cursor:pointer}button:hover{border-color:var(--ink)}
@@ -38,6 +38,7 @@ ul{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
 li{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(60px,auto);grid-template-rows:auto auto 1fr;gap:2px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
 li .meta,li .ask{grid-column:1;align-self:start}li button{grid-row:1/span 3;grid-column:3;align-self:start;font-size:14px;padding:0 10px}
 li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);font-weight:500}
+#unhide{margin-top:12px}
 .prs{grid-row:1/span 3;grid-column:2;width:148px;display:grid;gap:4px;align-content:start}
 .prs a,.prs p{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--face);font-size:13px;text-decoration:none;overflow-wrap:anywhere}
 .prs a:hover{border-color:var(--ink)}.prs span{color:var(--soft)}.prs .bad{border-color:var(--hot)}.prs .bad span{color:var(--hotink);font-weight:500}
@@ -60,12 +61,13 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
   <div class="bar" id="tools" role="group" aria-label="도구 고르기"><input id="find" type="search" placeholder="제목이나 폴더 찾기" aria-label="제목이나 폴더 찾기"></div>
   <div class="cols">
     <div>
-      <section id="needs"><h2>내 답 대기</h2><div></div></section>
-      <section id="check"><h2>확인 필요</h2><div></div></section>
+      <section id="needs"><h2>내 답 대기 <small>답하지 않으면 멈춰 있는 작업</small></h2><div></div></section>
+      <section id="check"><h2>확인 필요 <small>멈춘 것은 아니지만 한번 볼 작업</small></h2><div></div></section>
     </div>
     <div>
       <section id="running"><h2>진행 중</h2><div></div></section>
       <section id="done"><h2>최근 끝남</h2><div></div></section>
+      <section id="away" hidden><h2>치운 작업 <small>새 활동이 생기면 저절로 돌아옵니다</small></h2><details><summary></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
     </div>
   </div>
   <section>
@@ -82,7 +84,7 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
       <label for="linkname">더할 바로 가기 이름<input id="linkname" autocomplete="off"></label>
       <label for="linkurl">더할 바로 가기 주소 (https://로 시작)<input id="linkurl" inputmode="url" autocomplete="off"></label>
       <p id="formnote" class="hint" role="status"></p>
-      <div class="bar"><button class="main">저장</button><button type="button" id="unhide">치운 작업 다시 보기</button><button type="button" id="unlink">더한 바로 가기 지우기</button></div>
+      <div class="bar"><button class="main">저장</button><button type="button" id="unlink">더한 바로 가기 지우기</button></div>
     </form>
   </details>
   <p class="hint">‘내 답 대기’는 앱이 알린 대기와, 마지막 답변이 질문으로 끝났는지를 보고 추정한 것을 합친 것입니다. 질문을 놓치거나 잘못 볼 수 있습니다.</p>
@@ -94,7 +96,10 @@ const el = (tag, props = {}, ...kids) => { const node = Object.assign(document.c
 const TOOLS = { claude: "클로드", codex: "지피티", mixdog: "믹스독" };
 const STATES = { needs: "내 답 대기", running: "진행 중", check: "확인 필요", done: "최근 끝남" };
 const EMPTY = { needs: "지금 답할 일이 없습니다.", running: "돌고 있는 작업이 없습니다.", check: "따로 확인할 작업이 없습니다.", done: "최근에 끝난 작업이 없습니다." };
-const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다." };
+const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다.",
+  unread: "끝났지만 아직 열어 보지 않았습니다.", unfinished: "남은 일이 있다고 하고 멈췄습니다.", blocked: "답을 묻지는 않았지만 무언가를 기다립니다.", pull: "끝났지만 열린 PR이 남아 있습니다." };
+// Why a question is only worth a look: shown beside the question itself.
+const ASIDE = { tidy: "정리만 물음", offer: "끝난 뒤의 제안", blocked: "답을 묻지 않은 대기", command: "물은 뒤 명령만 실행함", settled: "물은 뒤 PR이 모두 처리됨" };
 const LINKS = [["클로드 듀엣", "https://claude.ai/duet"], ["클로드 코드", "https://claude.ai/code", "claude://claude.ai/epitaxy"], ["지피티", "https://chatgpt.com/", "codex://launch"]];
 const EVERY = 15000, PULLS_EVERY = 120000, MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -109,9 +114,9 @@ const unfolded = new Set();
 const example = () => {
   const now = Date.now(), one = (id, tool, state, title, folder, ago, more) => ({ id, tool, state, title, folder, lastAt: now - ago, ...more });
   return { generatedAt: now, sources: Object.keys(TOOLS).map((id) => ({ id, ok: true })), items: [
-    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { kind: "decision", ask: "수정 커밋을 PR에 푸시할까요?", prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
-    one("e2", "codex", "needs", "주문 화면 개편", "shop", 3 * HOUR, { kind: "decision", ask: "A안과 B안 중 어느 쪽으로 할까요?" }),
-    one("e3", "claude", "needs", "문서 정리", "docs", 20 * HOUR, { kind: "tidy", ask: "이 세션을 보관할까요?" }),
+    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { ask: "수정 커밋을 PR에 푸시할까요?", prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
+    one("e2", "codex", "needs", "주문 화면 개편", "shop", 3 * HOUR, { ask: "A안과 B안 중 어느 쪽으로 할까요?" }),
+    one("e3", "claude", "check", "문서 정리", "docs", 20 * HOUR, { reason: "tidy", ask: "이 세션을 보관할까요?" }),
     one("e4", "mixdog", "running", "검색 속도 측정", "search", MIN, { children: 2 }),
     one("e5", "codex", "running", "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
     one("e6", "mixdog", "check", "이미지 변환", "assets", 42 * MIN, { reason: "silent" }),
@@ -133,10 +138,23 @@ const pullName = (pull) => `${pull.repo} #${pull.number}`;
 const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
   : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
 
-function visible() {
+/** Where a task belongs once its pull requests are known. The collector sorts it without them. */
+function settle(item) {
+  const all = pullsOf(item);
+  if (item.state === "done" && all.some(isOpen)) return { ...item, state: "check", reason: "pull" };
+  // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
+  if (item.state === "needs" && !item.reason && all.length && all.every((pull) => pull.endedAt) && all.some((pull) => pull.endedAt > item.lastAt)) {
+    return { ...item, state: "check", reason: "settled" };
+  }
+  return item;
+}
+
+const isAway = (item) => item.id in kept.hidden && kept.hidden[item.id] === item.lastAt && item.state !== "running";
+
+/** The tasks that match the filter and the search. */
+function found() {
   const words = $("find").value.trim().toLowerCase();
-  return (data?.items ?? []).filter((item) => (!tool || item.tool === tool)
-    && !(item.id in kept.hidden && kept.hidden[item.id] === item.lastAt && item.state !== "running")
+  return (data?.items ?? []).map(settle).filter((item) => (!tool || item.tool === tool)
     && (!words || `${item.title} ${item.folder} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words)));
 }
 
@@ -174,32 +192,32 @@ function pullBox(item) {
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
-  const meta = [TOOLS[item.tool] ?? item.tool, item.folder, age(item.lastAt), item.children ? `하위 에이전트 ${item.children}개` : ""].filter(Boolean).join(" · ");
-  const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: "치우기", title: "새 활동이 생기면 다시 나옵니다", onclick: () => { kept.hidden[item.id] = item.lastAt; save(); draw(); } });
-  hide?.setAttribute("aria-label", `${item.title} 치우기`);
+  const meta = [TOOLS[item.tool] ?? item.tool, item.folder, age(item.lastAt), item.children ? `하위 에이전트 ${item.children}개` : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
+  const away = isAway(item), act = away ? "되돌리기" : "치우기";
+  const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: act, title: away ? "" : "아래 치운 작업으로 옮깁니다",
+    onclick: () => { if (away) delete kept.hidden[item.id]; else kept.hidden[item.id] = item.lastAt; save(); draw(); } });
+  hide?.setAttribute("aria-label", `${item.title} ${act}`);
   return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta }));
 }
 
 const list = (items) => el("ul", {}, ...items.map(row));
 
 function draw() {
-  const items = visible(), of = (state) => items.filter((item) => item.state === state);
-  const tidy = of("needs").filter((item) => item.kind === "tidy");
-  const groups = { needs: of("needs").filter((item) => item.kind !== "tidy"), running: of("running"), check: of("check"), done: of("done") };
+  const all = found(), away = all.filter(isAway), items = all.filter((item) => !isAway(item)), of = (state) => items.filter((item) => item.state === state);
+  const groups = { needs: of("needs"), running: of("running"), check: of("check"), done: of("done") };
   $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}` }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
-  $("scale").replaceChildren(...items.filter((item) => item.lastAt && item.kind !== "tidy").map((item) => { const tick = el("i", { className: item.state, title: `${item.title} · ${age(item.lastAt)}` }); tick.style.left = `${place(item.lastAt)}%`; return tick; }),
+  $("scale").replaceChildren(...items.filter((item) => item.lastAt).map((item) => { const tick = el("i", { className: item.state, title: `${item.title} · ${age(item.lastAt)}` }); tick.style.left = `${place(item.lastAt)}%`; return tick; }),
     ...[["지금", 0], ["10분", 10 * MIN], ["1시간", HOUR], ["6시간", 6 * HOUR], ["1일", DAY], ["14일", 14 * DAY]].map(([name, ago]) => { const mark = el("span", { textContent: name }); mark.style.left = `${place(Date.now() - ago)}%`; return mark; }));
   $("scale").setAttribute("aria-label", `마지막 활동 시각 눈금. 답 대기 ${groups.needs.length}개, 진행 중 ${groups.running.length}개`);
   for (const [id, found] of Object.entries(groups)) {
     const shown = id === "done" && !showAll ? found.slice(0, 8) : found;
     const parts = [found.length ? list(shown) : el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
     if (shown.length < found.length) parts.push(el("button", { type: "button", textContent: `${found.length - shown.length}개 더 보기`, onclick: () => { showAll = true; draw(); } }));
-    if (id === "needs" && tidy.length) {
-      const more = el("details", { open: $(id).querySelector("details")?.open ?? false }, el("summary", { textContent: `보관·정리만 묻는 작업 ${tidy.length}개` }), list(tidy));
-      parts.push(more);
-    }
     $(id).lastElementChild.replaceChildren(...parts);
   }
+  $("away").hidden = !away.length;
+  $("away").querySelector("summary").textContent = `${away.length}개 보기`;
+  $("away").querySelector("div").replaceChildren(list(away));
   for (const button of $("tools").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === tool));
   drawNotes();
 }
@@ -316,7 +334,7 @@ async function start(was = {}) {
     $("linkname").value = $("linkurl").value = ""; $("path").value = kept.path; $("formnote").textContent = "저장했습니다.";
     save(); drawLinks(); pullsAt = 0; load();
   };
-  $("unhide").onclick = () => { kept.hidden = {}; save(); draw(); };
+  $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();
   desktop = await window.claude?.use?.("desktop").catch(() => null) ?? null;
