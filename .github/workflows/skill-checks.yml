@@ -36,3 +36,5 @@ jobs:
           # The checker runs a mod's package.json test scripts with npm; manual-handoff asks for Node 20 or newer.
           node-version: '24'
       - run: python scripts/check-skills.py
+      - run: npm test
+        working-directory: tools/ai-dashboard

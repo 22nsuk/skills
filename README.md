@@ -1,6 +1,6 @@
 # Skills
 
-직접 만들거나 고쳐 쓰는 에이전트 스킬과 Claude Code 모드 모음입니다. 스킬 하나, 모드 하나가 각각 폴더 하나입니다. 스킬은 폴더를 통째로 복사하면 설치되고, 모드는 Claude Code에 플러그인으로 불러옵니다.
+직접 만들거나 고쳐 쓰는 에이전트 스킬과 Claude Code 모드, 도구 모음입니다. 스킬 하나, 모드 하나가 각각 폴더 하나입니다. 스킬은 폴더를 통째로 복사하면 설치되고, 모드는 Claude Code에 플러그인으로 불러옵니다.
 
 ## 스킬
 
@@ -26,6 +26,14 @@ Claude Code의 함수 훅(Mods)으로 동작하는 플러그인입니다. 명령
 `mods/cache-tax/`는 포크 [22nsuk/cache-tax](https://github.com/22nsuk/cache-tax)를 가리키는 서브모듈입니다. 원본은 [karanb192/cache-tax](https://github.com/karanb192/cache-tax)(MIT)입니다. 포크는 원본을 통째로 따라가지 않고 변경마다 판단해 필요한 것만 받습니다. 원본 2.7.0까지 반영했고, 일반 cold-send 수정과 공유 guard 설정은 받았으며 `/cache-tax guard limits`와 Codex CLI 플러그인은 뺐습니다. 받는 절차는 아래 [서브모듈로 연결한 모드](#서브모듈로-연결한-모드)에 있습니다. 포크에서 원본에 보낸 PR은 원본 저장소의 [author:22nsuk PR 목록](https://github.com/karanb192/cache-tax/pulls?q=is%3Apr+author%3A22nsuk)에서 볼 수 있습니다. 코드는 포크에서 고치고 이 저장소는 포크의 커밋 하나를 가리킵니다. `mods/manual-handoff/`는 이 저장소에서 관리합니다.
 
 `mods/prompt-enhancer/`는 [robinade/claude-mods-ko](https://github.com/robinade/claude-mods-ko)(MIT)의 `prompt-enhancer/` 폴더를 커밋 `9ec0f2d`에서 옮겨 이 저장소에서 고친 사본입니다. 바꾼 것은 [모드 README의 "원본과 다른 점"](mods/prompt-enhancer/README.md#원본과-다른-점)에 있습니다. 서브모듈은 저장소 전체만 연결할 수 있는데 원본은 여러 모드를 한 저장소에 담고 있어서 폴더만 복사했습니다. 원본의 업데이트는 자동으로 들어오지 않으므로, 받을 때는 이 수정이 지워지지 않게 변경을 골라 옮깁니다.
+
+## 도구
+
+스킬이나 모드가 아닌, PC에서 따로 실행하는 프로그램입니다.
+
+| 도구 | 하는 일 | 버전 |
+| --- | --- | --- |
+| [ai-dashboard](tools/ai-dashboard/) | PC에서 돌고 있는 클로드, 지피티(Codex), 믹스독 작업을 읽어 내 답 대기·진행 중·확인 필요·최근 끝남으로 한 화면에 보여 줍니다. 읽기만 합니다. Node.js 22.13 이상이 필요합니다. | 0.1.0 |
 
 ## 설치
 
@@ -141,6 +149,8 @@ mods/
     .claude-plugin/plugin.json   필수. name은 폴더 이름과 같게
     hooks/hooks.json             필수. modules에 불러올 모듈을 적음
     README.md                    설치, 명령, 확인한 것과 못 한 것
+tools/
+  <도구 이름>/                 따로 실행하는 프로그램. 설치와 한계는 그 README에
 scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스트와 모드가 선언한 테스트를 실행
 .claude-plugin/           Claude Code 플러그인과 마켓플레이스 선언
 .gitmodules               서브모듈로 연결한 모드
@@ -179,4 +189,4 @@ scripts/check-skills.py   스킬과 모드 폴더를 검사하고 스킬 테스�
 
 ## 라이선스
 
-pr-risk-gate에는 아직 별도 배포 라이선스를 지정하지 않았습니다. skills-lint와 모드는 각 폴더의 LICENSE를 따릅니다(skills-lint, cache-tax, manual-handoff, prompt-enhancer 모두 MIT).
+pr-risk-gate와 ai-dashboard에는 아직 별도 배포 라이선스를 지정하지 않았습니다. skills-lint와 모드는 각 폴더의 LICENSE를 따릅니다(skills-lint, cache-tax, manual-handoff, prompt-enhancer 모두 MIT).
