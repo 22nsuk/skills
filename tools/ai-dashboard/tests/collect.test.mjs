@@ -100,6 +100,7 @@ test("claudeState trusts the desktop app's summary only while it is about the la
   assert.equal(state({ ...blocked, summarizes_uuid: "r1" }).state, "done");
   assert.equal(state(blocked, tail, { status: "busy" }).state, "running");
   assert.equal(state({ status_category: "review_ready", goes_on: true }).reason, "unfinished");
+  assert.equal(claudeState(null, tail, { remoteControlSpawn: {}, postTurnSummary: { summarizes_uuid: "r2", status_category: "review_ready", goes_on: true } }).state, "done");
   const question = { reply: "다음 단계도 할까요?", replyId: "r2" };
   assert.equal(state({ status_category: "completed" }, question).state, "done");
   assert.equal(state({ status_category: "completed", asks_user: true }, question).reason, "offer");
@@ -248,9 +249,9 @@ function mixdogHome(dir, version) {
     CREATE TABLE history (session TEXT, ordinal INTEGER, superseded_rev INTEGER, file_no INTEGER, frame_offset INTEGER, frame_len INTEGER);
     CREATE TABLE turns (session TEXT, started_ordinal INTEGER, phase TEXT);
     CREATE TABLE approvals (session TEXT, aid TEXT)`);
-  const add = (id, phases, { parent = null, minutes = 1, summary = {}, archived = 0, count = 2, log = null } = {}) => {
+  const add = (id, phases, { parent = null, minutes = 1, summary = {}, activity = 1, archived = 0, count = 2, log = null } = {}) => {
     db.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id, parent, parent ? "cli" : "lead",
-      parent ? "agent-only" : "ordinary", "C:\\work\\Skills", `제목 ${id}`, null, NOW - minutes * 60_000, 1, archived, 0, 0, JSON.stringify(summary), count);
+      parent ? "agent-only" : "ordinary", "C:\\work\\Skills", `제목 ${id}`, null, NOW - minutes * 60_000, activity, archived, 0, 0, JSON.stringify(summary), count);
     if (log) {
       const file = path.join(dir, ".mixdog", "data", "sessions", id, "log.000000");
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -273,7 +274,7 @@ function mixdogHome(dir, version) {
   add("beating", ["started"], { minutes: 30, summary: { lastHeartbeatAt: NOW - 60_000 } });
   add("failed", ["completed", "failed"]);
   add("unread", ["completed"], { summary: { messageCount: 4, readState: { messageCount: 2 } } });
-  add("read", ["completed"], { summary: { messageCount: 4, readState: { messageCount: 4 } } });
+  add("read", ["completed"], { activity: NOW - 9 * 60_000, summary: { messageCount: 4, readState: { messageCount: 4 } } });
   add("asks", ["completed"], { summary: { lastMessagePreview: "어느 쪽으로 할까요?" } });
   const preview = { lastMessagePreview: "긴 답변의 앞부분" };
   add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
@@ -308,6 +309,7 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     quiet: "running", asksLate: "needs", answered: "done", unread: "check", read: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
+  assert.equal(result.items.find((item) => item.id === "mixdog:read").lastAt, NOW - 9 * 60_000, "updated_at moves on after a turn");
   assert.deepEqual(["claude:s1", "codex:run", "mixdog:lead"].map((id) => result.items.find((item) => item.id === id).app),
     [null, "codex://threads/run", "mixdog://session/lead"], "a Claude session the desktop app does not know has only its web link");
 });

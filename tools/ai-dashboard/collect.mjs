@@ -219,14 +219,14 @@ export function claudeState(entry, { reply, replyId, repliedAt, command }, sessi
   if (entry?.state === "failed") return { state: "check", reason: "failed" };
   if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { state: "check", reason: "unknown" };
   const ask = findAsk(reply);
-  // The person reads the reports of a session that a project chat started in that chat.
+  // A session that a project chat started reports there, and the person reads it there.
   const unread = repliedAt && session && !session.remoteControlSpawn && !(session.lastFocusedAt >= repliedAt);
   const ended = unread ? { state: "check", reason: "unread" } : { state: "done" };
   const summary = session?.postTurnSummary;
   if (replyId && summary?.summarizes_uuid === replyId) {
     const action = oneLine(summary.needs_action, 160) || ask;
     if (summary.status_category === "blocked") return summary.asks_user ? asked(action) : { state: "check", reason: "blocked", ask: action };
-    if (summary.goes_on) return { state: "check", reason: "unfinished" };
+    if (summary.goes_on && !session.remoteControlSpawn) return { state: "check", reason: "unfinished" };
     if (["completed", "review_ready"].includes(summary.status_category)) {
       return summary.asks_user && ask ? { state: "check", reason: isTidy(ask) ? "tidy" : "offer", ask } : ended;
     }
@@ -478,7 +478,7 @@ export async function collectMixdog({ home, now, since, prs }) {
   try {
     version = db.prepare("PRAGMA user_version").get().user_version;
     rows = db.prepare(`SELECT s.id, s.parent_session_id AS parent, s.source_type, s.visibility, s.cwd, s.title, s.user_name,
-        s.updated_at, s.archived, s.summary, s.row_count,
+        s.updated_at, s.activity, s.archived, s.summary, s.row_count,
         (SELECT t.phase FROM turns t WHERE t.session = s.id ORDER BY t.started_ordinal DESC LIMIT 1) AS phase
       FROM sessions s WHERE s.deleted = 0 AND s.closed = 0 AND s.updated_at >= ? ORDER BY s.updated_at DESC`).all(since);
     waiting = new Set(db.prepare("SELECT DISTINCT session FROM approvals").all().map((row) => row.session));
@@ -500,6 +500,8 @@ export async function collectMixdog({ home, now, since, prs }) {
     }
     // `activity` stands still during a long turn; the heartbeat and updated_at do not.
     row.lastAt = Math.max(time(row.updated_at) ?? 0, time(row.summary.lastHeartbeatAt) ?? 0) || null;
+    // After a turn it is the other way round: updated_at moves on while nothing happens.
+    if (row.phase !== "started") row.lastAt = time(row.activity) ?? row.lastAt;
     row.fresh = row.lastAt !== null && now - row.lastAt <= MIXDOG_SILENT_AFTER;
   }
   const byParent = Map.groupBy(rows.filter((row) => row.parent), (row) => row.parent);

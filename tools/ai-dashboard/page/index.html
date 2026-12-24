@@ -149,7 +149,7 @@ function settle(item) {
   return item;
 }
 
-const isAway = (item) => item.id in kept.hidden && kept.hidden[item.id] === item.lastAt && item.state !== "running";
+const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
 /** The tasks that match the filter and the search. */
 function found() {
