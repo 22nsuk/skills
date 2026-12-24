@@ -211,14 +211,15 @@ export async function collectClaude({ home, desktop, since, listAgents = claudeA
   const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
   const sessions = desktop ? desktopSessions(desktop, since) : new Map();
   const projects = path.join(home, "projects");
-  const folders = list(projects);
+  const files = new Map(list(projects).flatMap((folder) =>
+    list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
   const items = [];
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
     const session = sessions.get(id);
     if (!entry && !(session.lastActivityAt >= since)) continue;
     if (session?.isArchived && !(entry?.status === "busy" || entry?.state === "working")) continue;
-    const file = folders.map((folder) => path.join(projects, folder, `${id}.jsonl`)).find((name) => fs.existsSync(name));
+    const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
     if (file && !tail.reply) tail = claudeTail(readTail(file));
     const cwd = entry?.cwd ?? session?.cwd;
