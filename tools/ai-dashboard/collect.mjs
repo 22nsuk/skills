@@ -229,6 +229,7 @@ export async function collectClaude({ home, desktop, since, listAgents = claudeA
       title: oneLine(entry?.name || session?.title || folderName(cwd) || id),
       folder: folderName(cwd),
       lastAt: tail.lastAt ?? time(session?.lastActivityAt) ?? time(entry?.startedAt),
+      app: session?.sessionId ? `claude://claude.ai/epitaxy/${session.sessionId}` : null,
       url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
       ...claudeState(entry, tail, session?.postTurnSummary),
     });
@@ -316,6 +317,7 @@ export async function collectCodex({ home, now, since }) {
       tool: "codex",
       title: oneLine(row.name || row.title || row.id),
       folder: folderName(row.cwd),
+      app: `codex://threads/${row.id}`,
       url: null,
       ...(running ? { children: running } : {}),
       ...state,
@@ -406,6 +408,7 @@ export async function collectMixdog({ home, now, since }) {
         title: oneLine(row.user_name || row.title || row.summary.title || row.id),
         folder: folderName(row.cwd),
         lastAt: Math.max(row.lastAt ?? 0, ...running.map((agent) => agent.lastAt)) || null,
+        app: `mixdog://session/${row.id}`,
         url: null,
         ...(running.length ? { children: running.length } : {}),
         ...state,

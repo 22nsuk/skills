@@ -235,6 +235,8 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     quiet: "running", asksLate: "needs", answered: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
+  assert.deepEqual(["claude:s1", "codex:run", "mixdog:lead"].map((id) => result.items.find((item) => item.id === id).app),
+    [null, "codex://threads/run", "mixdog://session/lead"], "a Claude session the desktop app does not know has only its web link");
 });
 
 test("Claude sessions that are not open come from the desktop app's list", async () => {
@@ -244,7 +246,7 @@ test("Claude sessions that are not open come from the desktop app's list", async
   const add = (id, extra, reply = "끝났습니다.") => {
     jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("assistant", reply, 5, { uuid: `${id}-r` })]);
     fs.mkdirSync(base, { recursive: true });
-    fs.writeFileSync(path.join(base, `local_${id}.json`), JSON.stringify({ cliSessionId: id, title: `제목 ${id}`, cwd: "C:\\work\\Skills",
+    fs.writeFileSync(path.join(base, `local_${id}.json`), JSON.stringify({ sessionId: `local_${id}`, cliSessionId: id, title: `제목 ${id}`, cwd: "C:\\work\\Skills",
       lastActivityAt: NOW - 60_000, isArchived: false, bridgeSessionIds: ["session_01Old", "session_01New"], ...extra }));
   };
   add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인" } });
@@ -256,7 +258,8 @@ test("Claude sessions that are not open come from the desktop app's list", async
   const result = await run({ LOCALAPPDATA: local });
   assert.deepEqual(states(result, "claude"), { open: "needs", closed: "needs" });
   const closed = result.items.find((item) => item.id === "claude:closed");
-  assert.deepEqual([closed.title, closed.folder, closed.url], ["제목 closed", "Skills", "https://claude.ai/code/session_01New"]);
+  assert.deepEqual([closed.title, closed.folder, closed.url, closed.app],
+    ["제목 closed", "Skills", "https://claude.ai/code/session_01New", "claude://claude.ai/epitaxy/local_closed"]);
   const without = await run({ LOCALAPPDATA: dir });
   assert.deepEqual(states(without, "claude"), { open: "done" });
   assert.match(without.sources[0].warning, /not found/);
