@@ -575,18 +575,36 @@ function option(args, short, long) {
   return args[at] === short || args[at] === long ? args[at + 1] ?? null : args[at].slice(args[at].startsWith("--") ? long.length + 1 : 2);
 }
 
+/** A word, or the text that the command line gives the variable it names. One that may have another value stays as it is. */
+function resolve(word, commands) {
+  const name = /^\$(\w+)$/.exec(word ?? "")?.[1].toLowerCase();
+  if (!name) return word;
+  const values = [];
+  for (const [first, ...rest] of commands) {
+    const set = /^\$?(\w+)(\W?=)?/.exec(first);
+    if (/^(for|read|export|local|declare|set-variable|sv)$/i.test(first)) {
+      if (rest.some((one) => one.toLowerCase().replace(/=.*/s, "") === name)) return word;
+    } else if (set?.[1].toLowerCase() === name && (set[2] || rest.length)) { // `$a='b'`, `$a = 'b'` or `a=b`
+      const given = set[2] ? [set[2], first.slice(set[0].length), ...rest].filter(Boolean) : rest;
+      if (given[0] !== "=" || given.length !== 2 || /\$/.test(given[1])) return word;
+      values.push(given[1]);
+    }
+  }
+  return values.length === 1 ? values[0] : word;
+}
+
 /**
  * The title and the repository that a command gives the pull request it creates, each null if it gives none; undefined
- * if it creates none. A repository that only the shell knew, such as one in a variable, is "?".
+ * if it creates none. A repository that only the shell knew is "?".
  */
-function creation(words) {
+function creation(words, commands) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
   if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
-  const given = option(args, "-R", "--repo");
+  const given = resolve(option(args, "-R", "--repo"), commands);
   const repo = given === null ? null : /^(?:https?:\/\/)?(?:[^/\s$]+\/)?([^/\s$]+\/[^/\s$]+?)(?:\.git)?\/?$/.exec(given)?.[1].toLowerCase() ?? "?";
-  return { title: option(args, "-t", "--title"), repo };
+  return { title: resolve(option(args, "-t", "--title"), commands), repo };
 }
 
 /**
@@ -609,7 +627,7 @@ export function mixdogPulls(lines) {
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
         const { commands, clear } = commandsIn(args.command);
-        const creations = commands.map(creation).filter(Boolean);
+        const creations = commands.map((words) => creation(words, commands)).filter(Boolean);
         if (creations.length) calls.set(id, { from: time(item.createdAt), creations, single: clear && commands.length === 1 });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }

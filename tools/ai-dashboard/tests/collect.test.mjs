@@ -211,6 +211,12 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
   for (const [args, repo] of [["-R Me/Shop", "me/shop"], ["-Rme/shop", "me/shop"], ["--repo=https://github.com/me/a.b.git", "me/a.b"], ["--repo github.com/me/shop -t b", "me/shop"], ["-R $repo", "?"], ["--repo=${repo}", "?"], ["-R $(cat a)", "?"], ["", null]]) {
     assert.equal(found(`gh pr create -t a ${args}`).creations[0].repo, repo, args);
   }
+  const variable = (before, word = "$repo") => { const [one] = found(`${before}\ngh pr create -t "${word.replace("repo", "t")}" -R ${word}`).creations; return [one.repo, one.title]; };
+  for (const before of ["$repo='me/shop'; $t = 'a b'; $repo", "$Repo = 'me/shop'\n$T='a b'", "repo=me/shop\nt='a b'"]) assert.deepEqual(variable(before), ["me/shop", "a b"], before);
+  for (const set of ["$repo = gh repo view --jq .x", "$repo='me/shop'; $repo='me/other'", "$repo='me/shop'; $repo += 'x'", "$repo = \"$owner/shop\"", "$repo = 'me/' + $name", "$repo = (cat a)",
+    "$repo='me/shop'; foreach ($repo in 'me/a', 'me/b') { }", "repo=me/shop; read repo", "repo=me/shop; for repo in me/a me/b; do", "$other='me/shop'"]) {
+    assert.deepEqual(variable(set), ["?", "$t"], set);
+  }
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
   assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
   assert.deepEqual(printed(`[exit code: 0]\r\n${exists.replace("\n", "\r\n")}\r\n${url(5)}\r\n`), [], "and shown again by a later command");
