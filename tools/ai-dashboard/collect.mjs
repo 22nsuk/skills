@@ -109,7 +109,7 @@ export function readTail(file, bytes = TAIL_BYTES) {
     const { size } = fs.fstatSync(fd);
     const magic = Buffer.alloc(4);
     fs.readSync(fd, magic, 0, 4, 0);
-    // Codex compresses old records and may keep their name.
+    // Codex compresses old records, with or without a new name.
     if (magic.equals(ZSTD)) return parseLines(zstdDecompressSync(fs.readFileSync(file)).subarray(-bytes).toString("utf8").split("\n"));
     const start = Math.max(0, size - bytes);
     const buffer = Buffer.alloc(size - start);
@@ -330,14 +330,14 @@ const textOf = (content) =>
 
 // What a command such as /compact leaves behind. A skill command starts with <command-message> and is real input.
 const COMMAND_RECORD = /^\s*<(command-name|local-command-)/;
-/** Who a user record is from, as the app says: "human", "task-notification", "peer" and others, or null in older records. */
+/** Who a user record is from, as the app says: "human", "sdk", "task-notification", "peer" and others, or null in older records. */
 const originOf = (record) => record.origin?.kind ?? record.turnOrigin?.kind ?? record.turnOrigin ?? null;
-/** Whether a user record tells that something in the background ended. The session goes on after it, unasked. */
-const isNotice = (record, text) => /^task[-_]notification$/.test(originOf(record) ?? "") || /^\s*<task-notification>/.test(text);
+/** Whether a user record is from the app or another session: news of what it started, a report. The session goes on after it. */
+const isNotice = (record, text) => !["human", "sdk", null].includes(originOf(record)) || /^\s*<task-notification>/.test(text);
 
 /** Whether a user record is something the person wrote, not a tool result, command output, notice or summary. */
 function fromPerson(record) {
-  if (record.isMeta || record.isCompactSummary || !["human", null].includes(originOf(record))) return false;
+  if (record.isMeta || record.isCompactSummary) return false;
   const text = textOf(record.message?.content);
   return Boolean(text.trim()) && !COMMAND_RECORD.test(text) && !isNotice(record, text);
 }
@@ -365,11 +365,12 @@ function followJobs(jobs, record) {
 
 /**
  * The last reply in a transcript that the person has not answered, when it was written, and the session's link id.
- * `earlier` is what a turn before it asked, if the session has gone on only because something in the background ended.
+ * `earlier` is what a turn before it asked, if since then only the app or another session made the session go on.
+ * `heard` tells whether the person wrote anything in these records.
  */
 export function claudeTail(records) {
   let isTurnOver = false;
-  const tail = { earlier: null, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
+  const tail = { earlier: null, heard: false, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
   for (const record of records) {
     followJobs(tail.jobs, record);
     if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
@@ -379,7 +380,7 @@ export function claudeTail(records) {
       if (text.trim()) Object.assign(tail, { reply: text, replyId: record.uuid ?? null, repliedAt: time(record.timestamp), command: false });
       isTurnOver = record.message?.stop_reason !== "tool_use";
     } else if (fromPerson(record)) {
-      Object.assign(tail, { reply: null, replyId: null, repliedAt: null, earlier: null }); // Its question is answered.
+      Object.assign(tail, { reply: null, replyId: null, repliedAt: null, earlier: null, heard: true }); // Its question is answered.
     } else if (text.trim()) {
       if (/^\s*<command-name>/.test(text)) tail.command = true;
       const ask = isTurnOver && isNotice(record, text) ? findAsk(tail.reply) : null;
@@ -534,7 +535,9 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
     // The start of what runs in the background may lie further back. It matters only while the session is open and idle.
-    if (file && (!tail.reply || mayWait(entry, summaryOf(session, tail.replyId)))) tail = claudeTail(readTail(file));
+    // So may a question that nobody has answered.
+    const isOwn = !session?.remoteControlSpawn && !session?.spawnedFrom;
+    if (file && (!tail.reply || (isOwn && !tail.heard && !findAsk(tail.reply)) || mayWait(entry, summaryOf(session, tail.replyId)))) tail = claudeTail(readTail(file));
     // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
@@ -620,7 +623,7 @@ export function codexParent(source) {
 
 function codexTail(file, now) {
   try {
-    return codexFacts(readTail(file), now);
+    return codexFacts(readTail(fs.existsSync(file) ? file : `${file}.zst`), now);
   } catch {
     return codexFacts([], now);
   }
@@ -698,7 +701,7 @@ function mixdogReply(db, home, session) {
       const frame = Buffer.alloc(row.frame_len);
       const text = frame.toString("utf8", 0, fs.readSync(fd, frame, 0, frame.length, row.frame_offset));
       const record = JSON.parse(text.slice(text.indexOf("{")));
-      if (record.role === "user" && (record.prompt ?? record.body?.inline?.prompt)) return ""; // The app's own messages have none.
+      if (record.role === "user" && record.prompt) return ""; // The app's own messages have none.
       const content = record.role === "assistant" ? textOf(record.body?.inline?.content) : "";
       if (content.trim()) return content;
     } finally {

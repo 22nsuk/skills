@@ -69,7 +69,7 @@ test("claudeTail finds the reply the person has not answered", () => {
   const ask = say("assistant", "푸시할까요?", 3, { uuid: "r1" });
   const reply = (...records) => claudeTail([ask, ...records]).reply;
   assert.deepEqual(claudeTail([ask]), 
-    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map(), earlier: null });
+    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map(), earlier: null, heard: false });
   assert.equal(reply(say("user", "응", 2)), null);
   assert.equal(reply(say("user", "응", 2, { turnOrigin: { kind: "human" } })), null);
   assert.equal(reply(say("user", "<command-message>review</command-message>", 2)), null, "a skill command is a new task");
@@ -97,6 +97,8 @@ test("a question stays open while only notices make the session go on", () => {
   const facts = claudeFacts(null, claudeTail([ask, notice, done]), undefined);
   assert.deepEqual(facts, { aside: { reason: "earlier", ask: "푸시할까요?", at: NOW - 9 * 60_000 } });
   assert.equal(state([ask, notice, done, notice, done]).reason, "earlier", "after a second one too");
+  for (const from of [{ isMeta: true, turnOrigin: { kind: "host_synthetic" } }, { origin: { kind: "peer" } }]) assert.equal(state([ask, say("user", "보고", 5, from), done]).reason, "earlier", "a session it started reports");
+  assert.equal(state([ask, say("user", "계속해", 5, { turnOrigin: "sdk" }), done]).state, "done", "a program speaks for the person");
   assert.equal(state([ask, say("user", "응", 6), notice, done]).state, "done", "the person answered");
   assert.equal(state([ask, notice, say("assistant", "병합할까요?", 4)]).ask, "병합할까요?", "it asked something else");
   assert.equal(state([{ ...ask, message: { ...ask.message, stop_reason: "tool_use" } }, notice, done]).state, "done", "it asked itself and went on");
@@ -416,6 +418,10 @@ function codexHome(dir) {
   add("follow", "vscode", "mcp_app_follow_up", [event("task_complete", 4)]);
   add("gone", "vscode", "user", [], { minutes: 60 * 48 });
   fs.rmSync(path.join(home, "rollout-gone.jsonl"));
+  add("packed", "vscode", "user", [message("assistant", "적용할까요?", 60 * 48), event("task_complete", 60 * 48)], { minutes: 60 * 48 });
+  const packed = path.join(home, "rollout-packed.jsonl");
+  fs.writeFileSync(`${packed}.zst`, zstdCompressSync(fs.readFileSync(packed)));
+  fs.rmSync(packed);
   add("exec", "exec", null, [event("task_started", 1)]);
   add("old", "vscode", "user", [event("task_complete", 4)], { minutes: 60 * 24 * 30 });
   add("archived", "vscode", "user", [event("task_complete", 4)], { archived: 1 });
@@ -440,7 +446,7 @@ function mixdogHome(dir, version) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       let offset = 0;
       log.forEach(([role, content, prompt], i) => {
-        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, body: { inline: { content, prompt } } })}\n`);
+        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, prompt, body: { inline: { content } } })}\n`);
         fs.appendFileSync(file, frame);
         db.prepare("INSERT INTO history VALUES (?,?,?,?,?,?)").run(id, i, null, 0, offset, frame.length);
         offset += frame.length;
@@ -470,7 +476,7 @@ function mixdogHome(dir, version) {
   const preview = { lastMessagePreview: "긴 답변의 앞부분" };
   add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
   add("answered", ["completed"], { summary: { lastMessagePreview: "할까요?" }, log: [["assistant", "할까요?"], ["user", "응"], ["assistant", "끝."]] });
-  add("wordless", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "응", "응"], ["assistant", ""]] });
+  add("wordless", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "응", {}], ["assistant", ""]] });
   add("noticed", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "에이전트가 끝났습니다."], ["assistant", ""]] });
   add("approve", ["started"]);
   add("filed", ["completed"], { archived: 1 });
@@ -497,7 +503,7 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     [["claude", true, undefined], ["codex", true, undefined], ["mixdog", true, undefined]]);
   const claude = result.items.find((item) => item.tool === "claude");
   assert.deepEqual([claude.title, claude.folder, claude.reason, claude.url], ["정리", "skills", "tidy", "https://claude.ai/code/session_01Ab"]);
-  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", ancient: "running", follow: "done", gone: "done" });
+  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", ancient: "running", follow: "done", gone: "done", packed: "needs" });
   assert.equal(result.items.find((item) => item.id === "codex:parent").children, 1);
   assert.equal(result.items.find((item) => item.id === "codex:top").children, 1, "an agent started by an agent");
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
@@ -630,12 +636,17 @@ test("Claude sessions that are not open come from the desktop app's list", async
   add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인" } });
   jsonl(path.join(dir, ".claude", "projects", "p", "open.jsonl"), [{ type: "user", timestamp: new Date(NOW).toISOString(), toolUseResult: { backgroundTaskId: "b1" }, message: { content: [] } },
     { type: "system", content: "x".repeat(300_000) }, say("assistant", "기다립니다.", 5, { uuid: "open-r" })]);
+  // So was what it asked, and only a notice has made it go on.
+  add("asked", {});
+  jsonl(path.join(dir, ".claude", "projects", "p", "asked.jsonl"), [say("assistant", "병합할까요?", 9), say("user", "끝", 8, { origin: { kind: "task-notification" } }),
+    { type: "system", content: "x".repeat(300_000) }, say("assistant", "빌드가 끝났습니다.", 5)]);
   const more = await run({ LOCALAPPDATA: local });
   const one = (id) => more.items.find((item) => item.id === `claude:${id}`);
   assert.deepEqual(["child", "grandchild", "loop", "closed"].map((id) => one(id).parent), ["claude:closed", "claude:child", undefined, undefined], "past one that is archived");
   assert.deepEqual(["job1", "job2"].map((id) => [one(id).title, one(id).spawned, one(id).repos, one(id).state]),
     [["링크를 고쳐줘", true, ["shop"], "done"], ["PR을 보여줘", true, ["shop"], "done"]], "the project chat has its result");
   assert.deepEqual([one("alone").title, one("named").title], ["하나뿐인 일", "따로 붙인 제목"]);
+  assert.deepEqual([one("asked").reason, one("asked").ask], ["earlier", "병합할까요?"]);
   assert.deepEqual([one("open").state, one("open").reason], ["running", "background"]);
   add("open", {});
   const without = await run({ LOCALAPPDATA: dir });
