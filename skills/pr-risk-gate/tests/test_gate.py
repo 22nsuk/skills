@@ -835,7 +835,48 @@ def headed(number, files, **extra):
     return raw_pr(number, files, **({"head": {"sha": sha(number), "repo": {"full_name": "o/r"}}} | extra))
 
 
+def review(text, commit, *, auto=True, **extra):
+    """자동 리뷰 하나. PR 작성자와 같은 계정이 의견(COMMENTED)으로 남긴다."""
+    mark = f"\n\n<!-- dot-automatic-review: repo=o/r pr=1 head={commit} -->" if auto else ""
+    return {"user": {"login": "me"}, "state": "COMMENTED", "author_association": "OWNER", "commit_id": commit,
+            "body": text + mark} | extra
+
+
 ENFORCE = gate.Config({"mode": "enforce"})
+
+
+class Calls(unittest.TestCase):
+    """gh를 부르는 자리. 실제 프로세스 대신 정해 둔 답을 돌려준다."""
+
+    def replies(self, *replies):
+        done = [subprocess.CompletedProcess([], code, stdout.encode(), stderr.encode()) for code, stdout, stderr in replies]
+        for patcher in (mock.patch.object(gate.subprocess, "run", side_effect=done), mock.patch.object(gate.time, "sleep")):
+            started = patcher.start()
+            self.addCleanup(patcher.stop)
+            yield started
+
+    def test_reads_are_retried_after_a_passing_failure(self):
+        broken, busy = (1, "", "unexpected end of JSON input"), (1, "", "gh: No server is currently available (HTTP 503)")
+        ran, slept = self.replies(broken, busy, (0, '{"ok": 1}', ""))
+        self.assertEqual(gate.gh("repos/o/r"), {"ok": 1})
+        self.assertEqual((ran.call_count, slept.call_count), (3, 2))
+
+    def test_retries_end_and_never_repeat_a_write_or_a_refusal(self):
+        busy = (1, "", "gh: busy (HTTP 502)")
+        for method, replies, times in (("GET", [busy] * 4, 3), ("PUT", [busy] * 2, 1), ("POST", [busy] * 2, 1),
+                                       ("GET", [(1, "", "gh: Not Found (HTTP 404)")] * 2, 1)):
+            with self.subTest(method=method, times=times):
+                ran, _ = self.replies(*replies)
+                with self.assertRaises(gate.GateError):
+                    gate.gh("repos/o/r", method=method)
+                self.assertEqual(ran.call_count, times)
+
+    def test_a_refusal_written_over_several_lines_keeps_its_reason(self):
+        # 실제로 겪었다. 마지막 줄만 보면 " (HTTP 405)"만 남아 이유를 알 수 없었다.
+        list(self.replies((1, "", "gh: Repository rule violations found\n\nHead branch is out of date\n\n (HTTP 405)\n")))
+        with self.assertRaises(gate.GateError) as caught:
+            gate.gh("repos/o/r/pulls/1/merge", method="PUT", data={})
+        self.assertIn("Repository rule violations found Head branch is out of date (HTTP 405)", str(caught.exception))
 
 
 def raw_pr(number, files, **extra):
@@ -1005,8 +1046,79 @@ class GitHubSide(unittest.TestCase):
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertEqual(fake.did("GRAPHQL"), [("GRAPHQL", "disable")])  # 사람이 켠 자동 머지는 그대로 둔다
         self.assertIn("예전 판이 켠 GitHub 자동 머지를 껐어요", fake.comment(1))
-        self.assertIn("머지하지 못했어요. (gh 실패 (exit 1): gh: Pull Request is not mergeable (HTTP 405))", fake.comment(1))
+        self.assertIn("머지하지 못했어요.", fake.comment(1))
+        self.assertIn("(GitHub의 답: Pull Request is not mergeable (HTTP 405))", fake.comment(1))
         self.assertEqual(fake.pulls[1]["state"], "open")
+
+    def test_refused_merge_says_why_and_what_to_do(self):
+        cases = [("behind", "브랜치가 뒤처짐", "gh api -X PUT repos/o/r/pulls/1/update-branch"), ("dirty", "충돌", "충돌을 풀어"),
+                 ("blocked", "규칙이 막음", "브랜치 규칙이 막았어요"), ("unknown", "머지 실패", "이유를 확인한 뒤")]
+        for state, short, todo in cases:
+            with self.subTest(state=state):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"], mergeable_state=state)]))
+                fake.merge_error = "gh 실패 (exit 1): gh: Repository rule violations found (HTTP 405)"
+                out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+                self.assertIn(todo, fake.comment(1))
+                self.assertIn("Repository rule violations found", fake.comment(1))
+                self.assertIn(f"| {short} |", out(gate.sweep, "o/r", CFG, merge=True)[1])
+                self.assertFalse(fake.did("PUT", "update-branch"))  # 알려 주기만 하고 브랜치를 바꾸지 않는다
+        # 거절된 사이 다른 곳에서 머지됐거나 새 커밋이 올라왔으면 그렇게 적는다.
+        for change, said in ((lambda pull: pull.update(merged=True), "먼저 머지했어요"),
+                             (lambda pull: pull["head"].update(sha="f" * 40), "새 커밋이 올라왔어요")):
+            fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+            fake.merge_error = "gh 실패 (exit 1): gh: Head branch was modified (HTTP 409)"
+            fake.before.append(("/merge", lambda: change(fake.pulls[1])))
+            out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+            self.assertIn(said, fake.comment(1))
+
+    def test_a_blocking_review_stops_the_merge_and_no_review_does_not(self):
+        # 자동 리뷰는 작성자와 같은 계정이라 "변경 요청"이 아니라 의견으로 온다. 리뷰가 없는 PR은 그대로 머지한다.
+        fake = self.use(FakeGitHub([headed(n, ["README.md"]) for n in (1, 2, 3)]))
+        fake.reviews[2] = [review("1. **[P2] 기록이 사라집니다.**", "a", html_url="https://github.com/o/r/pull/2#r1")]
+        fake.reviews[3] = [review("**[P3] 문구**", "a")]
+        for number in (1, 2, 3):
+            out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)
+        self.assertEqual([number for number, *_ in fake.merged], [1, 3])
+        self.assertIn("[독립 리뷰](https://github.com/o/r/pull/2#r1)가 막고 있어서 머지하지 않아요 (P2 지적)", fake.comment(2))
+        self.assertIn("리뷰가 막음 |", out(gate.sweep, "o/r", CFG, merge=True)[1])
+        self.assertEqual(len(fake.merged), 2)
+        # CI가 아직 돌고 있어도 막는 리뷰를 먼저 알린다.
+        fake.checks[sha(2)] = "pending"
+        out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
+        self.assertIn("막고 있어서", fake.comment(2))
+        # 고친 커밋의 리뷰에 막을 지적이 없으면 풀린다.
+        fake.checks[sha(2)] = "success"
+        fake.reviews[2].append(review("기존 P2 해소.", "b"))
+        out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
+        self.assertEqual(fake.merged[-1], (2, sha(2), "squash"))
+
+    def test_review_block_is_cleared_only_by_a_later_verdict(self):
+        def held(*reviews):
+            return bool(gate.review_block(reviews, CFG.trusted))
+        block = review("[P1] 데이터 손실", "a")
+        self.assertFalse(held())
+        self.assertTrue(held(block))
+        # 판정이 없는 리뷰(빈 답글, 사람의 의견)는 막지도 풀지도 않는다.
+        self.assertTrue(held(block, review("", "b", auto=False)))
+        self.assertFalse(held(review("[P1] 이런 뜻인가요?", "a", auto=False)))
+        # 같은 커밋에 덧붙인 자동 리뷰는 고친 결과가 아니다. 다른 커밋을 본 리뷰나 pass 표식은 푼다.
+        self.assertTrue(held(block, review("[P3] 문구", "a")))
+        self.assertFalse(held(block, review("[P3] 문구", "b")))
+        self.assertFalse(held(block, review("확인함 <!-- gate:review pass -->", "a", auto=False)))
+        self.assertTrue(held(review("해소", "a"), review("[P2, 차단] 새 문제", "b")))
+        self.assertFalse(held(review("[P3, 비차단] 문구", "a")))
+        # 표식이 있으면 심각도보다 표식을 따른다. 둘 다 있으면 막는다.
+        self.assertTrue(held(review("고쳐 주세요 <!-- gate:review block -->", "a", auto=False)))
+        # 표식으로 막은 것은 다른 리뷰어의 것일 수 있다. 자동 리뷰가 깨끗해도 남고, pass 표식만 푼다.
+        marked = review("<!-- gate:review block -->", "a", auto=False)
+        self.assertTrue(held(marked, review("문제 없음", "b")))
+        self.assertTrue(held(marked, review("[P2] x", "b"), review("해소", "c")))
+        self.assertFalse(held(marked, review("<!-- gate:review pass -->", "b", auto=False)))
+        self.assertFalse(held(review("[P2] 받아들임 <!-- gate:review pass -->", "a")))
+        self.assertTrue(held(review("<!-- gate:review pass --> <!-- gate:review block -->", "a")))
+        # 신뢰하지 않는 작성자의 리뷰는 막지도 풀지도 못한다.
+        self.assertFalse(held(review("[P1] x", "a", author_association="NONE")))
+        self.assertTrue(held(block, review("<!-- gate:review pass -->", "b", author_association="CONTRIBUTOR")))
 
     def test_merge_refuses_untrusted_runs_and_bad_input(self):
         # pull_request로 돌면 워크플로 파일이 PR 쪽 사본이다. 거기서는 분류만 하고 merge 명령은 거절한다.
@@ -1882,6 +1994,7 @@ class Install(unittest.TestCase):
             self.assertIn('    workflows: ["CI", "PR Risk Gate"]\n', merge.read_text(encoding="utf-8"))  # 예약 실행만 하는 것은 빼고
             self.assertIn("  contents: read\n", workflow.read_text(encoding="utf-8"))
             self.assertNotIn("contents: write", workflow.read_text(encoding="utf-8"))
+            self.assertIn("  pull_request_review:\n", workflow.read_text(encoding="utf-8"))  # 이벤트를 고를 때 함께 바뀌지 않는다
             # 분류 워크플로는 머지하지 않으니, enforce여도 이벤트를 바꿀 수 있다.
             self.assertIn("pull_request → pull_request_target",
                           self.run_install(repo.root, "--event", "pull_request_target", "--apply").stdout)
@@ -1983,6 +2096,8 @@ class Install(unittest.TestCase):
         self.assertNotIn("head.ref", text)
         self.assertNotIn("secrets.", text)
         self.assertIn("python3 -I ", text)
+        # 막던 리뷰가 풀리면 이 워크플로가 돌고, 그 끝에 병합 워크플로가 깨어 다시 확인한다.
+        self.assertIn("  pull_request_review:\n    types: [submitted, edited, dismissed]\n", text)
 
     def test_workflow_passes_on_the_pr_that_installs_the_gate(self):
         text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")
