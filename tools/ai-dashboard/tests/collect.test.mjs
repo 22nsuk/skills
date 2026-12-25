@@ -437,6 +437,8 @@ function mixdogHome(dir, version) {
   add("unread", ["completed"], { summary: { messageCount: 4, readState: { messageCount: 2 } } });
   add("read", ["completed"], { activity: NOW - 9 * 60_000, summary: { messageCount: 4, readState: { messageCount: 4 } } });
   add("asks", ["completed"], { summary: { lastMessagePreview: "어느 쪽으로 할까요?" } });
+  add("asksOn", ["completed"], { summary: { lastMessagePreview: "어느 쪽으로 할까요?" } });
+  add("helper", ["started"], { parent: "asksOn" });
   const preview = { lastMessagePreview: "긴 답변의 앞부분" };
   add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
   add("answered", ["completed"], { summary: { lastMessagePreview: "할까요?" }, log: [["assistant", "할까요?"], ["user", "응"], ["assistant", "끝."]] });
@@ -470,7 +472,7 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
   assert.equal(result.items.find((item) => item.id === "codex:top").children, 1, "an agent started by an agent");
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
   assert.deepEqual(states(result, "mixdog"), {
-    lead: "running", top: "running", ancient: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", approve: "needs",
+    lead: "running", top: "running", ancient: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", asksOn: "needs", approve: "needs",
     quiet: "running", asksLate: "needs", answered: "done", unread: "check", read: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
