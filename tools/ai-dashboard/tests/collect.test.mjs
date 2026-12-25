@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, pullsIn, readDb, readPulls, readTail, snapshot, toAscii,
+  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readPulls, readTail, snapshot, toAscii,
 } from "../collect.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -240,8 +240,10 @@ function codexHome(dir) {
   add("parent", "vscode", "user", [event("task_complete", 4)]);
   add("child", spawned("parent"), "subagent", [event("task_started", 1)]);
   add("top", "vscode", "user", [event("task_complete", 4)]);
-  add("middle", spawned("top"), "subagent", [event("task_complete", 3)]);
+  add("middle", spawned("top"), "subagent", [event("task_complete", 60 * 25)], { minutes: 60 * 25 });
   add("deep", spawned("middle"), "subagent", [event("task_started", 1)]);
+  add("ancient", "vscode", "user", [event("task_complete", 60 * 24 * 30)], { minutes: 60 * 24 * 30 });
+  add("late", spawned("ancient"), "subagent", [event("task_started", 1)]);
   add("follow", "vscode", "mcp_app_follow_up", [event("task_complete", 4)]);
   add("gone", "vscode", "user", [], { minutes: 60 * 48 });
   fs.rmSync(path.join(home, "rollout-gone.jsonl"));
@@ -280,6 +282,12 @@ function mixdogHome(dir, version) {
   add("lead", ["completed"]);
   add("agent", ["completed", "started"], { parent: "lead" });
   add("grandchild", ["started"], { parent: "agent" });
+  add("top", ["completed"], { minutes: 6 });
+  add("middle", ["completed"], { parent: "top", minutes: 60 * 25 });
+  add("deep", ["started"], { parent: "middle" });
+  add("ancient", ["completed"], { minutes: 60 * 24 * 30 });
+  add("late", ["started"], { parent: "ancient" });
+  add("old", ["completed"], { minutes: 60 * 24 * 30, summary: { lastMessagePreview: "할까요?" } });
   add("stuck", ["started"], { minutes: 30 });
   add("quiet", ["started"], { minutes: 15 });
   add("empty", [], { count: 0 });
@@ -313,18 +321,69 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     [["claude", true, undefined], ["codex", true, undefined], ["mixdog", true, undefined]]);
   const claude = result.items.find((item) => item.tool === "claude");
   assert.deepEqual([claude.title, claude.folder, claude.reason, claude.url], ["정리", "skills", "tidy", "https://claude.ai/code/session_01Ab"]);
-  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", follow: "done", gone: "done" });
+  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", ancient: "running", follow: "done", gone: "done" });
   assert.equal(result.items.find((item) => item.id === "codex:parent").children, 1);
   assert.equal(result.items.find((item) => item.id === "codex:top").children, 1, "an agent started by an agent");
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
   assert.deepEqual(states(result, "mixdog"), {
-    lead: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", approve: "needs",
+    lead: "running", top: "running", ancient: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", approve: "needs",
     quiet: "running", asksLate: "needs", answered: "done", unread: "check", read: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
   assert.equal(result.items.find((item) => item.id === "mixdog:read").lastAt, NOW - 9 * 60_000, "updated_at moves on after a turn");
   assert.deepEqual(["claude:s1", "codex:run", "mixdog:lead"].map((id) => result.items.find((item) => item.id === id).app),
     [null, "codex://threads/run", "mixdog://session/lead"], "a Claude session the desktop app does not know has only its web link");
+});
+
+test("the period of the list does not cut the line from a running agent to its task", async () => {
+  const dir = tempDir();
+  codexHome(dir);
+  mixdogHome(dir, 22);
+  for (const days of [1, 3]) {
+    const result = await take({ homedir: dir, days, listAgents: async () => [] });
+    for (const id of ["codex:top", "mixdog:top", "codex:ancient", "mixdog:ancient"]) {
+      const item = result.items.find((one) => one.id === id);
+      assert.deepEqual([item?.state, item?.children], ["running", 1], `${id} over ${days} days`);
+    }
+    assert.ok(!result.items.some((item) => item.id.endsWith(":old")));
+  }
+});
+
+test("a pull request that a command line only looked up is not the session's", async () => {
+  const dir = tempDir();
+  mixdogHome(dir, 22);
+  const log = path.join(dir, ".mixdog", "data", "sessions", "lead", "log.000000");
+  const START = NOW - 60 * 60_000;
+  const run = async (command, output, askGitHub) => {
+    const line = (inline) => `0001 0002 0000abcd 0000abcd ${JSON.stringify({ body: { inline } })}\n`;
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, line({ createdAt: START, toolCalls: [{ id: "a", name: "shell", arguments: { command } }] })
+      + line({ toolCallId: "a", content: output, toolTiming: { resultCompletedAt: START + 30_000 } }));
+    const result = await take({ homedir: dir, prs: true, listAgents: async () => [], askGitHub });
+    const { prs } = result.items.find((item) => item.id === "mixdog:lead");
+    for (const pull of prs) assert.ok(!("made" in pull) && !("createdAt" in pull));
+    return prs.map((pull) => pull.number);
+  };
+  // 11 was created by the command, 12 a day before it.
+  const created = { 11: START + 10_000, 12: START - 24 * 60 * 60_000 };
+  const github = async (input) => Object.fromEntries([...JSON.parse(input).query.matchAll(/(p\d+): [^{]*{\s*pullRequest\(number: (\d+)\)/g)]
+    .map(([, key, number]) => [key, { pullRequest: { state: "OPEN", title: "", createdAt: new Date(created[number]).toISOString() } }]));
+  const down = async () => { throw new Error("offline"); };
+  const both = "gh pr create --fill; gh pr view 12 --json url --jq .url";
+  assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, github), [11]);
+  assert.deepEqual(await run(both, `[exit code: 0]\npull request create failed\n${url(12)}`, github), []);
+  assert.deepEqual(await run("gh pr create; cat prs.txt", `${url(11)}\n${url(12)}`, github), [11]);
+  assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, down), [], "GitHub cannot say which one was created");
+  assert.deepEqual(await run("git push && gh pr create --fill", url(11), down), [11], "gh ran once");
+});
+
+test("opened", () => {
+  const made = [{ from: NOW, to: NOW + 1000, alone: false }];
+  assert.equal(opened({}), true, "the app says so itself");
+  assert.equal(opened({ made, createdAt: NOW + 500 }), true);
+  assert.equal(opened({ made, createdAt: NOW - 3 * 60_000 }), false);
+  assert.equal(opened({ made: [...made, { from: NOW - 200_000, to: NOW - 170_000, alone: false }], createdAt: NOW - 180_000 }), true, "any of its commands");
+  assert.equal(opened({ made: [{ from: null, to: null, alone: true }], createdAt: NOW }), true, "a log without times");
 });
 
 test("Claude sessions that are not open come from the desktop app's list", async () => {

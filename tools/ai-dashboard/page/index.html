@@ -282,8 +282,9 @@ async function loadPulls() {
   pullsBusy = true; pullsAt = Date.now();
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"]));
-    pulls = Object.fromEntries(next.items.map((item) => [item.id, item.prs ?? []]));
-    pullsNote = next.prError ? `깃허브에서 PR 상태를 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
+    const read = Object.fromEntries(next.items.map((item) => [item.id, item.prs ?? []]));
+    pulls = next.prError ? { ...read, ...pulls } : read; // Without GitHub, what it said before is better.
+    pullsNote = next.prError ? `깃허브에서 PR 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {

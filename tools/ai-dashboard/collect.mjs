@@ -196,7 +196,7 @@ export async function readPulls(pulls, ask = gh) {
   for (let start = 0; start < groups.length; start += 100) {
     const part = groups.slice(start, start + 100);
     const fields = part.map(([{ owner, repo, number }], i) => `p${i}: repository(owner: "${owner}", name: "${repo}") {
-      pullRequest(number: ${number}) { state isDraft mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }`);
+      pullRequest(number: ${number}) { state isDraft createdAt mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }`);
     const data = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
     part.forEach((same, i) => {
       const found = data[`p${i}`]?.pullRequest;
@@ -204,7 +204,7 @@ export async function readPulls(pulls, ask = gh) {
       const open = found.state === "OPEN";
       const checks = CHECKS[found.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
       const state = { state: open && found.isDraft ? "draft" : found.state.toLowerCase(), title: oneLine(found.title),
-        endedAt: time(found.mergedAt ?? found.closedAt),
+        createdAt: time(found.createdAt), endedAt: time(found.mergedAt ?? found.closedAt),
         ...(open && checks ? { checks } : {}), ...(open && found.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
       for (const pull of same) Object.assign(pull, state);
     });
@@ -440,22 +440,20 @@ export async function collectCodex({ home, now, since, prs }) {
   if (!fs.existsSync(file)) throw new Error("state_5.sqlite not found");
   const pulls = new Map();
   const rows = await readDb(file, (db) => {
-    const found = db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at
-      FROM threads WHERE archived = 0 AND updated_at >= ? ORDER BY updated_at DESC`).all(Math.floor(since / 1000));
     if (prs) {
       // Its payload may be a pull request, or a finished worktree with the ones opened from it.
-      const attached = db.prepare(`SELECT payload FROM thread_attachments
-        WHERE thread_id = ? AND attachment_type IN ('pull_request', 'archived_worktree') ORDER BY created_at DESC, id`);
-      for (const row of found) pulls.set(row.id, pullsIn(...attached.all(row.id).map((one) => one.payload)));
+      const attached = db.prepare(`SELECT thread_id, payload FROM thread_attachments
+        WHERE attachment_type IN ('pull_request', 'archived_worktree') ORDER BY created_at DESC, id`).all();
+      for (const [id, found] of Map.groupBy(attached, (one) => one.thread_id)) pulls.set(id, pullsIn(...found.map((one) => one.payload)));
     }
-    return found;
+    // All of them, however old: an agent that runs now may have been started by one that has been still for days.
+    return db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at, archived
+      FROM threads ORDER BY updated_at DESC`).all();
   });
-  const mine = rows.filter((row) => row.thread_source === "user"
-    || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source)));
   const parents = new Map(rows.map((row) => [row.id, codexParent(row.source)]));
   const children = new Map();
   for (const row of rows) {
-    if (!parents.get(row.id) || row.updated_at * 1000 < now - 60 * MINUTE) continue;
+    if (!parents.get(row.id) || row.archived || row.updated_at * 1000 < now - 60 * MINUTE) continue;
     if (codexTail(row.rollout_path, now).state !== "running") continue;
     // An agent may have been started by another agent: it counts for every task above it.
     const above = new Set([row.id]);
@@ -464,6 +462,8 @@ export async function collectCodex({ home, now, since, prs }) {
       children.set(id, (children.get(id) ?? 0) + 1);
     }
   }
+  const mine = rows.filter((row) => !row.archived && (row.updated_at * 1000 >= since || children.has(row.id))
+    && (row.thread_source === "user" || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source))));
   const items = mine.map((row) => {
     let state = codexTail(row.rollout_path, now);
     // Old records are compressed or removed. A task that has been still for a day is not running.
@@ -478,7 +478,7 @@ export async function collectCodex({ home, now, since, prs }) {
       app: `codex://threads/${row.id}`,
       url: null,
       ...(running ? { children: running } : {}),
-      ...(prs ? { prs: pulls.get(row.id) } : {}),
+      ...(prs ? { prs: pulls.get(row.id) ?? [] } : {}),
       ...state,
       lastAt: state.lastAt ?? row.updated_at * 1000,
     };
@@ -508,9 +508,9 @@ function mixdogReply(db, home, session) {
 }
 
 /**
- * The addresses `gh pr create` printed for what it created. Each stands alone on a line, but so does the one of a pull
- * request that was there already, below a line that says so. The exit code cannot tell them apart: it is that of the
- * whole command line, which often goes on after `gh`.
+ * The addresses in the output of a command line with `gh pr create` that may be of what it created. Each stands alone
+ * on a line, but so does the one of a pull request that was there already, below a line that says so. The exit code
+ * cannot tell them apart: it is that of the whole command line, which often goes on after `gh`.
  */
 function createdIn(text) {
   const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -519,11 +519,15 @@ function createdIn(text) {
   return alone.filter((line) => !existing.has(line)).join("\n");
 }
 
-/** The pull requests a Mixdog session opened, from what its `gh pr create` commands printed. */
+/**
+ * The pull requests a Mixdog session may have opened, from what its `gh pr create` commands printed. The same command
+ * line may have looked up others, so each carries in `made` when its commands ran and whether `gh` was run only once;
+ * `opened` decides with that.
+ */
 export function mixdogPulls(lines) {
-  const calls = new Set();
-  const tasks = new Set(); // A long command goes on in the background, and a later `task` call has its output.
-  const printed = [];
+  const calls = new Map();
+  const tasks = new Map(); // A long command goes on in the background, and a later `task` call has its output.
+  const pulls = new Map();
   for (const line of lines) {
     if (!/pr\W+create/.test(line) && !(tasks.size && line.includes('"toolCalls"')) && !(calls.size && line.includes('"toolCallId"'))) continue;
     let item;
@@ -533,15 +537,32 @@ export function mixdogPulls(lines) {
       continue; // Being written.
     }
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
-      if ((name === "shell" && /pr\W+create/.test(args?.command)) || (name === "task" && tasks.has(args?.task_id))) calls.add(id);
+      if (name === "shell" && /pr\W+create/.test(args?.command)) {
+        calls.set(id, { from: time(item.createdAt), alone: args.command.match(/\bgh\b/gi)?.length === 1 });
+      } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
-    if (!calls.delete(item?.toolCallId)) continue;
+    const call = calls.get(item?.toolCallId);
+    if (!call) continue;
+    calls.delete(item.toolCallId);
     const text = textOf(item.content);
     const task = /^task_id:\s*(\S+)/m.exec(text)?.[1];
-    if (task) tasks.add(task);
-    printed.push(createdIn(text));
+    if (task) tasks.set(task, call);
+    for (const pull of pullsIn(createdIn(text))) {
+      const key = pull.url.toLowerCase();
+      if (!pulls.has(key)) pulls.set(key, { ...pull, made: [] });
+      pulls.get(key).made.push({ ...call, to: time(item.toolTiming?.resultCompletedAt) });
+    }
   }
-  return pullsIn(...printed).reverse();
+  return [...pulls.values()].reverse();
+}
+
+/**
+ * Whether a session opened a pull request. GitHub's time of creation has to fall within one of its commands. Without
+ * that time only a command line that ran `gh` once counts: it had no other pull request to print.
+ */
+export function opened({ made, createdAt }) {
+  if (!made) return true; // The app says so itself.
+  return made.some(({ from, to, alone }) => (createdAt && from && to ? createdAt >= from - MINUTE && createdAt <= to + MINUTE : alone));
 }
 
 function mixdogLog(home, session) {
@@ -553,13 +574,14 @@ function mixdogLog(home, session) {
 export async function collectMixdog({ home, now, since, prs }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
-  const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && row.row_count > 0;
+  const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && !row.closed && !row.deleted
+    && row.row_count > 0;
   const { rows, waiting, version } = await readDb(file, (db) => {
     const found = db.prepare(`SELECT s.id, s.parent_session_id AS parent, s.source_type, s.visibility, s.cwd, s.title, s.user_name,
-        s.updated_at, s.activity, s.archived, s.summary, s.row_count,
+        s.updated_at, s.activity, s.archived, s.closed, s.deleted, s.summary, s.row_count,
         (SELECT t.phase FROM turns t WHERE t.session = s.id ORDER BY t.started_ordinal DESC LIMIT 1) AS phase
-      FROM sessions s WHERE s.deleted = 0 AND s.closed = 0 AND s.updated_at >= ? ORDER BY s.updated_at DESC`).all(since);
-    for (const row of found.filter((one) => isMine(one) && one.phase === "completed")) {
+      FROM sessions s ORDER BY s.updated_at DESC`).all(); // However old: see collectCodex.
+    for (const row of found.filter((one) => isMine(one) && one.updated_at >= since && one.phase === "completed")) {
       try {
         row.reply = mixdogReply(db, home, row.id);
       } catch {
@@ -593,8 +615,11 @@ export async function collectMixdog({ home, now, since, prs }) {
   const items = rows
     .filter(isMine)
     .map((row) => {
-      const agents = below(row.id);
-      const running = agents.filter((agent) => agent.phase === "started" && agent.fresh);
+      const agents = below(row.id).filter((agent) => !agent.closed && !agent.deleted);
+      return { row, agents, running: agents.filter((agent) => agent.phase === "started" && agent.fresh) };
+    })
+    .filter(({ row, agents, running }) => row.updated_at >= since || running.length || [row, ...agents].some((one) => waiting.has(one.id)))
+    .map(({ row, agents, running }) => {
       let state = { state: "done" };
       if ([row, ...agents].some((one) => waiting.has(one.id))) state = { state: "needs", ask: null, reason: "approval" };
       else if ((row.phase === "started" && row.fresh) || running.length) state = { state: "running" };
@@ -649,6 +674,9 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   let prError;
   const pulls = items.flatMap((item) => item.prs ?? []);
   if (pulls.length) await readPulls(pulls, askGitHub).catch((error) => { prError = oneLine(error.message, 200); });
+  for (const item of items) {
+    if (item.prs) item.prs = item.prs.filter(opened).map(({ made, createdAt, ...pull }) => pull);
+  }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
 }
 
