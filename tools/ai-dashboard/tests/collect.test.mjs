@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { zstdCompressSync } from "node:zlib";
 import {
   claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
 } from "../collect.mjs";
@@ -68,7 +69,7 @@ test("claudeTail finds the reply the person has not answered", () => {
   const ask = say("assistant", "푸시할까요?", 3, { uuid: "r1" });
   const reply = (...records) => claudeTail([ask, ...records]).reply;
   assert.deepEqual(claudeTail([ask]), 
-    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map() });
+    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map(), earlier: null });
   assert.equal(reply(say("user", "응", 2)), null);
   assert.equal(reply(say("user", "응", 2, { turnOrigin: { kind: "human" } })), null);
   assert.equal(reply(say("user", "<command-message>review</command-message>", 2)), null, "a skill command is a new task");
@@ -80,19 +81,35 @@ test("claudeTail finds the reply the person has not answered", () => {
     say("user", "caveat", 1, { isMeta: true }),
     say("user", "summary", 1, { isCompactSummary: true, turnOrigin: "human" }),
     say("user", "done", 1, { turnOrigin: "task_notification" }),
+    say("user", "done", 1, { origin: { kind: "task-notification" } }),
+    { type: "user", timestamp: ago(1), message: { content: "<task-notification>\n<status>completed</status>\n</task-notification>" } },
     say("assistant", "계속할까요?", 1, { isSidechain: true }),
   ];
   for (const record of others) assert.equal(reply(record), "푸시할까요?", JSON.stringify(record));
   assert.equal(claudeTail([ask, others[1]]).lastAt, NOW - 180_000, "a command is not work on the task");
-  assert.deepEqual(others.map((record) => claudeTail([ask, record]).command), [false, true, false, false, false, false, false]);
+  assert.deepEqual(others.map((record) => claudeTail([ask, record]).command), [false, true, false, false, false, false, false, false, false]);
   assert.equal(claudeTail([others[1], ask]).command, false, "only a command after the reply counts");
 });
 
-test("findAsk leaves out advice for a case that may never come", () => {
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요."]) assert.equal(findAsk(text), null, text);
+test("a question stays open while only notices make the session go on", () => {
+  const ask = say("assistant", "푸시할까요?", 9), notice = say("user", "<task-notification>끝</task-notification>", 5), done = say("assistant", "빌드가 끝났습니다.", 4, { uuid: "r2" });
+  const state = (records, session) => claudeState({ status: "idle", startedAt: NOW }, claudeTail(records), session);
+  const facts = claudeFacts(null, claudeTail([ask, notice, done]), undefined);
+  assert.deepEqual(facts, { aside: { reason: "earlier", ask: "푸시할까요?", at: NOW - 9 * 60_000 } });
+  assert.equal(state([ask, notice, done, notice, done]).reason, "earlier", "after a second one too");
+  assert.equal(state([ask, say("user", "응", 6), notice, done]).state, "done", "the person answered");
+  assert.equal(state([ask, notice, say("assistant", "병합할까요?", 4)]).ask, "병합할까요?", "it asked something else");
+  assert.equal(state([{ ...ask, message: { ...ask.message, stop_reason: "tool_use" } }, notice, done]).state, "done", "it asked itself and went on");
+  for (const session of [{ remoteControlSpawn: {} }, { spawnedFrom: {} }]) assert.equal(state([ask, notice, done], session).state, "done", "its question was answered elsewhere");
+  assert.equal(state([ask, notice, done], { lastFocusedAt: NOW, postTurnSummary: { summarizes_uuid: "r2", status_category: "completed" } }).reason, "earlier", "the summary is about the last reply");
+});
+
+test("a request that may need no answer is worth a look, any other waits for one", () => {
+  const state = (reply) => claudeState({ status: "idle" }, { reply });
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요.", "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요."]) assert.deepEqual(state(text), { state: "check", reason: "optional", ask: text });
   for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요.",
     "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요.",
-    "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요."]) assert.equal(findAsk(text), text);
+    "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -226,6 +243,15 @@ test("codexState", () => {
   assert.equal(codexState([question, message("user", "A안", 3), event("task_complete", 2)], NOW).state, "done");
 });
 
+test("codexState takes only what the person wrote for an answer", () => {
+  const user = (...kinds) => ({ ...message("user", "글", 1), payload: { ...message("user", "글", 1).payload, internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } });
+  const state = (...records) => codexState([message("assistant", "적용할까요?", 3), ...records, event("task_complete", 1)], NOW).state;
+  assert.equal(state(user("agents_md.project", "environments.context")), "needs");
+  assert.equal(state(user("environments.context", "user.text")), "done");
+  assert.equal(state(message("user", "응", 2)), "done", "a record that does not say");
+  assert.equal(codexFacts([message("assistant", "적용할까요?", 3), event("task_complete", 1)], NOW).facts.question.at, NOW - 3 * 60_000);
+});
+
 test("codexParent reads a spawned thread's source", () => {
   assert.equal(codexParent('{"subagent":{"thread_spawn":{"parent_thread_id":"p1","depth":1}}}'), "p1");
   assert.equal(codexParent("vscode"), null);
@@ -237,6 +263,8 @@ test("readTail drops the cut first line and an unfinished last line", () => {
   fs.writeFileSync(file, `{"n":1,"pad":"${"가".repeat(50)}"}\n{"n":2}\n{"n":3}\n{"n":`);
   assert.deepEqual(readTail(file).map((record) => record.n), [1, 2, 3]);
   assert.deepEqual(readTail(file, 40).map((record) => record.n), [2, 3]);
+  fs.writeFileSync(file, zstdCompressSync(fs.readFileSync(file)));
+  assert.deepEqual(readTail(file).map((record) => record.n), [1, 2, 3], "Codex compresses old records");
 });
 
 test("oneLine and toAscii keep whole characters", () => {
@@ -411,8 +439,8 @@ function mixdogHome(dir, version) {
       const file = path.join(dir, ".mixdog", "data", "sessions", id, "log.000000");
       fs.mkdirSync(path.dirname(file), { recursive: true });
       let offset = 0;
-      log.forEach(([role, content], i) => {
-        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, body: { inline: { content } } })}\n`);
+      log.forEach(([role, content, prompt], i) => {
+        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, body: { inline: { content, prompt } } })}\n`);
         fs.appendFileSync(file, frame);
         db.prepare("INSERT INTO history VALUES (?,?,?,?,?,?)").run(id, i, null, 0, offset, frame.length);
         offset += frame.length;
@@ -442,6 +470,8 @@ function mixdogHome(dir, version) {
   const preview = { lastMessagePreview: "긴 답변의 앞부분" };
   add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
   add("answered", ["completed"], { summary: { lastMessagePreview: "할까요?" }, log: [["assistant", "할까요?"], ["user", "응"], ["assistant", "끝."]] });
+  add("wordless", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "응", "응"], ["assistant", ""]] });
+  add("noticed", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "에이전트가 끝났습니다."], ["assistant", ""]] });
   add("approve", ["started"]);
   add("filed", ["completed"], { archived: 1 });
   db.prepare("INSERT INTO approvals VALUES ('approve', 'a1')").run();
@@ -473,7 +503,7 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
   assert.deepEqual(states(result, "mixdog"), {
     lead: "running", top: "running", ancient: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", asksOn: "needs", approve: "needs",
-    quiet: "running", asksLate: "needs", answered: "done", unread: "check", read: "done",
+    quiet: "running", asksLate: "needs", answered: "done", wordless: "done", noticed: "needs", unread: "check", read: "done",
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
   assert.equal(result.items.find((item) => item.id === "mixdog:read").lastAt, NOW - 9 * 60_000, "updated_at moves on after a turn");

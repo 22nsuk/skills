@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 const MINUTE = 60_000;
 // The longest gap between two records of a running Codex task was 5 minutes on the PC this was built for.
@@ -32,9 +33,8 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// Requests that wait for nothing: they hold only if the person wishes, if something comes up, or to undo what was done.
-// The list is closed on purpose. A request with any other condition, "to deploy it, tell me the branch", stays a question:
-// one too many costs a look, one that is left out is never seen.
+// Requests that may need no answer: they hold only if the person wishes, if something comes up, or to undo what was done.
+// They are shown as worth a look, never left out, since the wording cannot tell for sure.
 const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
@@ -53,7 +53,7 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 /** Whether a sentence stops inside a quotation: `"할까요?` of `"할까요?"라고 묻습니다`. */
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
-/** The sentence near the end of a reply that asks for an answer, or null. A guess made from wording. */
+/** The sentence near the end of a reply that asks for an answer, or null. One that surely does goes first. A guess made from wording. */
 export function findAsk(text) {
   const lines = String(text ?? "")
     .replace(/```[\s\S]*?```/g, "\n")
@@ -62,13 +62,11 @@ export function findAsk(text) {
     .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
     .filter(Boolean)
     .slice(-3);
-  for (const line of lines.reverse()) {
+  const asks = lines.reverse().flatMap((line) => {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
-    for (const sentence of sentences.reverse()) {
-      if (ASKS.test(sentence.trim()) && !OPTIONAL.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
-    }
-  }
-  return null;
+    return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, 160));
+  });
+  return asks.find((ask) => !OPTIONAL.test(ask)) ?? asks[0] ?? null;
 }
 
 /** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
@@ -77,26 +75,42 @@ export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim())
 // ---- facts ------------------------------------------------------------------------------------
 // A task carries all that is known of it, each fact with the reason and the question to show. The page has one table that
 // says which of them decides where the task goes (`RULES`), since it learns more later: the state of pull requests.
+// A question also has the time it was asked (`at`). The task may go on after that without anyone answering.
 //   waiting     the app says that it waits for the person       stuck    it failed, went silent or cannot be read
 //   busy        it works now                                    left     it stopped with something still to do
 //   question    it ended with a question it needs answered      unread   the person has not opened the result
 //   aside       it ended with a question that can wait          stopped  the person or the app interrupted it
 //   background  something it started still runs
 
-/** The fact that a question is. `aside` says why it can wait, if it can. */
-const asking = (ask, aside) => {
-  const reason = isTidy(ask) ? "tidy" : aside;
-  return reason ? { aside: { reason, ask } } : { question: { ask } };
+/** The fact that a question is. `aside` says why it can wait, if what else is known of it says so. */
+const asking = (ask, at, aside) => {
+  const reason = isTidy(ask) ? "tidy" : aside || (OPTIONAL.test(ask ?? "") ? "optional" : null);
+  return reason ? { aside: { reason, ask, at } } : { question: { ask, at } };
 };
 const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
 
 // ---- files ------------------------------------------------------------------------------------
+
+const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+
+/** The records in lines of JSON. One that the app is in the middle of writing, or that was cut, is left out. */
+const parseLines = (lines) => lines.flatMap((line) => {
+  try {
+    return line.trim() ? [JSON.parse(line)] : [];
+  } catch {
+    return [];
+  }
+});
 
 /** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
 export function readTail(file, bytes = TAIL_BYTES) {
   const fd = fs.openSync(file, "r");
   try {
     const { size } = fs.fstatSync(fd);
+    const magic = Buffer.alloc(4);
+    fs.readSync(fd, magic, 0, 4, 0);
+    // Codex compresses old records and may keep their name.
+    if (magic.equals(ZSTD)) return parseLines(zstdDecompressSync(fs.readFileSync(file)).subarray(-bytes).toString("utf8").split("\n"));
     const start = Math.max(0, size - bytes);
     const buffer = Buffer.alloc(size - start);
     let read = 0;
@@ -107,16 +121,7 @@ export function readTail(file, bytes = TAIL_BYTES) {
     }
     const lines = buffer.toString("utf8", 0, read).split("\n");
     if (start > 0) lines.shift();
-    const records = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        records.push(JSON.parse(line));
-      } catch {
-        // The app may be in the middle of writing the last line.
-      }
-    }
-    return records;
+    return parseLines(lines);
   } finally {
     fs.closeSync(fd);
   }
@@ -128,13 +133,7 @@ function readHead(file, bytes) {
   try {
     const buffer = Buffer.alloc(bytes);
     const read = fs.readSync(fd, buffer, 0, bytes, 0);
-    return buffer.toString("utf8", 0, read).split("\n").flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return [];
-      }
-    });
+    return parseLines(buffer.toString("utf8", 0, read).split("\n"));
   } finally {
     fs.closeSync(fd);
   }
@@ -331,14 +330,16 @@ const textOf = (content) =>
 
 // What a command such as /compact leaves behind. A skill command starts with <command-message> and is real input.
 const COMMAND_RECORD = /^\s*<(command-name|local-command-)/;
+/** Who a user record is from, as the app says: "human", "task-notification", "peer" and others, or null in older records. */
+const originOf = (record) => record.origin?.kind ?? record.turnOrigin?.kind ?? record.turnOrigin ?? null;
+/** Whether a user record tells that something in the background ended. The session goes on after it, unasked. */
+const isNotice = (record, text) => /^task[-_]notification$/.test(originOf(record) ?? "") || /^\s*<task-notification>/.test(text);
 
 /** Whether a user record is something the person wrote, not a tool result, command output, notice or summary. */
 function fromPerson(record) {
-  if (record.isMeta || record.isCompactSummary) return false;
-  const origin = record.turnOrigin?.kind ?? record.turnOrigin;
-  if (typeof origin === "string" && origin !== "human") return false;
+  if (record.isMeta || record.isCompactSummary || !["human", null].includes(originOf(record))) return false;
   const text = textOf(record.message?.content);
-  return Boolean(text.trim()) && !COMMAND_RECORD.test(text);
+  return Boolean(text.trim()) && !COMMAND_RECORD.test(text) && !isNotice(record, text);
 }
 
 /**
@@ -362,9 +363,13 @@ function followJobs(jobs, record) {
   }
 }
 
-/** The last reply in a transcript that the person has not answered, when it was written, and the session's link id. */
+/**
+ * The last reply in a transcript that the person has not answered, when it was written, and the session's link id.
+ * `earlier` is what a turn before it asked, if the session has gone on only because something in the background ended.
+ */
 export function claudeTail(records) {
-  const tail = { reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
+  let isTurnOver = false;
+  const tail = { earlier: null, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
   for (const record of records) {
     followJobs(tail.jobs, record);
     if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
@@ -372,10 +377,13 @@ export function claudeTail(records) {
     const text = textOf(record.message?.content);
     if (record.type === "assistant") {
       if (text.trim()) Object.assign(tail, { reply: text, replyId: record.uuid ?? null, repliedAt: time(record.timestamp), command: false });
+      isTurnOver = record.message?.stop_reason !== "tool_use";
     } else if (fromPerson(record)) {
-      Object.assign(tail, { reply: null, replyId: null, repliedAt: null }); // Its question is answered.
+      Object.assign(tail, { reply: null, replyId: null, repliedAt: null, earlier: null }); // Its question is answered.
     } else if (text.trim()) {
       if (/^\s*<command-name>/.test(text)) tail.command = true;
+      const ask = isTurnOver && isNotice(record, text) ? findAsk(tail.reply) : null;
+      if (ask) tail.earlier = { ask, at: tail.repliedAt };
       continue; // A command or notice is not work on the task.
     }
     tail.lastAt = time(record.timestamp) ?? tail.lastAt;
@@ -393,7 +401,7 @@ const mayWait = (entry, summary) => entry?.status === "idle" && !(isFinished(sum
  * The facts of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
  * `session` is what the desktop app keeps about it.
  */
-export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs }, session) {
+export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, earlier }, session) {
   const ask = findAsk(reply);
   // A background session reports `state`, an open one `status`.
   if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask, reason: entry.waitingFor || "waiting" } };
@@ -405,15 +413,17 @@ export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs },
   const action = isBlocked ? oneLine(summary.needs_action, 160) || ask : null;
   // The app knows better than the wording whether a reply asks. Without its word the wording has to do. Someone who runs
   // only a command after a question has seen it and may be done with the task.
-  const asks = isBlocked ? summary.asks_user && asking(action)
-    : isFinished(summary) ? summary.asks_user && ask && asking(ask, "offer")
-    : ask && asking(ask, command && "command");
+  const asks = isBlocked ? summary.asks_user && asking(action, repliedAt)
+    : isFinished(summary) ? summary.asks_user && ask && asking(ask, repliedAt, "offer")
+    : ask && asking(ask, repliedAt, command && "command");
+  // A session that a project chat or another session started reports there, and the person reads and answers it there.
+  const isReported = session?.remoteControlSpawn || session?.spawnedFrom;
   // The app calls a session idle while it waits for what it runs in the background. That ends with the app that started it.
   const waits = mayWait(entry, summary) && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
-  // A session that a project chat or another session started reports there, and the person reads it there.
-  const isRead = !repliedAt || !session || session.remoteControlSpawn || session.spawnedFrom || session.lastFocusedAt >= repliedAt;
+  const isRead = !repliedAt || !session || isReported || session.lastFocusedAt >= repliedAt;
   return known({
-    ...asks,
+    // Nobody answered an earlier question, but the session may have found the answer itself: that is worth a look.
+    ...(asks || (earlier && !isReported && asking(earlier.ask, earlier.at, "earlier"))),
     background: waits && { reason: "background", ...(isBlocked && !summary.goes_on && action ? { ask: action } : {}) },
     left: !session?.remoteControlSpawn && (isBlocked && !summary.asks_user ? { reason: "blocked", ask: action } : summary?.goes_on && { reason: "unfinished" }),
     unread: !isRead && { reason: "unread" },
@@ -568,6 +578,7 @@ export function codexFacts(records, now) {
   if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
   let mark = null;
   let reply = null;
+  let repliedAt = null;
   let question = false;
   let lastAt = null;
   for (const { type, payload = {}, timestamp } of records) {
@@ -577,15 +588,20 @@ export function codexFacts(records, now) {
     if (payload.type === "function_call" && payload.name === "request_user_input_async") question = true;
     if (payload.type !== "message") continue;
     const text = textOf(payload.content);
-    if (payload.role === "assistant" && text.trim()) reply = text;
-    if (payload.role === "user") {
+    if (payload.role === "assistant" && text.trim()) {
+      reply = text;
+      repliedAt = lastAt;
+    }
+    // The app also adds messages of its own as the user's, such as AGENTS.md, and says so.
+    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+    if (payload.role === "user" && (!Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")))) {
       reply = null;
       question = false;
     }
   }
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    return { lastAt, facts: question ? { waiting: { ask, reason: "question" } } : ask ? asking(ask) : {} };
+    return { lastAt, facts: question ? { waiting: { ask, reason: "question" } } : ask ? asking(ask, repliedAt) : {} };
   }
   if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
@@ -672,7 +688,7 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
 
 // ---- Mixdog -----------------------------------------------------------------------------------
 
-/** The last reply of a Mixdog session. The store has only its first 160 characters; the log has all of it. */
+/** The last reply of a Mixdog session, or "" if the person wrote after it. The store has only its first 160 characters; the log has all of it. */
 function mixdogReply(db, home, session) {
   const rows = db.prepare(`SELECT file_no, frame_offset, frame_len FROM history
     WHERE session = ? AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 40`).all(session);
@@ -682,6 +698,7 @@ function mixdogReply(db, home, session) {
       const frame = Buffer.alloc(row.frame_len);
       const text = frame.toString("utf8", 0, fs.readSync(fd, frame, 0, frame.length, row.frame_offset));
       const record = JSON.parse(text.slice(text.indexOf("{")));
+      if (record.role === "user" && (record.prompt ?? record.body?.inline?.prompt)) return ""; // The app's own messages have none.
       const content = record.role === "assistant" ? textOf(record.body?.inline?.content) : "";
       if (content.trim()) return content;
     } finally {
@@ -865,7 +882,7 @@ export async function collectMixdog({ home, now, since, prs, repoIn = repoReader
       const facts = known({
         waiting: [row, ...agents].some((one) => waiting.has(one.id)) && { ask: null, reason: "approval" },
         busy: isStarted && row.fresh && {},
-        ...(ask && asking(ask)),
+        ...(ask && asking(ask, row.lastAt)),
         background: running.length > 0 && {},
         stuck: isFailed ? { reason: "failed" } : isStarted && !row.fresh && { reason: "silent" },
         unread: row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount && { reason: "unread" },

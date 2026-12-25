@@ -107,7 +107,7 @@ const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니
   background: "배경에서 돌리는 일이 끝나기를 기다립니다.", child: "이 작업이 시작한 하위 세션에 확인할 것이 있습니다.",
   likely: "끝났지만 이 작업이 만든 것으로 보이는 PR이 열려 있습니다." };
 // Why a question is only worth a look: shown beside the question itself.
-const ASIDE = { tidy: "정리만 물음", offer: "끝난 뒤의 제안", blocked: "답을 묻지 않은 대기", command: "물은 뒤 명령만 실행함", settled: "물은 뒤 PR이 모두 처리됨" };
+const ASIDE = { tidy: "정리만 물음", offer: "끝난 뒤의 제안", optional: "답이 필요 없을 수 있음", earlier: "앞서 묻고 답을 받지 않음", blocked: "답을 묻지 않은 대기", command: "물은 뒤 명령만 실행함", settled: "물은 뒤 PR이 모두 처리됨" };
 const LINKS = [["클로드 듀엣", "https://claude.ai/duet"], ["클로드 코드", "https://claude.ai/code", "claude://claude.ai/epitaxy"], ["지피티", "https://chatgpt.com/", "codex://launch"]];
 const EVERY = 15000, PULLS_EVERY = 120000, MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -176,7 +176,7 @@ function settle(item) {
   // that is not shown because it is not known to belong to the task may still be open, a closed one that could not be
   // read may have been opened again, and a list that could not be read may lack a new one.
   const isOver = (pull) => pull.endedAt && !pull.likely && !pull.unlisted && (!pull.unread || pull.state === "merged");
-  if (facts.question && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
+  if (facts.question && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > (facts.question.at ?? item.lastAt))) {
     facts.aside = { ...facts.question, reason: "settled" };
     delete facts.question;
   }
@@ -303,7 +303,7 @@ const list = (items) => el("ul", {}, ...items.map(row));
 function draw() {
   const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
   // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
-  const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - item.lastAt > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
+  const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - (item.facts.aside.at ?? item.lastAt) > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
   const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);
   const groups = { needs: of("needs"), running: of("running"), check: of("check"), done: of("done") };
   $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}`, onclick: () => unfold(id, true) }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
