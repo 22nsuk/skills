@@ -568,49 +568,20 @@ function commandsIn(line) {
   return { commands: commands.filter((words) => words.length), clear };
 }
 
-/** The value of an option of `gh`, null if it is not given. */
-function option(args, short, long) {
-  const at = args.findLastIndex((word) => word === long || word.startsWith(short) || word.startsWith(`${long}=`));
-  if (at < 0) return null;
-  return args[at] === short || args[at] === long ? args[at + 1] ?? null : args[at].slice(args[at].startsWith("--") ? long.length + 1 : 2);
-}
-
-/** A word, or the text that the command line gives the variable it names. One that may have another value stays as it is. */
-function resolve(word, commands) {
-  const name = /^\$(\w+)$/.exec(word ?? "")?.[1].toLowerCase();
-  if (!name) return word;
-  const values = [];
-  for (const [first, ...rest] of commands) {
-    const set = /^\$?(\w+)(\W?=)?/.exec(first);
-    if (/^(for|read|export|local|declare|set-variable|sv)$/i.test(first)) {
-      if (rest.some((one) => one.toLowerCase().replace(/=.*/s, "") === name)) return word;
-    } else if (set?.[1].toLowerCase() === name && (set[2] || rest.length)) { // `$a='b'`, `$a = 'b'` or `a=b`
-      const given = set[2] ? [set[2], first.slice(set[0].length), ...rest].filter(Boolean) : rest;
-      if (given[0] !== "=" || given.length !== 2 || /\$/.test(given[1])) return word;
-      values.push(given[1]);
-    }
-  }
-  return values.length === 1 ? values[0] : word;
-}
-
-/**
- * The title and the repository that a command gives the pull request it creates, each null if it gives none; undefined
- * if it creates none. A repository that only the shell knew is "?".
- */
-function creation(words, commands) {
+/** The title that a command gives the pull request it creates, null if it gives none, undefined if it creates none. */
+function createdTitle(words) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
   if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
-  const given = resolve(option(args, "-R", "--repo"), commands);
-  const repo = given === null ? null : /^(?:https?:\/\/)?(?:[^/\s$]+\/)?([^/\s$]+\/[^/\s$]+?)(?:\.git)?\/?$/.exec(given)?.[1].toLowerCase() ?? "?";
-  return { title: resolve(option(args, "-t", "--title"), commands), repo };
+  const at = args.findLastIndex((word) => /^(-t|--title(=.*)?)$/s.test(word));
+  return at < 0 ? null : args[at].startsWith("--title=") ? args[at].slice(8) : args[at + 1] ?? null;
 }
 
 /**
  * The pull requests a Mixdog session may have opened, from what its `gh pr create` commands printed. The same command
- * line may have looked up others, so each carries in `made` when each command line that printed it ran, what it created
- * and whether it did nothing else; `opened` decides with those.
+ * line may have looked up others, so each carries in `made` when each command line that printed it ran, the titles it
+ * gave and whether it did nothing else; `opened` decides with those.
  */
 export function mixdogPulls(lines) {
   const calls = new Map();
@@ -627,8 +598,8 @@ export function mixdogPulls(lines) {
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
         const { commands, clear } = commandsIn(args.command);
-        const creations = commands.map((words) => creation(words, commands)).filter(Boolean);
-        if (creations.length) calls.set(id, { from: time(item.createdAt), creations, single: clear && commands.length === 1 });
+        const titles = commands.map(createdTitle).filter((title) => title !== undefined);
+        if (titles.length) calls.set(id, { from: time(item.createdAt), titles, single: clear && commands.length === 1 });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
     const call = calls.get(item?.toolCallId);
@@ -637,10 +608,11 @@ export function mixdogPulls(lines) {
     const text = textOf(item.content);
     const task = /^task_id:\s*(\S+)/m.exec(text)?.[1];
     if (task) tasks.set(task, call);
-    for (const pull of pullsIn(createdIn(text))) {
+    const printed = pullsIn(createdIn(text));
+    for (const pull of printed) {
       const key = pull.url.toLowerCase();
       if (!pulls.has(key)) pulls.set(key, { ...pull, made: [] });
-      pulls.get(key).made.push({ ...call, to: time(item.toolTiming?.resultCompletedAt) });
+      pulls.get(key).made.push({ ...call, single: call.single && printed.length === 1, to: time(item.toolTiming?.resultCompletedAt) });
     }
   }
   return [...pulls.values()].reverse();
@@ -649,28 +621,17 @@ export function mixdogPulls(lines) {
 const plain = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
 /**
- * Whether a pull request is what a command line created: made while it ran, under the title and in the repository
- * given. Null if that takes an answer that GitHub did not give.
+ * Whether a session opened a pull request: "yes", "likely", "no", or "unsure" while GitHub has not answered. What
+ * `gh pr create` alone printed is what it created. A longer command line may have printed others, and may not even have
+ * run its `gh pr create`: no reading of it can prove which one it created. One that came into being while it ran, under
+ * a title that it gave, is likely that one.
  */
-function fits({ title, repo }, { from, to }, pull) {
-  if (!title || !from || !to || (repo && repo !== `${pull.owner}/${pull.repo}`.toLowerCase())) return false;
-  if (pull.unread) return null;
-  return pull.createdAt >= from - MINUTE && pull.createdAt <= to + MINUTE && plain(title) === plain(pull.createdAs);
-}
-
-/**
- * Whether a session opened a pull request, given all it may have opened; null if GitHub has yet to say. What
- * `gh pr create` alone printed is what it created. A longer command line may have printed others, even ones another
- * task created at that moment: there it has to fit what the command created, and be the only one that does.
- */
-export function opened(pull, all = [pull]) {
-  if (!pull.made || pull.made.some((run) => run.single)) return true; // Without `made` the app says so itself.
-  const answers = pull.made.flatMap((run) => run.creations.map((one) => {
-    const beside = all.filter((other) => other !== pull && other.made?.some((its) => its.creations === run.creations)).map((other) => fits(one, run, other));
-    const own = fits(one, run, pull);
-    return own === false || (own && beside.includes(true)) ? false : own && !beside.includes(null) ? true : null;
-  }));
-  return answers.includes(true) || (answers.includes(null) ? null : false);
+export function opened({ made, unread, createdAt, createdAs }) {
+  if (!made || made.some((run) => run.single)) return "yes"; // Without `made` the app says so itself.
+  const runs = made.filter(({ from, to, titles }) => from && to && titles.some(Boolean));
+  if (unread) return runs.length ? "unsure" : "no";
+  return runs.some(({ from, to, titles }) => createdAt >= from - MINUTE && createdAt <= to + MINUTE
+    && titles.some((title) => title && plain(title) === plain(createdAs))) ? "likely" : "no";
 }
 
 function mixdogLog(home, session) {
@@ -782,9 +743,9 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   const pulls = items.flatMap((item) => item.prs ?? []);
   const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
   for (const item of items) {
-    // One that GitHub's answer could still confirm stays in as `unsure`: the page may have seen it confirmed before.
-    if (item.prs) item.prs = item.prs.filter((pull) => opened(pull, item.prs) !== false)
-      .map((pull) => (opened(pull, item.prs) ? pull : { ...pull, unsure: true }))
+    // One that waits for GitHub's answer stays in as `unsure`: the page may know the answer from before.
+    if (item.prs) item.prs = item.prs.map((pull) => [opened(pull), pull]).filter(([how]) => how !== "no")
+      .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };

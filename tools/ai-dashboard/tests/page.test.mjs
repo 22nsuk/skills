@@ -49,3 +49,16 @@ test("what GitHub did not say of a pull request keeps its last value and is mark
   assert.equal(shown({ state: null, unread: true }, { state: "open", checks: "fail" }), "검사 실패 (이전)");
   assert.equal(shown({ state: null, unread: true }), "");
 });
+
+test("a pull request that only likely belongs to a task may add it to the list but not take its question off", () => {
+  const body = page.match(/^function settle\([\s\S]*?^}/m)[0];
+  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", `${body}; return settle;`)(() => pulls, (pull) => pull.state === "open")({ state, lastAt: 1 });
+  const open = { state: "open" }, ended = { state: "merged", endedAt: 2 }, likely = true;
+  assert.equal(settle("done", open).reason, "pull");
+  assert.equal(settle("done", { ...open, likely }).reason, "likely");
+  assert.equal(settle("done", { ...open, likely }, open).reason, "pull");
+  assert.equal(settle("done", ended).state, "done");
+  assert.equal(settle("needs", ended).reason, "settled");
+  assert.equal(settle("needs", { ...ended, likely }).state, "needs");
+  assert.equal(settle("needs", ended, { ...ended, likely }).state, "needs");
+});
