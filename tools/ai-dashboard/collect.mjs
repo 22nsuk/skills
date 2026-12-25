@@ -33,7 +33,7 @@ export function oneLine(text, max = 90) {
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
 // "Tell me if anything goes wrong" asks for nothing now. "Decide whether to merge once it passes" does.
-const NOTICE = /((원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기)면|려면(?!\s(말씀해|알려)))\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
+const NOTICE = /((원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|려면(?!\s(말씀해|알려)))\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -391,7 +391,7 @@ export function claudeState(entry, { reply, replyId, repliedAt, command, jobs },
   if (replyId && summary?.summarizes_uuid === replyId) {
     const action = oneLine(summary.needs_action, 160) || ask;
     if (summary.status_category === "blocked" && summary.asks_user) return asked(action);
-    if (summary.goes_on && waits) return running;
+    if (waits && (summary.goes_on || summary.status_category === "blocked")) return { ...running, ...(summary.goes_on || !action ? {} : { ask: action }) };
     if (summary.status_category === "blocked" && !session.remoteControlSpawn) return { state: "check", reason: "blocked", ask: action };
     if (summary.goes_on && !session.remoteControlSpawn) return { state: "check", reason: "unfinished" };
     if (summary.status_category === "blocked") return ended;
@@ -476,10 +476,13 @@ function claudeBridge(file) {
 
 const HTML = { lt: "<", gt: ">", amp: "&", quot: '"', "#34": '"', "#39": "'" };
 
-/** What the person wrote to the project chat that started a session, from the session's first message, or "". */
+/**
+ * What a project chat started a session for, from the session's first records, or "": what it told the session to do,
+ * else what the person had written to it, which may have started several sessions.
+ */
 export function requestIn(records) {
-  const text = textOf(records.find((record) => record.type === "user")?.message?.content);
-  const said = /<message\b[^>]*\btrigger="true"[^>]*>([\s\S]*?)<\/message>/.exec(text)?.[1] ?? "";
+  const texts = records.filter((record) => record.type === "user").map((record) => textOf(record.message?.content)).join("\n");
+  const said = [/<note\b[^>]*>([\s\S]*?)<\/note>/, /<message\b[^>]*\btrigger="true"[^>]*>([\s\S]*?)<\/message>/].map((form) => form.exec(texts)?.[1].trim()).find(Boolean) ?? "";
   return oneLine(said.replace(/&(lt|gt|amp|quot|#34|#39);/g, (_, name) => HTML[name]));
 }
 
@@ -541,7 +544,7 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
       }
     }
   }
-  // The app gives all sessions of project chats one title. What the person asked for tells them apart.
+  // The app gives all sessions of project chats one title. What each was started for tells them apart.
   for (const same of Map.groupBy(items.filter((item) => started.has(item.id)), (item) => item.title).values()) {
     if (same.length > 1) for (const item of same) item.title = requestIn(readHead(started.get(item.id), TAIL_BYTES / 8)) || item.title;
   }

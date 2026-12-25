@@ -82,8 +82,8 @@ test("claudeTail finds the reply the person has not answered", () => {
 });
 
 test("findAsk leaves out advice for a case that may never come", () => {
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요."]) assert.equal(findAsk(text), null, text);
-  for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요."]) assert.equal(findAsk(text), text);
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요."]) assert.equal(findAsk(text), null, text);
+  for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요."]) assert.equal(findAsk(text), text);
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -110,6 +110,7 @@ test("a session that waits for what it runs in the background is running", () =>
   assert.equal(state({ status_category: "review_ready", goes_on: true }, open, { jobs: new Map() }).reason, "unfinished");
   assert.equal(state({ status_category: "completed" }).state, "done", "a server that stays on");
   assert.equal(state({ status_category: "blocked", needs_action: "승인", asks_user: true, goes_on: true }).state, "needs");
+  assert.deepEqual(state({ status_category: "blocked", needs_action: "승인" }), { state: "running", reason: "background", ask: "승인" });
   assert.equal(state(null, open, { reply: "어느 쪽으로 할까요?" }).state, "needs");
   assert.equal(state(null, null).state, "done", "the session is closed");
   assert.equal(state(null, { ...open, startedAt: NOW }).state, "done", "it ran before the app was started again");
@@ -131,7 +132,8 @@ test("repoOf reads the remote of a folder, also in a worktree", () => {
 
 test("requestIn takes what the person asked for from the first message of a session", () => {
   const first = '<wake><message from="agent" id="1">no</message><message trigger="true" from="human">링크 &amp; 버튼을\n고쳐줘</message></wake>';
-  assert.equal(requestIn([{ type: "mode" }, say("user", first), say("user", "later")]), "링크 & 버튼을 고쳐줘");
+  assert.equal(requestIn([{ type: "mode" }, say("user", "<wake>전달문</wake>", 9, { isMeta: true }), say("user", first), say("user", "later")]), "링크 & 버튼을 고쳐줘");
+  assert.equal(requestIn([say("user", "<relay><note>\n시험을 돌린다.</note></relay>", 9, { isMeta: true }), say("user", first)]), "시험을 돌린다.");
   assert.equal(requestIn([say("user", "그냥 시작")]), "");
   assert.equal(requestIn([]), "");
 });
