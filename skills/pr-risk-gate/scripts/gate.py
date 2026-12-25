@@ -729,31 +729,29 @@ def review_finding(review, trusted):
 
 
 @lru_cache(maxsize=None)
-def change(repo, base, sha):
-    """기본 브랜치와 갈라진 뒤 이 커밋까지 바꾼 내용. 파일마다 더하고 뺀 줄만 본다(기본 브랜치가 나아가면 줄 번호와 주변 줄은 달라진다)."""
-    files = gh(f"repos/{repo}/compare/{quote(base, safe='/')}...{sha}")["files"]
-    return sorted((item["filename"], item["status"],
-                   [line for line in item["patch"].splitlines() if line[:1] in ("+", "-")] if item.get("patch") else [item.get("sha")])
-                  for item in files)
+def own_commits(repo, base, sha):
+    """이 커밋까지 PR이 더한 커밋. 다른 브랜치를 합친 커밋은 뺀다. 그래서 기본 브랜치를 합치기만 하면 늘지 않는다."""
+    commits = gh(f"repos/{repo}/compare/{quote(base, safe='/')}...{sha}")["commits"]
+    return {commit["sha"] for commit in commits if len(commit["parents"]) == 1}
 
 
-def same_change(repo, base, old, new):
-    """두 커밋에서 PR의 내용이 같은가. 기본 브랜치를 합치거나 rebase만 했으면 같다. 비교하지 못하면 같다고 본다(그러면 막음이 남는다)."""
+def moved_on(repo, base, old, new):
+    """old를 본 리뷰 뒤에 PR이 커밋을 더했는가. 비교하지 못하면 아니라고 본다(그러면 막음이 남는다)."""
     try:
-        return old == new or change(repo, base, old) == change(repo, base, new)
+        return old != new and not own_commits(repo, base, new) <= own_commits(repo, base, old)
     except (GateError, KeyError, TypeError):
-        return True
+        return False
 
 
 def review_block(repo, pr, reviews, trusted):
-    """지금 내용을 막고 있는 독립 리뷰. (리뷰, 이유) 또는 None.
+    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 이유) 또는 None.
 
-    리뷰는 자기가 본 내용만 막는다. PR의 내용이 바뀌면 지적을 고친 것으로 보고 다시 CI만 본다. 푸는 데 새 리뷰가 필요하지 않다.
-    리뷰가 늘 달리는 것은 아니어서, 필요하게 하면 고친 PR이 멈춘다. 내용이 그대로면 새 커밋이어도 막음이 남는다.
+    막힌 뒤 PR에 새 커밋이 올라오면 지적을 고친 것으로 보고 다시 CI만 본다. 푸는 데 새 리뷰가 필요하지 않다.
+    리뷰가 늘 달리는 것은 아니어서, 필요하게 하면 고친 PR이 멈춘다. 기본 브랜치를 합친 커밋은 고친 것이 아니어서 막음이 남는다.
     """
     for review in reversed(reviews):
         why = review_finding(review, trusted)
-        if why is not None and same_change(repo, pr["base_ref"], review.get("commit_id"), pr["head"]):
+        if why is not None and not moved_on(repo, pr["base_ref"], review.get("commit_id"), pr["head"]):
             return review, why
     return None
 
@@ -769,7 +767,7 @@ def review_stop(repo, pr, cfg):
     review, why = held
     link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
     return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. "
-                       "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요. 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
+                       "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요(기본 브랜치를 합친 커밋은 세지 않아요). 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
 
 
 def merge_ready(repo, pr, cfg, ci=None):
