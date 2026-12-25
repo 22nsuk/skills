@@ -134,7 +134,7 @@ const projectApp = (url) => { const id = /^https:\/\/claude\.ai\/code\/project\/
 const place = (at) => Math.min(100, Math.max(0, Math.log1p(Math.max(0, Date.now() - at) / MIN) / Math.log1p(14 * 1440) * 100));
 
 const isOpen = (pull) => pull.state === "open" || pull.state === "draft";
-const pullsOf = (item) => { const all = pulls[item.id] ?? item.prs ?? []; return [...all.filter(isOpen), ...all.filter((pull) => !isOpen(pull))]; };
+const pullsOf = (item) => { const all = (pulls[item.id] ?? item.prs ?? []).filter((pull) => !pull.unsure); return [...all.filter(isOpen), ...all.filter((pull) => !isOpen(pull))]; };
 const pullName = (pull) => `${pull.repo} #${pull.number}`;
 const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
   : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
@@ -153,8 +153,9 @@ function settle(item) {
   const open = all.filter(isOpen);
   if (item.state === "done" && open.length) return { ...item, state: "check", reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
   // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
-  // One that only likely belongs to the task may draw attention to it, but does not take a question off the list.
-  if (item.state === "needs" && !item.reason && all.length && all.every((pull) => pull.endedAt && !pull.likely) && all.some((pull) => pull.endedAt > item.lastAt)) {
+  // One that only likely belongs to the task may draw attention to it, but does not take a question off the list. One
+  // that is not shown because it is not known to belong to the task may still be open.
+  if (item.state === "needs" && !item.reason && all.length && all.every((pull) => pull.endedAt && !pull.likely) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
     return { ...item, state: "check", reason: "settled" };
   }
   return item;
@@ -292,14 +293,14 @@ function mergePulls(next, before) {
   const failed = new Set(next.sources.filter((source) => !source.ok).map((source) => source.id));
   const merged = Object.fromEntries(Object.entries(before).filter(([id]) => failed.has(id.split(":")[0])));
   for (const item of next.items) {
-    const known = new Map((before[item.id] ?? []).map((pull) => [pull.url.toLowerCase(), pull]));
-    merged[item.id] = (item.prs ?? []).flatMap((pull) => {
+    const known = new Map((before[item.id] ?? []).filter((pull) => !pull.unsure).map((pull) => [pull.url.toLowerCase(), pull]));
+    merged[item.id] = (item.prs ?? []).map((pull) => {
       const old = known.get(pull.url.toLowerCase());
-      if (pull.unsure && !old) return []; // Whether the task opened it is not known.
-      if (!pull.unread) return [{ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) }];
+      if (pull.unsure && !old) return pull; // Whether the task opened it is not known.
+      if (!pull.unread) return { ...pull, unsure: undefined, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) };
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
-      return [old?.state && !ended ? { ...pull, ...old, unread: true } : pull];
+      return old?.state && !ended ? { ...pull, unsure: undefined, ...old, unread: true } : pull;
     });
   }
   return merged;

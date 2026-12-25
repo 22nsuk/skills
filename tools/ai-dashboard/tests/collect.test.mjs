@@ -190,7 +190,7 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
   for (const command of ['gh pr create --title "a; b & c" --body "x\n| y `n `"z`" $5"', "gh pr create --body 'a\n$(b)'\n", `gh pr create --body @'\nit's; "x\n'@ --draft`]) {
     assert.equal(single(command), true, command);
   }
-  for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'"]) {
+  for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'", "gh pr create -t a $more", "gh pr create @more", "gh pr create --draft=$draft"]) {
     assert.equal(single(command), false, command);
   }
   const titles = (command) => found(command)?.titles;
@@ -206,7 +206,7 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
     ["@'\ngh pr create --title no\n'@ | Set-Content b.md\ngh pr create --title a", ["a"]],
     ["# gh pr create --title no\ngh pr create --title a", ["a"]],
     ["gh pr list --search 'gh pr create'", undefined], ["gh pr list --search create; echo pr create", undefined], ["echo gh pr create", undefined],
-    ["gh pr create --dry-run", undefined], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
+    ["gh pr create --dry-run", undefined], ["gh pr create --dry-run=true -t a", undefined], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
   ]) assert.deepEqual(titles(command), expected, command);
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
   assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
@@ -454,7 +454,7 @@ test("a pull request that a command line only looked up is not the session's", a
     assert.deepEqual(await run(`echo "${create.replaceAll('"', "'")}"; gh pr view 11`, url(11), ask), []);
   }
   for (const ask of [github, down]) assert.deepEqual(await run("gh pr create --fill", url(11), ask), [11], "nothing else ran");
-  assert.deepEqual(await run("gh pr create --fill", `${url(11)}\n${url(12)}`, github), [], "one creation prints one");
+  assert.deepEqual(await run("gh pr create --fill", `${url(11)}\n${url(12)}`, github), ["11?"], "one creation prints one");
 });
 
 test("opened", () => {
@@ -462,12 +462,10 @@ test("opened", () => {
   const createdAs = "Fix `a` in b";
   assert.equal(opened({}), "yes", "the app says so itself");
   assert.equal(opened({ made, createdAt: NOW + 500, createdAs }), "likely");
-  assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "Other" }), "no");
-  assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "" }), "no");
-  assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "Fix" }), "no", "a part of the title");
+  for (const other of ["Other", "", "Fix"]) assert.equal(opened({ made: [{ ...made[0], titles: ["Fix `a` in b"] }], createdAt: NOW, createdAs: other }), "no", other);
   assert.equal(opened({ made }), "no", "GitHub does not know it");
   assert.equal(opened({ made, unread: true }), "unsure", "GitHub has yet to say");
-  assert.equal(opened({ made: [{ ...made[0], titles: [null] }], unread: true }), "no", "nothing to compare its answer with");
+  for (const title of [null, "$title"]) assert.equal(opened({ made: [{ ...made[0], titles: [title] }], createdAt: NOW, createdAs }), "unsure", "nothing to compare its title with");
   assert.equal(opened({ made, createdAt: NOW - 3 * 60_000, createdAs }), "no");
   assert.equal(opened({ made: [...made, { ...made[0], from: NOW - 200_000, to: NOW - 170_000 }], createdAt: NOW - 180_000, createdAs }), "likely", "any of its commands");
   assert.equal(opened({ made: [...made, { from: null, to: null, titles: [null], single: true }] }), "yes", "a log without times");

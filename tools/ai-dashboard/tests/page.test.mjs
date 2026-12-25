@@ -11,8 +11,9 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   const mergePulls = fromPage("mergePulls");
   const pull = (number, state = null, more = {}) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state, ...more });
   const unread = (number, state, more) => pull(number, state, { unread: true, ...more });
-  const merge = (now, before, sources = [{ id: "codex", ok: true }]) => mergePulls({ sources, items: [{ id: "codex:a", prs: now }] }, { "codex:a": before })["codex:a"];
-  const states = (now, before) => merge(now, before).map((one) => [one.number, one.state, Boolean(one.unread)]);
+  const merge = (now, before) => JSON.parse(JSON.stringify(
+    mergePulls({ sources: [{ id: "codex", ok: true }], items: [{ id: "codex:a", prs: now }] }, { "codex:a": before })["codex:a"]));
+  const states = (now, before) => merge(now, before).filter((one) => !one.unsure).map((one) => [one.number, one.state, Boolean(one.unread)]);
   const known = pull(11, "open", { title: "a", checks: "pass" });
   const outage = [unread(12), unread(11)];
   assert.deepEqual(merge(outage, [known]), [unread(12), { ...known, unread: true }], "a new link stays");
@@ -20,6 +21,8 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   assert.deepEqual(states([pull(11, "open"), unread(51)], [pull(11, "draft"), pull(51, "open")]), [[11, "open", false], [51, "open", true]], "one of them failed");
   assert.deepEqual(merge([known], [unread(11, "draft")]), [known], "answered again");
   assert.deepEqual(states([unread(10, null, { unsure: true }), unread(13, null, { unsure: true })], [pull(10, "merged")]), [[10, "merged", true]], "one that only GitHub could confirm");
+  const doubt = [unread(13, null, { unsure: true })];
+  assert.deepEqual(merge(doubt, merge(doubt, [])), doubt, "it is kept, but as one that is not known, however often it is read");
   assert.deepEqual(states([pull(10, "merged", { unsure: true }), pull(13, "open", { unsure: true })], [pull(10, "open")]), [[10, "merged", false]], "another one was not answered for");
   assert.deepEqual(states([unread(11, "merged")], [known]), [[11, "merged", true]], "the app knows that it has ended");
   assert.deepEqual(states([unread(11, "open")], [pull(11, "draft")]), [[11, "draft", true]]);
@@ -52,7 +55,8 @@ test("what GitHub did not say of a pull request keeps its last value and is mark
 
 test("a pull request that only likely belongs to a task may add it to the list but not take its question off", () => {
   const body = page.match(/^function settle\([\s\S]*?^}/m)[0];
-  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", `${body}; return settle;`)(() => pulls, (pull) => pull.state === "open")({ state, lastAt: 1 });
+  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", `${body}; return settle;`)(
+    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls })({ id: "a", state, lastAt: 1 });
   const open = { state: "open" }, ended = { state: "merged", endedAt: 2 }, likely = true;
   assert.equal(settle("done", open).reason, "pull");
   assert.equal(settle("done", { ...open, likely }).reason, "likely");
@@ -61,4 +65,6 @@ test("a pull request that only likely belongs to a task may add it to the list b
   assert.equal(settle("needs", ended).reason, "settled");
   assert.equal(settle("needs", { ...ended, likely }).state, "needs");
   assert.equal(settle("needs", ended, { ...ended, likely }).state, "needs");
+  assert.equal(settle("needs", ended, { state: null, unread: true, unsure: true }).state, "needs", "it may be open");
+  assert.equal(settle("done", ended, { ...open, unsure: true }).state, "done");
 });

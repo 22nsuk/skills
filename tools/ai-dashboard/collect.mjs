@@ -568,12 +568,15 @@ function commandsIn(line) {
   return { commands: commands.filter((words) => words.length), clear };
 }
 
+/** Whether a word is a variable, which may stand for any option, `--dry-run` too: that prints the text of the pull request. */
+const isOpaque = (word) => /^\$|^@(?!me$)|^-[^=]*=\$/.test(word);
+
 /** The title that a command gives the pull request it creates, null if it gives none, undefined if it creates none. */
 function createdTitle(words) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
-  if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
+  if (args[0] !== "pr" || args[1] !== "create" || args.some((word) => word.startsWith("--dry-run"))) return undefined;
   const at = args.findLastIndex((word) => /^(-t|--title(=.*)?)$/s.test(word));
   return at < 0 ? null : args[at].startsWith("--title=") ? args[at].slice(8) : args[at + 1] ?? null;
 }
@@ -599,7 +602,7 @@ export function mixdogPulls(lines) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
         const { commands, clear } = commandsIn(args.command);
         const titles = commands.map(createdTitle).filter((title) => title !== undefined);
-        if (titles.length) calls.set(id, { from: time(item.createdAt), titles, single: clear && commands.length === 1 });
+        if (titles.length) calls.set(id, { from: time(item.createdAt), titles, single: clear && commands.length === 1 && !commands[0].some(isOpaque) });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
     const call = calls.get(item?.toolCallId);
@@ -621,17 +624,17 @@ export function mixdogPulls(lines) {
 const plain = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
 /**
- * Whether a session opened a pull request: "yes", "likely", "no", or "unsure" while GitHub has not answered. What
- * `gh pr create` alone printed is what it created. A longer command line may have printed others, and may not even have
- * run its `gh pr create`: no reading of it can prove which one it created. One that came into being while it ran, under
- * a title that it gave, is likely that one.
+ * Whether a session opened a pull request: "yes", "likely", "no", or "unsure" while GitHub has not answered or the
+ * title is not known. What `gh pr create` alone printed is what it created. A longer command line may have printed
+ * others, and may not even have run its `gh pr create`: no reading of it can prove which one it created. One that came
+ * into being while it ran, under a title that it gave, is likely that one.
  */
 export function opened({ made, unread, createdAt, createdAs }) {
   if (!made || made.some((run) => run.single)) return "yes"; // Without `made` the app says so itself.
-  const runs = made.filter(({ from, to, titles }) => from && to && titles.some(Boolean));
-  if (unread) return runs.length ? "unsure" : "no";
-  return runs.some(({ from, to, titles }) => createdAt >= from - MINUTE && createdAt <= to + MINUTE
-    && titles.some((title) => title && plain(title) === plain(createdAs))) ? "likely" : "no";
+  if (unread) return "unsure";
+  const titles = made.filter(({ from, to }) => from && to && createdAt >= from - MINUTE && createdAt <= to + MINUTE).flatMap((run) => run.titles);
+  if (titles.some((title) => title && plain(title) === plain(createdAs))) return "likely";
+  return titles.some((title) => title === null || title.includes("$")) ? "unsure" : "no";
 }
 
 function mixdogLog(home, session) {
@@ -743,7 +746,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   const pulls = items.flatMap((item) => item.prs ?? []);
   const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
   for (const item of items) {
-    // One that waits for GitHub's answer stays in as `unsure`: the page may know the answer from before.
+    // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
     if (item.prs) item.prs = item.prs.map((pull) => [opened(pull), pull]).filter(([how]) => how !== "no")
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
