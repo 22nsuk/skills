@@ -32,13 +32,14 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// The act has to be there, not only the thing: which worktree to use is a question that work waits for. Deleting or
-// closing something else may be one as well.
+// Both have to be there: something that is left over once the work is done, and the act of putting it away. Which worktree
+// to use, or whether to delete a file, is a question that the work waits for.
 const TIDY = new RegExp([
-  /(보관|아카이브)\s?(할까요|하려면|해도|할지)|\barchive (this|the|these|it)\b|(지우|삭제하|정리하|닫으)려면/,
-  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((을|를|도|은|는|와|과|,|·).{0,15})?\s?((지울|삭제할|정리할|닫을)까요|(지워|삭제해|정리해|닫아)도)/,
-  /\b(delete|remove|clean up|close)\b.{0,25}\b(session|thread|worktree|branch)/,
-].map((part) => part.source).join("|"), "i");
+  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((와|과|,|·).{0,15})?(을|를|도|은|는)?\s?((이제|지금|모두|다|전부|바로)\s)?/,
+  /((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면|(보관해|아카이브해|지워|삭제해|정리해|닫아)도)/,
+  /|작업(을|를|도|은|는)?\s?(보관|아카이브)(할까요|하려면|해도)/,
+  /|\b(archive|delete|remove|clean up|close)\b.{0,25}\b(session|thread|chat|worktree|branch)(e?s)?(?=[?.,]| now| and| or|$)/,
+].map((part) => part.source).join(""), "i");
 const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
 
 // A box of side notes some replies end with. Its questions are not for the person.
@@ -52,7 +53,7 @@ export function findAsk(text) {
     .replace(/```[\s\S]*?```/g, "\n")
     .replace(NOTES, "\n")
     .split("\n")
-    .map((line) => line.replace(/^[\s>#*\-\d.)]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
+    .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
     .filter(Boolean)
     .slice(-3);
   for (const line of lines.reverse()) {
