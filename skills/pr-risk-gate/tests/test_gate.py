@@ -1131,27 +1131,43 @@ class GitHubSide(unittest.TestCase):
         self.assertTrue(held(review("[P2] x", "c"), review("문제 없음", "a")))
         self.assertTrue(held(review(passed, "c", auto=False), review("[P2] 새로 찾음", "c")))
 
-    def test_a_quoted_example_is_not_a_verdict(self):
-        def verdict(text, **extra):
-            return (gate.review_verdict(review(text, "a", **extra), CFG.trusted) or (None,))[0]
-        for word in ("pass", "block"):
-            example = f"<!-- gate:review {word} -->"
-            for quoted in (f"문서의 `{example}` 설명", f"> {example}", f"```\n{example}\n```", f"```html\n{example}",
-                           f"~~~\n```\n{example}\n~~~", f"````\n```\n{example}\n````", f"- ```\n  {example}\n  ```", f"> ```\n> {example}",
-                           f"```\n- ```\n{example}", f"```\n> ```\n{example}", f"```\n     ```\n{example}"):
-                with self.subTest(quoted=quoted):
-                    self.assertIsNone(verdict(quoted, auto=False))
-                    self.assertEqual(verdict(f"[P2] 문제\n\n{quoted}"), "found")
+    def verdict(self, text, **extra):
+        return (gate.review_verdict(review(text, "a", **extra), CFG.trusted) or (None,))[0]
+
+    def test_a_quoted_or_unclear_pass_never_clears_a_block(self):
         passed = "<!-- gate:review pass -->"
-        self.assertIsNone(verdict(f"{passed}\n\n이 예문은 틀렸습니다", auto=False))  # 본문 끝이 아니다
-        self.assertEqual(verdict(f"[P2] 문제\n\n{passed}"), "found")  # 막을 지적과 함께 있으면 풀지 않는다
-        self.assertIsNone(verdict(f"[P2] 문제\n\n{passed}", auto=False))
-        self.assertEqual(verdict(f"지적을 받아들임\n\n{passed}"), "pass")
-        self.assertEqual(verdict(f"```\n코드\n```\n확인함\n{passed}\n", auto=False), "pass")
-        self.assertEqual(verdict(f"1.  ```\n    코드\n    ```\n> ~~~\n> 코드\n> ~~~\n{passed}", auto=False), "pass")
-        # 막음은 표식 뒤에 서명이 붙어도 읽는다. 자동 리뷰의 표식을 인용만 한 글은 깨끗한 리뷰로 치지 않는다.
-        self.assertEqual(verdict("<!-- gate:review block -->\n\n---\n_서명_", auto=False), "block")
-        self.assertIsNone(verdict("표식은 `<!-- dot-automatic-review: x -->`입니다", auto=False))
+        fences = (f"```\n{passed}\n```", f"```html\n{passed}", f"~~~\n```\n{passed}\n~~~", f"````\n```\n{passed}\n````", f"> ```\n> {passed}",
+                  f"- ```\n  {passed}\n  ```", f"```\n- ```\n{passed}", f"```\n> ```\n{passed}", f"```\n     ```\n{passed}",
+                  # 인용이나 목록이 끝나며 앞의 코드 블록도 끝나고, 다음 ```가 새 코드 블록을 연다
+                  f"> ```\n```\n{passed}", f"- ```\n```\n{passed}", f"- x\n  ```\n```\n{passed}", f"- x\n  ```\ny\n  ```\n{passed}")
+        for quoted in (f"문서의 `{passed}` 설명", f"> {passed}", f"{passed}\n\n이 예문은 틀렸습니다", *fences):
+            with self.subTest(quoted=quoted):
+                self.assertIsNone(self.verdict(quoted, auto=False))
+                self.assertEqual(self.verdict(f"[P2] 문제\n\n{quoted}"), "found")
+        for unclear in ("pass?", "pass (대기)", "pass-pending", "passed", "pass verdict=block"):
+            self.assertIsNone(self.verdict(f"<!-- gate:review {unclear} -->", auto=False), unclear)
+        self.assertEqual(self.verdict(f"[P2] 문제\n\n{passed}"), "found")  # 막을 지적과 함께 있으면 풀지 않는다
+        self.assertIsNone(self.verdict(f"[P2] 문제\n\n{passed}", auto=False))
+        self.assertEqual(self.verdict(f"지적을 받아들임\n\n{passed}"), "pass")
+        self.assertEqual(self.verdict(f"```\n코드\n```\n- 목록\n  ```\n  코드\n  ```\n확인함\n{passed}\n", auto=False), "pass")
+
+    def test_a_block_is_read_wherever_it_stands_alone(self):
+        block = "<!-- gate:review block -->"
+        for text in (block, f"{block}\n\n---\n_서명_", f"> ```\n> 코드\n\n{block}", f"```\n{block}\n```", "<!-- gate:review block: 데이터 손실 -->"):
+            self.assertEqual(self.verdict(text, auto=False), "block", text)
+        for quoted in (f"문서의 `{block}` 설명", f"> {block}"):
+            self.assertIsNone(self.verdict(quoted, auto=False), quoted)
+
+    def test_an_automatic_review_counts_only_with_its_own_mark(self):
+        mark = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
+        # 자동 리뷰를 인용한 사람의 답글은 판정이 아니다.
+        self.assertIsNone(self.verdict(f"> [P2] 문제\n>\n> {mark}\n\n고쳤습니다", auto=False))
+        self.assertIsNone(self.verdict(f"표식은 `{mark}`입니다", auto=False))
+        self.assertEqual(self.verdict(f"[P2] 문제\n{mark}\n서명", auto=False), "found")
+        # 다른 커밋을 본 결과가 이 커밋에 달렸으면 풀지 않는다. 막는 지적은 그대로 막는다.
+        for text in ("문제 없음", "확인함\n<!-- gate:review pass -->"):
+            self.assertIsNone(self.verdict(f"{text}\n{mark.replace('head=a', 'head=b')}", auto=False))
+        self.assertEqual(self.verdict(f"[P2] 문제\n{mark.replace('head=a', 'head=b')}", auto=False), "found")
 
     def test_a_marked_block_says_what_clears_it(self):
         fake = self.use(FakeGitHub([headed(1, ["README.md"])]))

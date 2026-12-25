@@ -137,10 +137,12 @@ KST = timezone(timedelta(hours=9))
 # 독립 리뷰의 판정. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
 #   <!-- gate:review block -->  막음      <!-- gate:review pass -->  막지 않음(앞의 막음을 푼다. 본문 끝에 있을 때만)
 # 이 표식이 없어도 자동 리뷰의 표식(dot-automatic-review)이 있으면 지적의 심각도로 읽는다. [P0]~[P2]는 막고 [P3]은 막지 않는다.
-REVIEW_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+(block|pass)\b[^>\n]*-->")
-AUTO_REVIEW_MARK = re.compile(r"<!--[ \t]*dot-automatic-review:")
+# 막는 표식은 넓게 읽고(뒤에 글이 붙어도), 푸는 표식은 정한 꼴 그대로만 읽는다. 잘못 읽어도 "사람이 본다"로 끝나게.
+BLOCK_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->")
+PASS_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+pass[ \t]*-->")
+AUTO_REVIEW_MARK = re.compile(r"<!--[ \t]*dot-automatic-review:([^\n]*?)-->")
 MARK_LINE = re.compile(r"(?:<!--(?:(?!-->).)*-->[ \t]*)+")  # 줄 처음부터 표식(주석)만 있는 줄. 인용(>), 목록, 글 속의 예문은 아니다
-FENCE = re.compile(r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|>[ \t]?)*)(`{3,}|~{3,})(.*)")  # 코드 블록을 여닫는 줄(목록과 인용 안의 것도)
+FENCE = re.compile(r"([ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})(.*)")  # 코드 블록을 여닫을 수 있는 줄
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
@@ -719,50 +721,55 @@ def changes_requested(reviews):
     return "CHANGES_REQUESTED" in latest.values()
 
 
-def outside_code(lines):
-    """코드 블록(``` 또는 ~~~) 밖의 줄. 닫지 않은 코드 블록은 GitHub처럼 글 끝까지 코드로 본다."""
-    out, opened = [], None
+def ends_in_code(lines):
+    """본문 끝이 코드 블록 안일 수 있는가. 확실하지 않으면 그렇다고 본다(그러면 막음을 풀지 않는다).
+
+    Markdown을 다 해석하지 않는다. 들여쓰기가 같은 두 줄로 여닫고, 그 사이의 줄이 그보다 왼쪽에 있지 않은 코드 블록만 닫혔다고
+    본다. 목록 기호나 인용과 한 줄에 있는 코드 블록은 어디서 끝나는지 여기서 가리지 않는다.
+    """
+    opened = None
     for line in lines:
         fence = FENCE.fullmatch(line)
         if opened:
-            # 닫는 줄은 같은 글자를 여는 줄만큼 쓰고, 목록 기호 없이 여는 줄보다 네 칸 넘게 들어가지 않는다
-            prefix, marks = opened
-            if (fence and fence[2].startswith(marks) and not fence[3].strip() and len(fence[1]) < len(prefix) + 4
-                    and not fence[1].strip(" \t>") and (">" in prefix or ">" not in fence[1])):
+            indent, marks = opened
+            if not line.startswith(indent):
+                return True
+            if fence and fence[1] == indent and fence[2].startswith(marks) and not fence[3].strip():
                 opened = None
-        elif fence and not (fence[2][0] == "`" and "`" in fence[3]):
+        elif fence:
+            if fence[1].strip():
+                return True
             opened = fence[1], fence[2]
-        else:
-            out.append(line)
-    return out
+    return opened is not None
 
 
 def review_verdict(review, trusted):
     """리뷰 하나의 판정. ("block" 또는 "found", 이유) / ("pass" 또는 "clean", "") / None(판정이 없는 리뷰).
 
     block과 pass는 gate:review 표식으로 적은 판정이고, found와 clean은 자동 리뷰에 막을 지적이 있는지다. 신뢰하는 작성자의 리뷰만 읽는다.
-    표식은 코드 블록과 인용 밖에 따로 적은 줄만 읽는다. 푸는 판정(pass, clean)은 본문 끝의 표식이어야 하고, 막을 지적이 함께 있으면
-    푸는 것으로 치지 않는다. 예문을 인용한 리뷰가 막음을 풀지 않게.
+    막는 쪽은 넓게 읽는다. 따로 적은 줄이면 코드 블록 안이어도 막는다. 푸는 쪽은 좁게 읽는다. 표식이 본문 끝에 있고, 코드 블록
+    안일 수 없고, 막을 지적이 함께 없고, 자동 리뷰면 표식에 적힌 커밋이 리뷰가 달린 커밋과 같아야 한다.
     """
-    body = review.get("body") or ""
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
-    lines = [line for line in body.splitlines() if line.strip()]
-    prose = outside_code(lines)
-    ending = []
-    while lines and prose and lines[-1] is prose[-1] and MARK_LINE.fullmatch(lines[-1]):
-        ending.append(lines.pop())
-        prose.pop()
-    alone = "\n".join(ending + [line for line in prose if MARK_LINE.fullmatch(line)])
-    ending = "\n".join(ending)
+    body = review.get("body") or ""
+    lines = [line for line in re.split(r"\r\n?|\n", body) if line.strip()]
+    alone = "\n".join(line for line in lines if MARK_LINE.fullmatch(line))
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
-    if "block" in REVIEW_MARK.findall(alone):
+    if BLOCK_MARK.search(alone):
         return "block", found
     if found:
-        return ("found", found) if AUTO_REVIEW_MARK.search(body) else None
-    if "pass" in REVIEW_MARK.findall(ending):
+        return ("found", found) if AUTO_REVIEW_MARK.search(alone) else None
+    ending = []
+    while lines and MARK_LINE.fullmatch(lines[-1]):
+        ending.append(lines.pop())
+    ending = "\n".join(ending)
+    automatic = AUTO_REVIEW_MARK.findall(ending)
+    if ends_in_code(lines) or any(f"head={review.get('commit_id')}" not in text.split() for text in automatic):
+        return None
+    if PASS_MARK.search(ending):
         return "pass", ""
-    return ("clean", "") if AUTO_REVIEW_MARK.search(ending) else None
+    return ("clean", "") if automatic else None
 
 
 def review_block(reviews, trusted, head):
