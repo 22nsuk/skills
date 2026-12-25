@@ -48,7 +48,7 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
 });
 
 test("questions about archiving or cleaning up are kept apart", () => {
-  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "이 작업은 보관해도 될까요?", "세션을 이제 닫으려면 말씀해 주세요.", "끝난 워크트리를 정리할까요?", "워크트리와 임시 폴더를 지울까요?", "세션 3개를 닫아도 될까요?", "worktree 정리할까요?", "워크트리, 브랜치, 임시 폴더를 지울까요?", "Should I remove the old worktree?"]) assert.equal(isTidy(ask), true, ask);
+  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "이 작업은 보관해도 될까요?", "세션을 이제 닫으려면 말씀해 주세요.", "끝난 워크트리를 정리할까요?", "워크트리와 임시 폴더를 지울까요?", "세션 3개를 닫아도 될까요?", "worktree 정리할까요?", "이 작업의 worktree, 브랜치, QA 폴더를 지울까요?", "Archive this AB-12 session?", "워크트리, 브랜치, 임시 폴더를 지울까요?", "Should I remove the old worktree?"]) assert.equal(isTidy(ask), true, ask);
   for (const ask of ["수정 커밋을 푸시할까요?", "PR을 병합하고 워크트리를 정리할까요?", "어느 워크트리에서 작업할까요?", "테스트용 워크트리를 만들까요?", "Which worktree should I use?",
     "보관함 화면부터 만들까요?", "이 설정 파일을 삭제할까요?", "세션 만료 코드를 지울까요?", "세션을 저장하는 코드를 삭제할까요?",
     "원본 파일을 삭제하려면 승인이 필요합니다. 진행할까요?", "지우려면 말씀해 주세요.", "Should I archive the repository before migrating it?", "Should I remove the session cookie check?",

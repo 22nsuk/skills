@@ -35,10 +35,10 @@ const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승�
 // Only what is left over once the work is done, as the object of an act that puts it away. Which worktree to use, or
 // whether to delete a file in one, is a question that the work waits for, and so is any that may be one.
 const TIDY = new RegExp([
-  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((와|과|,|·)\s?((임시|작업|남은)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?/,
+  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((와|과|,|·)\s?((임시|작업|남은|[\w-]+)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?/,
   /\s?((이제|지금|모두|다|전부|바로)\s)?((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면|(보관해|아카이브해|지워|삭제해|정리해|닫아)도\s?(될|되|돼|괜찮))/,
   /|작업(을|를|도|은|는)?\s?(보관|아카이브)(할까요|하려면|해도)/,
-  /|\b(archive|delete|remove|clean up|close)( (this|that|the|these|my|your|old|finished|merged|unused))* (session|thread|chat|worktree|branch)(e?s)?(?=[?.,]| now|$)/,
+  /|\b(archive|delete|remove|clean up|close)( (?!(from|on|in|of|for|to|at|with|and|or) )[^\s?.,]+){0,3} (session|thread|chat|worktree|branch)(e?s)?(?=[?.,]| now|$)/,
 ].map((part) => part.source).join(""), "i");
 const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
 
