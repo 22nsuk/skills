@@ -7,8 +7,15 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
+  claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
 } from "../collect.mjs";
+import { fromPage } from "./from-page.mjs";
+
+// Where the page puts a task that has these facts.
+const judge = fromPage("RULES", "judge");
+const verdict = (facts) => Object.fromEntries(Object.entries(judge({ facts })).filter(([key, value]) => ["state", "reason", "ask"].includes(key) && value !== undefined));
+const claudeState = (...from) => verdict(claudeFacts(...from));
+const codexState = (...from) => (({ lastAt, facts }) => ({ lastAt, ...verdict(facts) }))(codexFacts(...from));
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
 const ago = (minutes) => new Date(NOW - minutes * 60_000).toISOString();
@@ -82,9 +89,10 @@ test("claudeTail finds the reply the person has not answered", () => {
 });
 
 test("findAsk leaves out advice for a case that may never come", () => {
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "결과를 보려면 이 링크를 확인해 주세요."]) assert.equal(findAsk(text), null, text);
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요."]) assert.equal(findAsk(text), null, text);
   for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요.",
-    "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요."]) assert.equal(findAsk(text), text);
+    "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요.",
+    "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요."]) assert.equal(findAsk(text), text);
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -113,6 +121,7 @@ test("a session that waits for what it runs in the background is running", () =>
   assert.equal(state({ status_category: "blocked", needs_action: "승인", asks_user: true, goes_on: true }).state, "needs");
   assert.deepEqual(state({ status_category: "blocked", needs_action: "승인" }), { state: "running", reason: "background", ask: "승인" });
   assert.equal(state(null, open, { reply: "어느 쪽으로 할까요?" }).state, "needs");
+  assert.equal(state(null, open, { reply: "이 세션을 보관할까요?" }).state, "running", "that can wait");
   assert.equal(state(null, null).state, "done", "the session is closed");
   assert.equal(state(null, { ...open, startedAt: NOW }).state, "done", "it ran before the app was started again");
 });
@@ -437,7 +446,10 @@ function mixdogHome(dir, version) {
   db.close();
 }
 
-const take = (options) => snapshot({ now: NOW, env: {}, ...options });
+const take = async (options) => {
+  const result = await snapshot({ now: NOW, env: {}, ...options });
+  return { ...result, items: result.items.map(judge) };
+};
 const states = (result, tool) => Object.fromEntries(
   result.items.filter((item) => item.tool === tool).map((item) => [item.id.split(":")[1], item.state]));
 
@@ -574,9 +586,10 @@ test("Claude sessions that are not open come from the desktop app's list", async
   add("filed", { isArchived: true, spawnedFrom: { sessionId: "local_closed" } });
   add("loop", { spawnedFrom: { sessionId: "local_loop" } });
   for (const [id, text] of [["job1", "링크를 고쳐줘"], ["job2", "PR을 보여줘"]]) {
-    add(id, { title: "자동 제목", remoteControlSpawn: {}, prs: [{ url: url(1), own: true }], postTurnSummary: { summarizes_uuid: `${id}-r`, status_category: "blocked" } });
+    add(id, { title: "Local session (from a project)", remoteControlSpawn: {}, prs: [{ url: url(1), own: true }], postTurnSummary: { summarizes_uuid: `${id}-r`, status_category: "blocked" } });
     jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", `<message trigger="true">${text}</message>`, 9), say("assistant", "끝났습니다.", 5, { uuid: `${id}-r` })]);
   }
+  add("archived", { title: "따로 붙인 제목", remoteControlSpawn: {}, isArchived: true });
   for (const [id, title] of [["alone", "Local session (from a project)"], ["named", "따로 붙인 제목"]]) {
     add(id, { title, remoteControlSpawn: {} });
     jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", '<message trigger="true">하나뿐인 일</message>', 9), say("assistant", "끝났습니다.", 5)]);

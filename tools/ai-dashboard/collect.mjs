@@ -32,13 +32,10 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// "Tell me if anything goes wrong" asks for nothing now. "Decide whether to merge once it passes" does.
-// "To undo it, tell me here" says only where or how to answer. "To deploy it, tell me the branch" needs the branch, and
-// after "to go on" the work waits for any answer.
-const NOTICE = new RegExp(`(${[
-  /(원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면\s(.*\s)?(말씀해|알려|확인해)/,
-  /(?<!(계속|진행|재개|시작)하|이어\s?가|마치|끝내)려면\s((.*\s)?확인해|(.*\s)?\S*라고\s(말씀해|알려)|((?!(?!언제든지\s)\S*[을를지]\s)\S+\s)*(\S+(에|에서|에게|께|(?<!경)로)|언제든지?|편하게|한마디)\s(말씀해|알려))/,
-].map((part) => part.source).join("|")})\\s?(주세요|주십시오)[.!]?$`);
+// Requests that wait for nothing: they hold only if the person wishes, if something comes up, or to undo what was done.
+// The list is closed on purpose. A request with any other condition, "to deploy it, tell me the branch", stays a question:
+// one too many costs a look, one that is left out is never seen.
+const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -68,7 +65,7 @@ export function findAsk(text) {
   for (const line of lines.reverse()) {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
     for (const sentence of sentences.reverse()) {
-      if (ASKS.test(sentence.trim()) && !NOTICE.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
+      if (ASKS.test(sentence.trim()) && !OPTIONAL.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
     }
   }
   return null;
@@ -77,8 +74,21 @@ export function findAsk(text) {
 /** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
 export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim()));
 
-// "needs" is work that stands still until the person answers. "check" is worth a look, but waits for nothing.
-const asked = (ask) => (isTidy(ask) ? { state: "check", reason: "tidy", ask } : { state: "needs", ask });
+// ---- facts ------------------------------------------------------------------------------------
+// A task carries all that is known of it, each fact with the reason and the question to show. The page has one table that
+// says which of them decides where the task goes (`RULES`), since it learns more later: the state of pull requests.
+//   waiting     the app says that it waits for the person       stuck    it failed, went silent or cannot be read
+//   busy        it works now                                    left     it stopped with something still to do
+//   question    it ended with a question it needs answered      unread   the person has not opened the result
+//   aside       it ended with a question that can wait          stopped  the person or the app interrupted it
+//   background  something it started still runs
+
+/** The fact that a question is. `aside` says why it can wait, if it can. */
+const asking = (ask, aside) => {
+  const reason = isTidy(ask) ? "tidy" : aside;
+  return reason ? { aside: { reason, ask } } : { question: { ask } };
+};
+const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
 
 // ---- files ------------------------------------------------------------------------------------
 
@@ -373,41 +383,41 @@ export function claudeTail(records) {
   return tail;
 }
 
+/** What the desktop app says about the last reply of a session, or null: its summary may be about an earlier one. */
+const summaryOf = (session, replyId) => (replyId && session?.postTurnSummary?.summarizes_uuid === replyId ? session.postTurnSummary : null);
+const isFinished = (summary) => ["completed", "review_ready"].includes(summary?.status_category);
+/** Whether what still runs in the background matters. After finished work it is something like a development server. */
+const mayWait = (entry, summary) => entry?.status === "idle" && !(isFinished(summary) && !summary.goes_on);
+
 /**
- * State of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
- * `session` is what the desktop app keeps about it. Its summary of a reply counts only while it is about the last one.
+ * The facts of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
+ * `session` is what the desktop app keeps about it.
  */
-export function claudeState(entry, { reply, replyId, repliedAt, command, jobs }, session) {
-  // A background session reports `state`, an open one `status`.
-  if (entry?.status === "waiting" || entry?.state === "blocked") {
-    return { state: "needs", ask: findAsk(reply), reason: entry.waitingFor || "waiting" };
-  }
-  if (entry?.status === "busy" || entry?.state === "working") return { state: "running" };
-  if (entry?.state === "failed") return { state: "check", reason: "failed" };
-  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { state: "check", reason: "unknown" };
+export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs }, session) {
   const ask = findAsk(reply);
-  // A session that a project chat or another session started reports there, and the person reads it there.
-  const unread = repliedAt && session && !session.remoteControlSpawn && !session.spawnedFrom && !(session.lastFocusedAt >= repliedAt);
+  // A background session reports `state`, an open one `status`.
+  if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask, reason: entry.waitingFor || "waiting" } };
+  if (entry?.status === "busy" || entry?.state === "working") return { busy: {} };
+  if (entry?.state === "failed") return { stuck: { reason: "failed" } };
+  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { stuck: { reason: "unknown" } };
+  const summary = summaryOf(session, replyId);
+  const isBlocked = summary?.status_category === "blocked";
+  const action = isBlocked ? oneLine(summary.needs_action, 160) || ask : null;
+  // The app knows better than the wording whether a reply asks. Without its word the wording has to do. Someone who runs
+  // only a command after a question has seen it and may be done with the task.
+  const asks = isBlocked ? summary.asks_user && asking(action)
+    : isFinished(summary) ? summary.asks_user && ask && asking(ask, "offer")
+    : ask && asking(ask, command && "command");
   // The app calls a session idle while it waits for what it runs in the background. That ends with the app that started it.
-  const waits = entry?.status === "idle" && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
-  const running = { state: "running", reason: "background" };
-  const ended = unread ? { state: "check", reason: "unread" } : { state: "done" };
-  const summary = session?.postTurnSummary;
-  if (replyId && summary?.summarizes_uuid === replyId) {
-    const action = oneLine(summary.needs_action, 160) || ask;
-    if (summary.status_category === "blocked" && summary.asks_user) return asked(action);
-    if (waits && (summary.goes_on || summary.status_category === "blocked")) return { ...running, ...(summary.goes_on || !action ? {} : { ask: action }) };
-    if (summary.status_category === "blocked" && !session.remoteControlSpawn) return { state: "check", reason: "blocked", ask: action };
-    if (summary.goes_on && !session.remoteControlSpawn) return { state: "check", reason: "unfinished" };
-    if (summary.status_category === "blocked") return ended;
-    // What still runs after work that does not go on is something like a development server.
-    if (["completed", "review_ready"].includes(summary.status_category)) {
-      return summary.asks_user && ask ? { state: "check", reason: isTidy(ask) ? "tidy" : "offer", ask } : ended;
-    }
-  }
-  if (!ask) return waits ? running : ended;
-  // Someone who runs only a command after a question has seen it and may be done with the task.
-  return command && !isTidy(ask) ? { state: "check", reason: "command", ask } : asked(ask);
+  const waits = mayWait(entry, summary) && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
+  // A session that a project chat or another session started reports there, and the person reads it there.
+  const isRead = !repliedAt || !session || session.remoteControlSpawn || session.spawnedFrom || session.lastFocusedAt >= repliedAt;
+  return known({
+    ...asks,
+    background: waits && { reason: "background", ...(isBlocked && !summary.goes_on && action ? { ask: action } : {}) },
+    left: !session?.remoteControlSpawn && (isBlocked && !summary.asks_user ? { reason: "blocked", ask: action } : summary?.goes_on && { reason: "unfinished" }),
+    unread: !isRead && { reason: "unread" },
+  });
 }
 
 function claudeAgents() {
@@ -505,10 +515,6 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
   const files = new Map(list(projects).flatMap((folder) =>
     list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
   const bySession = new Map([...sessions].map(([id, session]) => [session.sessionId, id]));
-  // The app gives the sessions of project chats this title, in place of which what each was started for says more. A few
-  // have one of their own. Should the app change its wording, the title that several have is still found.
-  const given = Map.groupBy([...sessions.values()].filter((session) => session.remoteControlSpawn), (session) => session.title);
-  const isGiven = (title) => !title || title === "Local session (from a project)" || given.get(title)?.length > 1;
   const items = [];
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
@@ -518,14 +524,14 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
     // The start of what runs in the background may lie further back. It matters only while the session is open and idle.
-    const summary = session?.postTurnSummary;
-    const mayWait = entry?.status === "idle" && !(tail.replyId && summary?.summarizes_uuid === tail.replyId && !summary.goes_on && summary.status_category !== "blocked");
-    if (file && (!tail.reply || mayWait)) tail = claudeTail(readTail(file));
+    if (file && (!tail.reply || mayWait(entry, summaryOf(session, tail.replyId)))) tail = claudeTail(readTail(file));
     // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
     const repos = claudeRepos(session, cwd, repoIn);
-    const own = !session?.remoteControlSpawn ? "" : !isGiven(session.title) ? session.title : file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
+    // A session of a project chat has a title of its own, or this one from the app. What it was started for says more.
+    const isGiven = !session?.title || session.title === "Local session (from a project)";
+    const own = !session?.remoteControlSpawn ? "" : !isGiven ? session.title : file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
     items.push({
       id: `claude:${id}`,
       tool: "claude",
@@ -536,7 +542,7 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
       lastAt: tail.lastAt ?? time(session?.lastActivityAt) ?? time(entry?.startedAt),
       app: session?.sessionId ? `claude://claude.ai/epitaxy/${session.sessionId}` : null,
       url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
-      ...claudeState(entry, tail, session),
+      facts: claudeFacts(entry, tail, session),
       ...(prs ? { prs: claudePulls(session) } : {}),
     });
   }
@@ -557,9 +563,9 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
 
 // ---- Codex ------------------------------------------------------------------------------------
 
-/** State of a Codex thread from the tail of its rollout file. */
-export function codexState(records, now) {
-  if (!records.length) return { state: "check", reason: "unreadable", lastAt: null };
+/** The facts of a Codex thread from the tail of its rollout file, and when it last did something. */
+export function codexFacts(records, now) {
+  if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
   let mark = null;
   let reply = null;
   let question = false;
@@ -579,13 +585,12 @@ export function codexState(records, now) {
   }
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    if (question) return { lastAt, state: "needs", ask, reason: "question" };
-    return { lastAt, ...(ask ? asked(ask) : { state: "done" }) };
+    return { lastAt, facts: question ? { waiting: { ask, reason: "question" } } : ask ? asking(ask) : {} };
   }
-  if (mark === "turn_aborted") return { lastAt, state: "done", reason: "interrupted" };
+  if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
-  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, state: "running" };
-  return { lastAt, state: "check", reason: "silent" };
+  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, facts: { busy: {} } };
+  return { lastAt, facts: { stuck: { reason: "silent" } } };
 }
 
 /** Thread id of the parent, from the `source` a spawned thread carries. */
@@ -599,9 +604,9 @@ export function codexParent(source) {
 
 function codexTail(file, now) {
   try {
-    return codexState(readTail(file), now);
+    return codexFacts(readTail(file), now);
   } catch {
-    return { state: "check", reason: "unreadable", lastAt: null };
+    return codexFacts([], now);
   }
 }
 
@@ -625,8 +630,8 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
   const children = new Map();
   for (const row of rows) {
     if (!parents.get(row.id) || row.archived || row.updated_at * 1000 < now - 60 * MINUTE) continue;
-    const { state, lastAt } = codexTail(row.rollout_path, now);
-    if (state !== "running") continue;
+    const { facts, lastAt } = codexTail(row.rollout_path, now);
+    if (!facts.busy) continue;
     // An agent may have been started by another agent: it counts for every task above it.
     const above = new Set([row.id]);
     for (let id = parents.get(row.id); id && !above.has(id); id = parents.get(id)) {
@@ -638,12 +643,15 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
   const mine = rows.filter((row) => !row.archived && (row.updated_at * 1000 >= since || children.has(row.id))
     && (row.thread_source === "user" || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source))));
   const items = mine.map((row) => {
-    let state = codexTail(row.rollout_path, now);
+    let { facts, lastAt } = codexTail(row.rollout_path, now);
     // Old records are compressed or removed. A task that has been still for a day is not running.
-    if (state.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) state = { state: "done", lastAt: null };
+    if (facts.stuck?.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) facts = {};
     const running = children.get(row.id);
     const repo = remoteName(row.git_origin_url) ?? repoIn(row.cwd);
-    if (running) state = { ...(state.state === "needs" ? state : { state: "running" }), lastAt: Math.max(state.lastAt ?? 0, running.lastAt) };
+    if (running) {
+      facts = { ...facts, background: {} };
+      lastAt = Math.max(lastAt ?? 0, running.lastAt);
+    }
     return {
       id: `codex:${row.id}`,
       tool: "codex",
@@ -655,8 +663,8 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
       url: null,
       ...(running ? { children: running.count } : {}),
       ...(prs ? { prs: pulls.get(row.id) ?? [] } : {}),
-      ...state,
-      lastAt: state.lastAt ?? row.updated_at * 1000,
+      facts,
+      lastAt: lastAt ?? row.updated_at * 1000,
     };
   });
   return { items };
@@ -852,17 +860,17 @@ export async function collectMixdog({ home, now, since, prs, repoIn = repoReader
     })
     .filter(({ row, agents, running }) => row.updated_at >= since || running.length || [row, ...agents].some((one) => waiting.has(one.id)))
     .map(({ row, agents, running }) => {
-      let state = { state: "done" };
-      if ([row, ...agents].some((one) => waiting.has(one.id))) state = { state: "needs", ask: null, reason: "approval" };
-      else if ((row.phase === "started" && row.fresh) || running.length) state = { state: "running" };
-      else if (row.phase === "started") state = { state: "check", reason: "silent" };
-      else if (row.phase === "failed") state = { state: "check", reason: "failed" };
-      else if (row.phase === "interrupted") state = { state: "done", reason: "interrupted" };
-      else {
-        const ask = findAsk(row.reply ?? row.summary.lastMessagePreview);
-        if (ask) state = asked(ask);
-        else if (row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount) state = { state: "check", reason: "unread" };
-      }
+      const isStarted = row.phase === "started", isFailed = row.phase === "failed", isStopped = row.phase === "interrupted";
+      const ask = isStarted || isFailed || isStopped ? null : findAsk(row.reply ?? row.summary.lastMessagePreview);
+      const facts = known({
+        waiting: [row, ...agents].some((one) => waiting.has(one.id)) && { ask: null, reason: "approval" },
+        busy: isStarted && row.fresh && {},
+        ...(ask && asking(ask)),
+        background: running.length > 0 && {},
+        stuck: isFailed ? { reason: "failed" } : isStarted && !row.fresh && { reason: "silent" },
+        unread: row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount && { reason: "unread" },
+        stopped: isStopped && { reason: "interrupted" },
+      });
       const repo = repoIn(row.cwd);
       return {
         id: `mixdog:${row.id}`,
@@ -875,7 +883,7 @@ export async function collectMixdog({ home, now, since, prs, repoIn = repoReader
         url: null,
         ...(running.length ? { children: running.length } : {}),
         ...(prs ? { prs: mixdogPulls(mixdogLog(home, row.id)) } : {}),
-        ...state,
+        facts,
       };
     });
   return { items, ...(version === MIXDOG_SCHEMA ? {} : { warning: `store version ${version}, checked with ${MIXDOG_SCHEMA}` }) };
@@ -918,7 +926,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
-  return { version: 1, generatedAt: now, days, sources, items, ...(openPulls ? { openPulls } : {}),
+  return { version: 2, generatedAt: now, days, sources, items, ...(openPulls ? { openPulls } : {}),
     ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };
 }
 

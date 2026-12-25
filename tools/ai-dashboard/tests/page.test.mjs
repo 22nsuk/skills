@@ -1,11 +1,6 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { test } from "node:test";
-
-const page = fs.readFileSync(new URL("../page/index.html", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-/** The last of some functions of the page, which need nothing else from it. */
-const fromPage = (...names) => new Function(`${names.map((name) =>
-  page.match(new RegExp(`^(function ${name}\\([\\s\\S]*?^}|const ${name} = [\\s\\S]*?;$)`, "m"))[0]).join("\n")}; return ${names.at(-1)};`)();
+import { fromPage, page } from "./from-page.mjs";
 
 test("a pull request that GitHub did not answer for keeps its last state, and the others get their new one", () => {
   const mergePulls = fromPage("asUnread", "mergePulls");
@@ -54,15 +49,30 @@ test("what GitHub did not say of a pull request keeps its last value and is mark
   assert.equal(shown({ state: null, unread: true }), "");
 });
 
+const judge = fromPage("RULES", "judge");
+
+test("the strongest fact of a task decides where it goes", () => {
+  const order = ["waiting", "busy", "question", "background", "stuck", "left", "child", "aside", "pull", "unread", "stopped"];
+  const all = Object.fromEntries(order.toReversed().map((fact) => [fact, { reason: fact }]));
+  for (const fact of order) {
+    assert.deepEqual([judge({ facts: all }).rule, judge({ facts: all }).reason], [fact, fact]);
+    delete all[fact];
+  }
+  assert.equal(judge({ facts: {} }).state, "done");
+  assert.equal(judge({ ask: "old?", reason: "old", facts: { busy: {} } }).ask, undefined);
+});
+
 test("a pull request that only likely belongs to a task may add it to the list but not take its question off", () => {
   const body = page.match(/^function settle\([\s\S]*?^}/m)[0];
-  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", `${body}; return settle;`)(
-    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls })({ id: "a", state, lastAt: 1 });
+  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", "judge", `${body}; return settle;`)(
+    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls }, judge)({ id: "a", lastAt: 1, facts: { needs: { question: { ask: "?" } }, waits: { waiting: {} }, done: {}, stuck: { stuck: { reason: "failed" } } }[state] });
   const open = { state: "open" }, ended = { state: "merged", endedAt: 2 }, likely = true;
   assert.equal(settle("done", open).reason, "pull");
   assert.equal(settle("done", { ...open, likely }).reason, "likely");
   assert.equal(settle("done", { ...open, likely }, open).reason, "pull");
   assert.equal(settle("done", ended).state, "done");
+  assert.equal(settle("waits", ended).state, "needs", "the app says so");
+  assert.deepEqual([settle("stuck", open).reason, settle("stuck", open).facts.pull], ["failed", { reason: "pull" }], "both are known");
   assert.equal(settle("needs", ended).reason, "settled");
   assert.equal(settle("needs", { ...ended, likely }).state, "needs");
   assert.equal(settle("needs", ended, { ...ended, likely }).state, "needs");
@@ -76,24 +86,24 @@ test("a pull request that only likely belongs to a task may add it to the list b
 });
 
 test("a session started by another one is shown under it unless it needs the person", () => {
-  const families = fromPage("isAside", "families");
-  const item = (id, state, parent, more) => ({ id, state, title: id, lastAt: 1, ...(parent && { parent }), ...more });
-  const hasOpen = (one) => Boolean(one.open);
-  const rows = (items, isAway = () => false) => families(items, isAway, hasOpen).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
+  const families = fromPage("RULES", "judge", "families");
+  const FACTS = { needs: { question: {} }, running: { busy: {} }, done: {} };
+  const item = (id, state, parent, { lastAt = 1, facts } = {}) => judge({ id, title: id, lastAt, ...(parent && { parent }), facts: facts ?? FACTS[state] });
+  const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
   const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
   assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
   assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
-  assert.deepEqual(rows([item("b", "check", "gone", { reason: "failed" })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
-  const failed = item("b", "check", "a", { reason: "failed", lastAt: 9 });
+  assert.deepEqual(rows([item("b", "check", "gone", { facts: { stuck: { reason: "failed" } } })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
+  const failed = item("b", "check", "a", { facts: { stuck: { reason: "failed" } }, lastAt: 9 });
   assert.deepEqual(rows([item("a", "done"), failed]), [["a", "check", "child", undefined, ["b"]]]);
-  assert.equal(families([item("a", "done"), failed], () => false, hasOpen)[0].lastAt, 9);
+  assert.equal(families([item("a", "done"), failed], () => false)[0].lastAt, 9);
   assert.equal(rows([item("a", "running"), failed])[0][1], "running");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
-  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, open: true }])[0][1], "check", "its pull request is still open");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, facts: { ...failed.facts, pull: { reason: "pull" } } }])[0][1], "check", "its pull request is still open");
   assert.equal(rows([item("a", "done"), failed], (one) => one.id === "b")[0][1], "done", "it was put away");
-  for (const reason of ["unread", "tidy", "settled"]) {
-    assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason })])[0][1], "done", reason);
-    assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason, open: true })])[0][1], "check", reason);
+  for (const fact of ["unread", "aside"]) {
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { lastAt: 9, facts: { [fact]: {} } })])[0][1], "done", fact);
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { facts: { [fact]: {}, pull: {} } })])[0][1], "check", fact);
   }
   assert.deepEqual(rows([item("a", "done", "b"), item("b", "done", "a")]), [plain("a"), plain("b")], "no task is lost in a circle");
 });

@@ -99,6 +99,9 @@ const el = (tag, props = {}, ...kids) => { const node = Object.assign(document.c
 const TOOLS = { claude: "클로드", codex: "지피티", mixdog: "믹스독" };
 const STATES = { needs: "내 답 대기", running: "진행 중", check: "확인 필요", done: "최근 끝남" };
 const EMPTY = { needs: "지금 답할 일이 없습니다.", running: "돌고 있는 작업이 없습니다.", check: "따로 확인할 작업이 없습니다.", done: "최근에 끝난 작업이 없습니다." };
+// What the facts of a task say about where it belongs, strongest first: the first one it has decides. The collector tells
+// what each means; `pull` and `child` are found here.
+const RULES = { waiting: "needs", busy: "running", question: "needs", background: "running", stuck: "check", left: "check", child: "check", aside: "check", pull: "check", unread: "check", stopped: "done" };
 const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다.",
   unread: "끝났지만 아직 열어 보지 않았습니다.", unfinished: "남은 일이 있다고 하고 멈췄습니다.", blocked: "답을 묻지는 않았지만 무언가를 기다립니다.", pull: "끝났지만 열린 PR이 남아 있습니다.",
   background: "배경에서 돌리는 일이 끝나기를 기다립니다.", child: "이 작업이 시작한 하위 세션에 확인할 것이 있습니다.",
@@ -124,16 +127,16 @@ const isUnfolded = (id) => (isSearch() ? searched[id] ?? true : kept.open[id] ??
 const unfold = (id, open) => { if (isSearch()) searched[id] = open; else { kept.open[id] = open; save(); } draw(); };
 
 const example = () => {
-  const now = Date.now(), one = (id, tool, state, title, folder, ago, more) => ({ id, tool, state, title, folder, lastAt: now - ago, ...more });
+  const now = Date.now(), one = (id, tool, facts, title, folder, ago, more) => ({ id, tool, facts, title, folder, lastAt: now - ago, ...more });
   return { generatedAt: now, sources: Object.keys(TOOLS).map((id) => ({ id, ok: true })), items: [
-    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { ask: "수정 커밋을 PR에 푸시할까요?", prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
-    one("e2", "codex", "needs", "주문 화면 개편", "shop", 3 * HOUR, { ask: "A안과 B안 중 어느 쪽으로 할까요?" }),
-    one("e3", "claude", "check", "문서 정리", "docs", 20 * HOUR, { reason: "tidy", ask: "이 세션을 보관할까요?" }),
-    one("e4", "mixdog", "running", "검색 속도 측정", "search", MIN, { children: 2 }),
-    one("e5", "codex", "running", "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
-    one("e6", "mixdog", "check", "이미지 변환", "assets", 42 * MIN, { reason: "silent" }),
-    one("e7", "claude", "done", "의존성 업데이트", "search", 5 * HOUR, { prs: [{ repo: "search", number: 17, state: "open", checks: "pass" }] }),
-    one("e8", "codex", "done", "README 다듬기", "docs", 2 * DAY)] };
+    one("e1", "claude", { question: { ask: "수정 커밋을 PR에 푸시할까요?" } }, "로그인 오류 고치기", "shop", 9 * MIN, { prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
+    one("e2", "codex", { question: { ask: "A안과 B안 중 어느 쪽으로 할까요?" } }, "주문 화면 개편", "shop", 3 * HOUR),
+    one("e3", "claude", { aside: { reason: "tidy", ask: "이 세션을 보관할까요?" } }, "문서 정리", "docs", 20 * HOUR),
+    one("e4", "mixdog", { background: {} }, "검색 속도 측정", "search", MIN, { children: 2 }),
+    one("e5", "codex", { busy: {} }, "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
+    one("e6", "mixdog", { stuck: { reason: "silent" } }, "이미지 변환", "assets", 42 * MIN),
+    one("e7", "claude", {}, "의존성 업데이트", "search", 5 * HOUR, { prs: [{ repo: "search", number: 17, state: "open", checks: "pass" }] }),
+    one("e8", "codex", {}, "README 다듬기", "docs", 2 * DAY)] };
 };
 
 const age = (at) => { const ms = Date.now() - at; return !at ? "시각 모름" : ms < MIN ? "방금" : ms < HOUR ? `${Math.floor(ms / MIN)}분 전` : ms < DAY ? `${Math.floor(ms / HOUR)}시간 전` : `${Math.floor(ms / DAY)}일 전`; };
@@ -146,7 +149,6 @@ const place = (at) => Math.min(100, Math.max(0, Math.log1p(Math.max(0, Date.now(
 
 const isOpen = (pull) => pull.state === "open" || pull.state === "draft";
 const pullsOf = (item) => { const all = (pulls[item.id] ?? item.prs ?? []).filter((pull) => !pull.unsure); return [...all.filter(isOpen), ...all.filter((pull) => !isOpen(pull))]; };
-const hasOpen = (item) => pullsOf(item).some(isOpen);
 const pullName = (pull) => `${pull.repo} #${pull.number}`;
 const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
   : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
@@ -159,33 +161,36 @@ function pullDoubt(pull) {
   return [pullState(pull) === said ? " (일부 미확인)" : " (이전)", "열려 있는 것은 확인했지만 검사 결과나 충돌 여부는 새로 읽지 못했습니다."];
 }
 
-/** Where a task belongs once its pull requests are known. The collector sorts it without them. */
+/** Where the facts of a task put it, with the reason and the question of the one that decides. */
+function judge(item) {
+  const rule = Object.keys(RULES).find((fact) => item.facts[fact]);
+  return { ...item, reason: undefined, ask: undefined, ...item.facts[rule], rule, state: RULES[rule] ?? "done" };
+}
+
+/** Where a task belongs with what its pull requests say. */
 function settle(item) {
-  const all = pullsOf(item);
-  const open = all.filter(isOpen);
-  if (item.state === "done" && open.length) return { ...item, state: "check", reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
-  // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
+  const all = pullsOf(item), open = all.filter(isOpen), facts = { ...item.facts };
+  if (open.length) facts.pull = { reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
+  // A question found in a reply may be answered by what came after. An app that says it waits still waits.
   // One that only likely belongs to the task may draw attention to it, but does not take a question off the list. One
   // that is not shown because it is not known to belong to the task may still be open, a closed one that could not be
   // read may have been opened again, and a list that could not be read may lack a new one.
   const isOver = (pull) => pull.endedAt && !pull.likely && !pull.unlisted && (!pull.unread || pull.state === "merged");
-  if (item.state === "needs" && !item.reason && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
-    return { ...item, state: "check", reason: "settled" };
+  if (facts.question && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
+    facts.aside = { ...facts.question, reason: "settled" };
+    delete facts.question;
   }
-  return item;
+  return judge({ ...item, facts });
 }
 
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
-
-/** Whether something is in the list only because of a question that the work no longer waits for. */
-const isAside = (item) => item.state === "check" && ["tidy", "offer", "command", "settled"].includes(item.reason);
 
 /**
  * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
  * One that runs or waits for an answer keeps a row of its own. What else is worth a look moves the row it is under,
  * unless the session above went on after it: that one has had its report. An open pull request always moves it.
  */
-function families(items, isAway, hasOpen) {
+function families(items, isAway) {
   const byId = new Map(items.map((item) => [item.id, item]));
   const topOf = (item) => {
     const above = new Set([item.id]);
@@ -206,9 +211,8 @@ function families(items, isAway, hasOpen) {
   return rows.map((item) => {
     const own = kids.get(item.id);
     if (!own) return item;
-    const row = { ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)) };
-    const isLoud = own.some((kid) => !isAway(kid) && (hasOpen(kid) || (kid.state === "check" && kid.lastAt > item.lastAt && kid.reason !== "unread" && !isAside(kid))));
-    return isLoud && (item.state === "done" || isAside(item)) ? { ...row, state: "check", reason: "child", ask: undefined } : row;
+    const isLoud = own.some((kid) => !isAway(kid) && (kid.facts.pull || (kid.lastAt > item.lastAt && (kid.facts.stuck || kid.facts.left))));
+    return judge({ ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)), facts: { ...item.facts, child: isLoud && { reason: "child" } } });
   });
 }
 
@@ -217,7 +221,7 @@ function found() {
   const words = $("find").value.trim().toLowerCase();
   const matches = (item) => (!tool || item.tool === tool)
     && (!words || `${item.title} ${item.folder} ${(item.repos ?? []).join(" ")} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words));
-  return families((data?.items ?? []).map(settle), isAway, hasOpen).filter((item) => [item, ...(item.kids ?? [])].some(matches));
+  return families((data?.items ?? []).map(settle), isAway).filter((item) => [item, ...(item.kids ?? [])].some(matches));
 }
 
 /** The open pull requests of the person that no task in the list shows. */
@@ -299,7 +303,7 @@ const list = (items) => el("ul", {}, ...items.map(row));
 function draw() {
   const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
   // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
-  const past = here.filter((item) => isAside(item) && !hasOpen(item) && Date.now() - item.lastAt > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
+  const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - item.lastAt > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
   const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);
   const groups = { needs: of("needs"), running: of("running"), check: of("check"), done: of("done") };
   $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}`, onclick: () => unfold(id, true) }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
@@ -375,7 +379,7 @@ async function load() {
   busy = true;
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days)]));
-    if (next.version !== 1 || !Array.isArray(next.items)) throw new Error("수집기 버전이 이 화면과 맞지 않습니다.");
+    if (next.version !== 2 || !Array.isArray(next.items)) throw new Error("수집기 버전이 이 화면과 맞지 않습니다.");
     data = next; failure = ""; gate = "";
   } catch (error) {
     if (String(error.message).startsWith("EPERM")) { busy = false; return gateway(); }
