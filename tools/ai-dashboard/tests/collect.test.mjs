@@ -577,8 +577,10 @@ test("Claude sessions that are not open come from the desktop app's list", async
     add(id, { title: "자동 제목", remoteControlSpawn: {}, prs: [{ url: url(1), own: true }], postTurnSummary: { summarizes_uuid: `${id}-r`, status_category: "blocked" } });
     jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", `<message trigger="true">${text}</message>`, 9), say("assistant", "끝났습니다.", 5, { uuid: `${id}-r` })]);
   }
-  add("alone", { title: "다른 자동 제목", remoteControlSpawn: {} });
-  jsonl(path.join(dir, ".claude", "projects", "p", "alone.jsonl"), [say("user", '<message trigger="true">하나뿐인 일</message>', 9), say("assistant", "끝났습니다.", 5)]);
+  for (const [id, title] of [["alone", "Local session (from a project)"], ["named", "따로 붙인 제목"]]) {
+    add(id, { title, remoteControlSpawn: {} });
+    jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", '<message trigger="true">하나뿐인 일</message>', 9), say("assistant", "끝났습니다.", 5)]);
+  }
   // What it waits for was started 300 KB before the end of its transcript.
   add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인" } });
   jsonl(path.join(dir, ".claude", "projects", "p", "open.jsonl"), [{ type: "user", timestamp: new Date(NOW).toISOString(), toolUseResult: { backgroundTaskId: "b1" }, message: { content: [] } },
@@ -588,7 +590,7 @@ test("Claude sessions that are not open come from the desktop app's list", async
   assert.deepEqual(["child", "grandchild", "loop", "closed"].map((id) => one(id).parent), ["claude:closed", "claude:child", undefined, undefined], "past one that is archived");
   assert.deepEqual(["job1", "job2"].map((id) => [one(id).title, one(id).spawned, one(id).repos, one(id).state]),
     [["링크를 고쳐줘", true, ["shop"], "done"], ["PR을 보여줘", true, ["shop"], "done"]], "the project chat has its result");
-  assert.equal(one("alone").title, "하나뿐인 일", "also when no other session has its title");
+  assert.deepEqual([one("alone").title, one("named").title], ["하나뿐인 일", "따로 붙인 제목"]);
   assert.deepEqual([one("open").state, one("open").reason], ["running", "background"]);
   add("open", {});
   const without = await run({ LOCALAPPDATA: dir });

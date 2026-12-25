@@ -505,6 +505,10 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
   const files = new Map(list(projects).flatMap((folder) =>
     list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
   const bySession = new Map([...sessions].map(([id, session]) => [session.sessionId, id]));
+  // The app gives the sessions of project chats this title, in place of which what each was started for says more. A few
+  // have one of their own. Should the app change its wording, the title that several have is still found.
+  const given = Map.groupBy([...sessions.values()].filter((session) => session.remoteControlSpawn), (session) => session.title);
+  const isGiven = (title) => !title || title === "Local session (from a project)" || given.get(title)?.length > 1;
   const items = [];
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
@@ -521,12 +525,11 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
     const repos = claudeRepos(session, cwd, repoIn);
-    // The app gives all sessions of project chats one title. What each was started for says more.
-    const request = session?.remoteControlSpawn && file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
+    const own = !session?.remoteControlSpawn ? "" : !isGiven(session.title) ? session.title : file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
     items.push({
       id: `claude:${id}`,
       tool: "claude",
-      title: request || oneLine(entry?.name || session?.title || folderName(cwd) || id),
+      title: oneLine(own || entry?.name || session?.title || folderName(cwd) || id),
       folder: folderName(cwd),
       ...(repos.length ? { repos } : {}),
       ...(session?.remoteControlSpawn ? { spawned: true } : {}),
