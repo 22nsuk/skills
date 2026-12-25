@@ -67,8 +67,8 @@ export function findAsk(text) {
   return null;
 }
 
-/** Whether a question is only about archiving or cleaning up. */
-export const isTidy = (ask) => TIDY.some((form) => form.test(ask.trim()));
+/** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
+export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim()));
 
 // "needs" is work that stands still until the person answers. "check" is worth a look, but waits for nothing.
 const asked = (ask) => (isTidy(ask) ? { state: "check", reason: "tidy", ask } : { state: "needs", ask });

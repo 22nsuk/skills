@@ -106,6 +106,7 @@ test("claudeState trusts the desktop app's summary only while it is about the la
   assert.deepEqual(state(blocked), { state: "needs", ask: "병합 승인" });
   assert.equal(state({ ...blocked, needs_action: "어느 워크트리에서 작업할까요?" }).state, "needs");
   assert.equal(state({ ...blocked, needs_action: "끝난 워크트리를 정리할까요?" }).reason, "tidy");
+  for (const needs_action of [undefined, null, " "]) assert.deepEqual(state({ ...blocked, needs_action }), { state: "needs", ask: null });
   assert.deepEqual(state({ ...blocked, asks_user: undefined }), { state: "check", reason: "blocked", ask: "병합 승인" });
   assert.equal(state({ ...blocked, summarizes_uuid: "r1" }).state, "done");
   assert.equal(state(blocked, tail, { status: "busy" }).state, "running");
@@ -493,12 +494,13 @@ test("Claude sessions that are not open come from the desktop app's list", async
   };
   add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인", asks_user: true } });
   add("closed", {}, "진행할까요?");
+  add("wordless", { postTurnSummary: { summarizes_uuid: "wordless-r", status_category: "blocked", asks_user: true } });
   add("filed", { isArchived: true });
   add("old", { lastActivityAt: NOW - 30 * 24 * 60 * 60_000 });
   fs.writeFileSync(path.join(base, "local_cut.json"), '{"cliSessionId":');
   const run = (env) => take({ homedir: dir, env, listAgents: async () => [{ sessionId: "open", name: "열림", status: "idle", startedAt: NOW }] });
   const result = await run({ LOCALAPPDATA: local });
-  assert.deepEqual(states(result, "claude"), { open: "needs", closed: "needs" });
+  assert.deepEqual(states(result, "claude"), { open: "needs", closed: "needs", wordless: "needs" });
   const closed = result.items.find((item) => item.id === "claude:closed");
   assert.deepEqual([closed.title, closed.folder, closed.url, closed.app],
     ["제목 closed", "Skills", "https://claude.ai/code/session_01New", "claude://claude.ai/epitaxy/local_closed"]);
