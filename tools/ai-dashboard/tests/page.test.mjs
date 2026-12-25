@@ -67,4 +67,8 @@ test("a pull request that only likely belongs to a task may add it to the list b
   assert.equal(settle("needs", ended, { ...ended, likely }).state, "needs");
   assert.equal(settle("needs", ended, { state: null, unread: true, unsure: true }).state, "needs", "it may be open");
   assert.equal(settle("done", ended, { ...open, unsure: true }).state, "done");
+  const closed = { state: "closed", endedAt: 2 }, unread = true;
+  assert.equal(settle("needs", ended, closed).reason, "settled");
+  assert.equal(settle("needs", ended, { ...closed, unread }).state, "needs", "it may have been opened again");
+  assert.equal(settle("needs", closed, { ...ended, unread }).reason, "settled", "a merge is final");
 });

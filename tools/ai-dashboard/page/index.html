@@ -154,8 +154,10 @@ function settle(item) {
   if (item.state === "done" && open.length) return { ...item, state: "check", reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
   // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
   // One that only likely belongs to the task may draw attention to it, but does not take a question off the list. One
-  // that is not shown because it is not known to belong to the task may still be open.
-  if (item.state === "needs" && !item.reason && all.length && all.every((pull) => pull.endedAt && !pull.likely) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
+  // that is not shown because it is not known to belong to the task may still be open, and a closed one that could not
+  // be read may have been opened again.
+  const isOver = (pull) => pull.endedAt && !pull.likely && (!pull.unread || pull.state === "merged");
+  if (item.state === "needs" && !item.reason && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
     return { ...item, state: "check", reason: "settled" };
   }
   return item;
