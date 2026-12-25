@@ -154,9 +154,9 @@ function settle(item) {
   if (item.state === "done" && open.length) return { ...item, state: "check", reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
   // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
   // One that only likely belongs to the task may draw attention to it, but does not take a question off the list. One
-  // that is not shown because it is not known to belong to the task may still be open, and a closed one that could not
-  // be read may have been opened again.
-  const isOver = (pull) => pull.endedAt && !pull.likely && (!pull.unread || pull.state === "merged");
+  // that is not shown because it is not known to belong to the task may still be open, a closed one that could not be
+  // read may have been opened again, and a list that could not be read may lack a new one.
+  const isOver = (pull) => pull.endedAt && !pull.likely && !pull.unlisted && (!pull.unread || pull.state === "merged");
   if (item.state === "needs" && !item.reason && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
     return { ...item, state: "check", reason: "settled" };
   }
@@ -290,8 +290,8 @@ async function load() {
   if (!failure) loadPulls();
 }
 
-/** The pull requests of tasks, from `Object.entries`, when none of them could be read again. */
-const asUnread = (entries) => Object.fromEntries(entries.map(([id, all]) => [id, all.map((pull) => ({ ...pull, unread: true }))]));
+/** The pull requests of tasks, from `Object.entries`, when the lists themselves could not be read again. */
+const asUnread = (entries) => Object.fromEntries(entries.map(([id, all]) => [id, all.map((pull) => ({ ...pull, unread: true, unlisted: true }))]));
 
 /** The pull requests of each task as just read. One that GitHub did not answer for keeps what it said before. */
 function mergePulls(next, before) {
@@ -305,7 +305,7 @@ function mergePulls(next, before) {
       if (!pull.unread) return { ...pull, unsure: undefined, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) };
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
-      return old?.state && !ended ? { ...pull, unsure: undefined, ...old, unread: true } : pull;
+      return old?.state && !ended ? { ...pull, ...old, unread: true, unsure: undefined, unlisted: undefined } : pull;
     });
   }
   return merged;

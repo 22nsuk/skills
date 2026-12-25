@@ -21,6 +21,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   assert.deepEqual(states([pull(11, "open"), unread(51)], [pull(11, "draft"), pull(51, "open")]), [[11, "open", false], [51, "open", true]], "one of them failed");
   assert.deepEqual(merge([known], [unread(11, "draft")]), [known], "answered again");
   assert.deepEqual(states([unread(10, null, { unsure: true }), unread(13, null, { unsure: true })], [pull(10, "merged")]), [[10, "merged", true]], "one that only GitHub could confirm");
+  assert.deepEqual(merge([unread(11)], [{ ...known, unlisted: true }]), [{ ...known, unread: true }], "the list was read again");
   const doubt = [unread(13, null, { unsure: true })];
   assert.deepEqual(merge(doubt, merge(doubt, [])), doubt, "it is kept, but as one that is not known, however often it is read");
   assert.deepEqual(states([pull(10, "merged", { unsure: true }), pull(13, "open", { unsure: true })], [pull(10, "open")]), [[10, "merged", false]], "another one was not answered for");
@@ -29,7 +30,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   assert.deepEqual(states([unread(11, "open")], [pull(11, "merged")]), [[11, "merged", true]], "the app's record is older");
   assert.deepEqual(states([unread(11, "open")], [unread(11)]), [[11, "open", true]]);
   assert.deepEqual(states([], [known]), [], "the app no longer has it");
-  assert.deepEqual(mergePulls({ sources: [{ id: "codex", ok: false }], items: [] }, { "codex:a": [known], "claude:b": [known] }), { "codex:a": [{ ...known, unread: true }] }, "the app could not be read");
+  assert.deepEqual(mergePulls({ sources: [{ id: "codex", ok: false }], items: [] }, { "codex:a": [known], "claude:b": [known] }), { "codex:a": [{ ...known, unread: true, unlisted: true }] }, "the app could not be read");
 });
 
 test("what GitHub did not say of a pull request keeps its last value and is marked", () => {
@@ -71,6 +72,7 @@ test("a pull request that only likely belongs to a task may add it to the list b
   assert.equal(settle("needs", ended, closed).reason, "settled");
   assert.equal(settle("needs", ended, { ...closed, unread }).state, "needs", "it may have been opened again");
   assert.equal(settle("needs", closed, { ...ended, unread }).reason, "settled", "a merge is final");
+  assert.equal(settle("needs", { ...ended, unread, unlisted: true }).state, "needs", "there may be a new one");
 });
 
 test("when the collector fails, all pull requests are marked as not read again", async () => {
@@ -80,7 +82,7 @@ test("when the collector fails, all pull requests are marked as not read again",
     ${page.match(/^function mergePulls\([\s\S]*?^}/m)[0]} ${page.match(/^async function loadPulls\([\s\S]*?^}/m)[0]} return loadPulls().then(() => [pulls, pullsNote]);`;
   const load = (run) => new Function(...names, body)({ "codex:a": [known] }, run, async () => "", { days: 7 }, null, () => {}, {}, 1);
   const [pulls, note] = await load(async () => { throw new Error("timeout"); });
-  assert.deepEqual(pulls, { "codex:a": [{ ...known, unread: true }] });
+  assert.deepEqual(pulls, { "codex:a": [{ ...known, unread: true, unlisted: true }] });
   assert.match(note, /timeout/);
   const [read] = await load(async () => JSON.stringify({ sources: [{ id: "codex", ok: true }], items: [{ id: "codex:a", prs: [known] }] }));
   assert.deepEqual(JSON.parse(JSON.stringify(read)), { "codex:a": [known] });
