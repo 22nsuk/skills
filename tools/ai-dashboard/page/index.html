@@ -290,10 +290,13 @@ async function load() {
   if (!failure) loadPulls();
 }
 
+/** The pull requests of tasks, from `Object.entries`, when none of them could be read again. */
+const asUnread = (entries) => Object.fromEntries(entries.map(([id, all]) => [id, all.map((pull) => ({ ...pull, unread: true }))]));
+
 /** The pull requests of each task as just read. One that GitHub did not answer for keeps what it said before. */
 function mergePulls(next, before) {
   const failed = new Set(next.sources.filter((source) => !source.ok).map((source) => source.id));
-  const merged = Object.fromEntries(Object.entries(before).filter(([id]) => failed.has(id.split(":")[0])));
+  const merged = asUnread(Object.entries(before).filter(([id]) => failed.has(id.split(":")[0])));
   for (const item of next.items) {
     const known = new Map((before[item.id] ?? []).filter((pull) => !pull.unsure).map((pull) => [pull.url.toLowerCase(), pull]));
     merged[item.id] = (item.prs ?? []).map((pull) => {
@@ -320,6 +323,7 @@ async function loadPulls() {
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {
+    pulls = asUnread(Object.entries(pulls));
     pullsNote = `연계된 PR을 읽지 못했습니다. (${String(error.message).slice(0, 200)})`;
   }
   pullsBusy = false;
