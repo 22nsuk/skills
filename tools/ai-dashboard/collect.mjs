@@ -8,7 +8,7 @@
 // seconds, so the page does it less often.
 //
 // The output is ASCII (other characters as \uXXXX), so a reader that splits it into chunks cannot
-// break a character. Needs Node 22.13 or newer for node:sqlite.
+// break a character. Needs Node 22.15 or newer, whose node:sqlite takes file: addresses.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -103,9 +103,56 @@ const time = (value) => {
 
 const folderName = (cwd) => (cwd ? String(cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
 
-async function openDb(file) {
+/**
+ * Gives `read` an app's database and leaves no file behind. A plain read-only connection is not enough for that: on a
+ * database in WAL mode that no app has open it creates the -wal and -shm files, and nobody removes them.
+ *
+ * - Open in the app (both files are there): read through them, which has the newest records.
+ * - Closed: everything is in the main file, so read that alone (`immutable`).
+ * - Not closed properly (a -wal with records but no -shm): read a copy, which SQLite can recover without touching ours.
+ *
+ * The app may open or close it meanwhile. If the files changed under one of the last two, that reading is thrown away.
+ */
+export async function readDb(file, read) {
   const { DatabaseSync } = await import("node:sqlite");
-  return new DatabaseSync(file, { readOnly: true, timeout: 1000 });
+  const stat = (name) => fs.statSync(name, { throwIfNoEntry: false });
+  const look = () => {
+    const [main, wal, shm, journal] = ["", "-wal", "-shm", "-journal"].map((end) => stat(file + end));
+    return { inUse: Boolean((wal && shm) || journal), left: wal?.size > 0,
+      mark: [main?.size, main?.mtimeMs, wal?.size, wal?.mtimeMs, Boolean(shm), Boolean(journal)].join() };
+  };
+  const use = (target) => {
+    const db = new DatabaseSync(target, { readOnly: true, timeout: 1000 });
+    try {
+      return read(db);
+    } finally {
+      db.close();
+    }
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { inUse, left, mark } = look();
+    if (inUse) return use(file);
+    let copy, result, failure;
+    try {
+      if (left) {
+        copy = fs.mkdtempSync(path.join(os.tmpdir(), "ai-dashboard-db-"));
+        for (const end of ["", "-wal"]) fs.copyFileSync(file + end, path.join(copy, `db${end}`));
+        result = use(path.join(copy, "db"));
+      } else {
+        const address = pathToFileURL(file);
+        address.searchParams.set("immutable", "1");
+        result = use(address);
+      }
+    } catch (error) {
+      failure = error;
+    } finally {
+      if (copy) fs.rmSync(copy, { recursive: true, force: true });
+    }
+    if (look().mark !== mark) continue;
+    if (failure) throw failure;
+    return result;
+  }
+  throw new Error("the app was opening or closing its database");
 }
 
 // ---- pull requests ----------------------------------------------------------------------------
@@ -123,7 +170,7 @@ export function pullsIn(...texts) {
 
 function gh(input) {
   return new Promise((resolve, reject) => {
-    const child = execFile("gh", ["api", "graphql", "--input", "-"],
+    const child = execFile("gh", ["api", "graphql", "--hostname", "github.com", "--input", "-"],
       { timeout: 25_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
       (error, stdout, stderr) => {
         // One pull request that cannot be read makes gh fail, but the others are in the output.
@@ -288,6 +335,23 @@ function desktopSessions(root, since) {
 const claudePulls = (session) => (session?.prs ?? []).filter((one) => one.own).flatMap((one) =>
   pullsIn(one.url).map((pull) => ({ ...pull, state: one.state?.toLowerCase() ?? null }))).reverse();
 
+/** The link id a session last had, from the whole transcript. */
+function claudeBridge(file) {
+  const bytes = fs.readFileSync(file);
+  for (let at = bytes.length; at > 0;) {
+    at = bytes.lastIndexOf('"bridge-session"', at - 1);
+    if (at < 0) break;
+    const end = bytes.indexOf(10, at);
+    try {
+      const record = JSON.parse(bytes.toString("utf8", bytes.lastIndexOf(10, at) + 1, end < 0 ? bytes.length : end));
+      if (record.type === "bridge-session" && record.bridgeSessionId) return record.bridgeSessionId;
+    } catch {
+      // Being written.
+    }
+  }
+  return null;
+}
+
 export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents }) {
   const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
   const sessions = desktop ? desktopSessions(desktop, since) : new Map();
@@ -303,6 +367,8 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
     if (file && !tail.reply) tail = claudeTail(readTail(file));
+    // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
+    if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
     items.push({
       id: `claude:${id}`,
@@ -372,28 +438,31 @@ function codexTail(file, now) {
 export async function collectCodex({ home, now, since, prs }) {
   const file = path.join(home, "state_5.sqlite");
   if (!fs.existsSync(file)) throw new Error("state_5.sqlite not found");
-  const db = await openDb(file);
-  let rows;
   const pulls = new Map();
-  try {
-    rows = db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at
+  const rows = await readDb(file, (db) => {
+    const found = db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at
       FROM threads WHERE archived = 0 AND updated_at >= ? ORDER BY updated_at DESC`).all(Math.floor(since / 1000));
     if (prs) {
       // Its payload may be a pull request, or a finished worktree with the ones opened from it.
       const attached = db.prepare(`SELECT payload FROM thread_attachments
         WHERE thread_id = ? AND attachment_type IN ('pull_request', 'archived_worktree') ORDER BY created_at DESC, id`);
-      for (const row of rows) pulls.set(row.id, pullsIn(...attached.all(row.id).map((one) => one.payload)));
+      for (const row of found) pulls.set(row.id, pullsIn(...attached.all(row.id).map((one) => one.payload)));
     }
-  } finally {
-    db.close();
-  }
+    return found;
+  });
   const mine = rows.filter((row) => row.thread_source === "user"
     || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source)));
+  const parents = new Map(rows.map((row) => [row.id, codexParent(row.source)]));
   const children = new Map();
   for (const row of rows) {
-    const parent = codexParent(row.source);
-    if (!parent || row.updated_at * 1000 < now - 60 * MINUTE) continue;
-    if (codexTail(row.rollout_path, now).state === "running") children.set(parent, (children.get(parent) ?? 0) + 1);
+    if (!parents.get(row.id) || row.updated_at * 1000 < now - 60 * MINUTE) continue;
+    if (codexTail(row.rollout_path, now).state !== "running") continue;
+    // An agent may have been started by another agent: it counts for every task above it.
+    const above = new Set([row.id]);
+    for (let id = parents.get(row.id); id && !above.has(id); id = parents.get(id)) {
+      above.add(id);
+      children.set(id, (children.get(id) ?? 0) + 1);
+    }
   }
   const items = mine.map((row) => {
     let state = codexTail(row.rollout_path, now);
@@ -438,7 +507,19 @@ function mixdogReply(db, home, session) {
   return null;
 }
 
-/** The pull requests a Mixdog session opened: the addresses in what its `gh pr create` commands printed. */
+/**
+ * The addresses `gh pr create` printed for what it created. Each stands alone on a line, but so does the one of a pull
+ * request that was there already, below a line that says so. The exit code cannot tell them apart: it is that of the
+ * whole command line, which often goes on after `gh`.
+ */
+function createdIn(text) {
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const alone = lines.filter((line) => /^https:\/\/\S+$/.test(line));
+  const existing = new Set(lines.filter((line, i) => /already exists:$/.test(lines[i - 1])));
+  return alone.filter((line) => !existing.has(line)).join("\n");
+}
+
+/** The pull requests a Mixdog session opened, from what its `gh pr create` commands printed. */
 export function mixdogPulls(lines) {
   const calls = new Set();
   const tasks = new Set(); // A long command goes on in the background, and a later `task` call has its output.
@@ -458,7 +539,7 @@ export function mixdogPulls(lines) {
     const text = textOf(item.content);
     const task = /^task_id:\s*(\S+)/m.exec(text)?.[1];
     if (task) tasks.add(task);
-    printed.push(text);
+    printed.push(createdIn(text));
   }
   return pullsIn(...printed).reverse();
 }
@@ -472,26 +553,25 @@ function mixdogLog(home, session) {
 export async function collectMixdog({ home, now, since, prs }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
-  const db = await openDb(file);
-  let rows, waiting, version;
   const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && row.row_count > 0;
-  try {
-    version = db.prepare("PRAGMA user_version").get().user_version;
-    rows = db.prepare(`SELECT s.id, s.parent_session_id AS parent, s.source_type, s.visibility, s.cwd, s.title, s.user_name,
+  const { rows, waiting, version } = await readDb(file, (db) => {
+    const found = db.prepare(`SELECT s.id, s.parent_session_id AS parent, s.source_type, s.visibility, s.cwd, s.title, s.user_name,
         s.updated_at, s.activity, s.archived, s.summary, s.row_count,
         (SELECT t.phase FROM turns t WHERE t.session = s.id ORDER BY t.started_ordinal DESC LIMIT 1) AS phase
       FROM sessions s WHERE s.deleted = 0 AND s.closed = 0 AND s.updated_at >= ? ORDER BY s.updated_at DESC`).all(since);
-    waiting = new Set(db.prepare("SELECT DISTINCT session FROM approvals").all().map((row) => row.session));
-    for (const row of rows.filter((one) => isMine(one) && one.phase === "completed")) {
+    for (const row of found.filter((one) => isMine(one) && one.phase === "completed")) {
       try {
         row.reply = mixdogReply(db, home, row.id);
       } catch {
         // Fall back on the preview below.
       }
     }
-  } finally {
-    db.close();
-  }
+    return {
+      rows: found,
+      waiting: new Set(db.prepare("SELECT DISTINCT session FROM approvals").all().map((row) => row.session)),
+      version: db.prepare("PRAGMA user_version").get().user_version,
+    };
+  });
   for (const row of rows) {
     try {
       row.summary = JSON.parse(row.summary);

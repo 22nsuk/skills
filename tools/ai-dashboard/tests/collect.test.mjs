@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, pullsIn, readPulls, readTail, snapshot, toAscii,
+  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, pullsIn, readDb, readPulls, readTail, snapshot, toAscii,
 } from "../collect.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -183,6 +183,14 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
     line({ role: "user", content: `gh pr create ${url(6)}` }), "0001 {\"pr create",
   ];
   assert.deepEqual(mixdogPulls(lines).map((pull) => pull.number), [2, 1]);
+
+  const printed = (text) => mixdogPulls([call("a", "shell", { command: "gh pr create" }), result("a", text)]).map((pull) => pull.number);
+  const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
+  assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
+  assert.deepEqual(printed(`[exit code: 0]\r\n${exists.replace("\n", "\r\n")}\r\n${url(5)}\r\n`), [], "and shown again by a later command");
+  assert.deepEqual(printed(`${exists}\n${url(6)}`), [6]);
+  assert.deepEqual(printed(`[exit code: 8]\n${url(6)}\nchecks pending  ${url(6)}/checks`), [6], "created, and a later command failed");
+  assert.deepEqual(printed(`see ${url(5)} for the template`), []);
 });
 
 test("readPulls fills in the states and keeps what it had for one GitHub does not return", async () => {
@@ -213,7 +221,8 @@ function codexHome(dir) {
   const home = path.join(dir, ".codex");
   fs.mkdirSync(home, { recursive: true });
   const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
-  db.exec(`CREATE TABLE threads (id TEXT, rollout_path TEXT, source TEXT, thread_source TEXT, cwd TEXT, title TEXT, name TEXT,
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE threads (id TEXT, rollout_path TEXT, source TEXT, thread_source TEXT, cwd TEXT, title TEXT, name TEXT,
     updated_at INTEGER, archived INTEGER);
     CREATE TABLE thread_attachments (id TEXT, thread_id TEXT, attachment_type TEXT, payload TEXT, created_at INTEGER)`);
   const attach = db.prepare("INSERT INTO thread_attachments VALUES (?,?,?,?,?)");
@@ -230,6 +239,9 @@ function codexHome(dir) {
   add("run", "vscode", "user", [event("task_started", 2)]);
   add("parent", "vscode", "user", [event("task_complete", 4)]);
   add("child", spawned("parent"), "subagent", [event("task_started", 1)]);
+  add("top", "vscode", "user", [event("task_complete", 4)]);
+  add("middle", spawned("top"), "subagent", [event("task_complete", 3)]);
+  add("deep", spawned("middle"), "subagent", [event("task_started", 1)]);
   add("follow", "vscode", "mcp_app_follow_up", [event("task_complete", 4)]);
   add("gone", "vscode", "user", [], { minutes: 60 * 48 });
   fs.rmSync(path.join(home, "rollout-gone.jsonl"));
@@ -243,7 +255,7 @@ function mixdogHome(dir, version) {
   const index = path.join(dir, ".mixdog", "data", "index");
   fs.mkdirSync(index, { recursive: true });
   const db = new DatabaseSync(path.join(index, "store.sqlite"));
-  db.exec(`PRAGMA user_version = ${version};
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA user_version = ${version};
     CREATE TABLE sessions (id TEXT, parent_session_id TEXT, source_type TEXT, visibility TEXT, cwd TEXT, title TEXT, user_name TEXT,
       updated_at REAL, activity REAL, archived INTEGER, closed INTEGER, deleted INTEGER, summary TEXT, row_count INTEGER);
     CREATE TABLE history (session TEXT, ordinal INTEGER, superseded_rev INTEGER, file_no INTEGER, frame_offset INTEGER, frame_len INTEGER);
@@ -301,8 +313,9 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
     [["claude", true, undefined], ["codex", true, undefined], ["mixdog", true, undefined]]);
   const claude = result.items.find((item) => item.tool === "claude");
   assert.deepEqual([claude.title, claude.folder, claude.reason, claude.url], ["정리", "skills", "tidy", "https://claude.ai/code/session_01Ab"]);
-  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", follow: "done", gone: "done" });
+  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", follow: "done", gone: "done" });
   assert.equal(result.items.find((item) => item.id === "codex:parent").children, 1);
+  assert.equal(result.items.find((item) => item.id === "codex:top").children, 1, "an agent started by an agent");
   assert.equal(result.items.find((item) => item.id === "codex:run").folder, "바둑");
   assert.deepEqual(states(result, "mixdog"), {
     lead: "running", stuck: "check", beating: "running", failed: "check", asks: "needs", approve: "needs",
@@ -368,6 +381,70 @@ test("an app that cannot be read is reported and the others stay", async () => {
   assert.equal(codex.ok, false);
   assert.match(mixdog.warning, /23/);
   assert.ok(mixdog.count > 0);
+});
+
+test("a session only the terminal knows keeps its web link however long it gets", async () => {
+  const dir = tempDir();
+  const link = { type: "bridge-session", bridgeSessionId: "session_01Ab" };
+  const filler = (bytes) => Array.from({ length: Math.ceil(bytes / 1000) }, () => ({ type: "progress", pad: "가".repeat(330) }));
+  const sizes = { short: 0, long: 400_000, huge: 3_000_000 };
+  for (const [id, bytes] of Object.entries(sizes)) {
+    jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [link, ...filler(bytes), say("assistant", '"bridge-session" 기록을 찾았습니다.')]);
+  }
+  const result = await take({ homedir: dir, listAgents: async () => Object.keys(sizes).map((id) => ({ sessionId: id, status: "idle" })) });
+  const claude = result.items.filter((item) => item.tool === "claude");
+  assert.equal(claude.length, 3);
+  for (const item of claude) assert.equal(item.url, "https://claude.ai/code/session_01Ab", item.id);
+});
+
+test("GitHub.com is asked even when gh is set to another host", { skip: process.platform === "win32" && "the stand-in for gh is a shell script" }, () => {
+  const dir = tempDir();
+  codexHome(dir);
+  fs.writeFileSync(path.join(dir, "gh"), `#!/bin/sh\necho "$@" > "${dir}/args"\ncat > /dev/null\necho '{"data":{}}'\n`, { mode: 0o755 });
+  const env = { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, CODEX_HOME: path.join(dir, ".codex"), GH_HOST: "ghe.example.com" };
+  const done = spawnSync(process.execPath, [fileURLToPath(new URL("../collect.mjs", import.meta.url)), "--prs", "--days", "3650"], { encoding: "utf8", env });
+  assert.equal(JSON.parse(done.stdout).prError, undefined);
+  assert.match(fs.readFileSync(path.join(dir, "args"), "utf8"), /--hostname github\.com/);
+});
+
+test("readDb has the newest records and leaves no file behind, whatever state the app left the database in", async () => {
+  const dir = path.join(tempDir(), "작업 #1 %20");
+  fs.mkdirSync(dir);
+  const file = path.join(dir, "a.sqlite");
+  const count = (db) => db.prepare("SELECT count(*) AS n FROM t").get().n;
+  // The -shm file is SQLite's shared lock table, which every reader of an open database marks.
+  const files = (at) => fs.readdirSync(at).sort().map((name) => [name, name.endsWith("-shm") ? "" : fs.readFileSync(path.join(at, name)).toString("base64")]);
+  const same = async (target, expected, state) => {
+    const before = files(path.dirname(target));
+    assert.equal(await readDb(target, count), expected, state);
+    assert.deepEqual(files(path.dirname(target)), before, state);
+  };
+  const app = new DatabaseSync(file);
+  app.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+  app.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (2)");
+  await same(file, 2, "open, with a record only in the -wal file");
+  const crashed = path.join(tempDir(), "a.sqlite");
+  for (const end of ["", "-wal"]) fs.copyFileSync(file + end, crashed + end);
+  await same(crashed, 2, "not closed properly");
+  app.close();
+  assert.deepEqual(fs.readdirSync(dir), ["a.sqlite"]);
+  await same(file, 2, "closed");
+  fs.writeFileSync(`${file}-wal`, "");
+  await same(file, 2, "closed, with an empty -wal file left");
+  fs.rmSync(`${file}-wal`);
+
+  let reads = 0;
+  const late = await readDb(file, (db) => {
+    const seen = count(db);
+    if (++reads === 1) {
+      const writer = new DatabaseSync(file);
+      writer.exec("INSERT INTO t VALUES (3)");
+      writer.close();
+    }
+    return seen;
+  });
+  assert.deepEqual([late, reads], [3, 2], "the app wrote while the file was read alone");
+  await assert.rejects(readDb(file, () => { throw new Error("no such table"); }), /no such table/);
 });
 
 test("reading leaves the apps' files as they were", async () => {
