@@ -208,7 +208,7 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
     ["gh pr list --search 'gh pr create'", undefined], ["gh pr list --search create; echo pr create", undefined], ["echo gh pr create", undefined],
     ["gh pr create --dry-run", undefined], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
   ]) assert.deepEqual(titles(command), expected, command);
-  for (const [args, repo] of [["-R Me/Shop", "me/shop"], ["-Rme/shop", "me/shop"], ["--repo=https://github.com/me/a.b.git", "me/a.b"], ["--repo github.com/me/shop -t b", "me/shop"], ["-R $repo", null], ["", null]]) {
+  for (const [args, repo] of [["-R Me/Shop", "me/shop"], ["-Rme/shop", "me/shop"], ["--repo=https://github.com/me/a.b.git", "me/a.b"], ["--repo github.com/me/shop -t b", "me/shop"], ["-R $repo", "?"], ["--repo=${repo}", "?"], ["-R $(cat a)", "?"], ["", null]]) {
     assert.equal(found(`gh pr create -t a ${args}`).creations[0].repo, repo, args);
   }
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
@@ -445,6 +445,7 @@ test("a pull request that a command line only looked up is not the session's", a
   assert.deepEqual(await run(`${create}; cat prs.txt`, `${url(11)}\n${url(12)}`, github), [11]);
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, down), ["12?", "11?"], "GitHub cannot say which one was created");
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, partly(11)), ["11?"]);
+  assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, partly(12)), ["12?", "11?"], "12 may be the one as well");
   const elsewhere = `${url(11, "beta")}\n${url(11)}`;
   assert.deepEqual(await run(`${create} --repo me/shop; gh pr view 11 -R me/beta`, elsewhere, github), [11], "the same title elsewhere");
   assert.deepEqual(await run(`${create}; gh pr view 11 -R me/beta`, elsewhere, github), []);
@@ -466,19 +467,24 @@ test("opened", () => {
   assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "Other" }), false);
   assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "" }), false);
   assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "Fix" }), false, "a part of the title");
-  assert.equal(opened({ made }), false, "GitHub did not say");
+  assert.equal(opened({ made }), false, "GitHub does not know it");
+  assert.equal(opened({ made, unread: true }), null, "GitHub has yet to say");
   assert.equal(opened({ made, createdAt: NOW - 3 * 60_000, createdAs }), false);
   assert.equal(opened({ made: [...made, { ...made[0], from: NOW - 200_000, to: NOW - 170_000 }], createdAt: NOW - 180_000, createdAs }), true, "any of its commands");
   assert.equal(opened({ made: [{ from: null, to: null, creations: [], single: true }] }), true, "a log without times");
 
   // The same title at the same time, in two repositories.
-  const pair = (repo) => {
+  const pair = (repo, ...unread) => {
     const run = [{ from: NOW, to: NOW + 1000, creations: [{ title: "a", repo }], single: false }];
-    const all = ["alpha", "beta"].map((name) => ({ owner: "Me", repo: name, made: run.map((one) => ({ ...one })), createdAt: NOW, createdAs: "a" }));
+    const all = ["alpha", "beta"].map((name) => ({ owner: "Me", repo: name, made: run.map((one) => ({ ...one })), ...(unread.includes(name) ? { unread: true } : { createdAt: NOW, createdAs: "a" }) }));
     return all.map((pull) => opened(pull, all));
   };
   assert.deepEqual(pair("me/alpha"), [true, false]);
   assert.deepEqual(pair(null), [false, false], "nothing says which");
+  assert.deepEqual(pair("?"), [false, false], "the repository was in a variable");
+  assert.deepEqual(pair(null, "alpha"), [null, null], "that one may be it as well");
+  assert.deepEqual(pair("me/beta", "alpha"), [false, true], "that one cannot be it");
+  assert.deepEqual(pair("me/alpha", "alpha"), [null, false]);
 });
 
 test("Claude sessions that are not open come from the desktop app's list", async () => {

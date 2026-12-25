@@ -292,8 +292,8 @@ function mergePulls(next, before) {
     const known = new Map((before[item.id] ?? []).map((pull) => [pull.url.toLowerCase(), pull]));
     merged[item.id] = (item.prs ?? []).flatMap((pull) => {
       const old = known.get(pull.url.toLowerCase());
-      if (!pull.unread) return [{ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) }];
       if (pull.unsure && !old) return []; // Whether the task opened it is not known.
+      if (!pull.unread) return [{ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) }];
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
       return [old?.state && !ended ? { ...pull, ...old, unread: true } : pull];

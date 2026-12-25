@@ -575,14 +575,18 @@ function option(args, short, long) {
   return args[at] === short || args[at] === long ? args[at + 1] ?? null : args[at].slice(args[at].startsWith("--") ? long.length + 1 : 2);
 }
 
-/** The title and the repository that a command gives the pull request it creates, each null if it gives none; undefined if it creates none. */
+/**
+ * The title and the repository that a command gives the pull request it creates, each null if it gives none; undefined
+ * if it creates none. A repository that only the shell knew, such as one in a variable, is "?".
+ */
 function creation(words) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
   if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
-  const repo = /^(?:https?:\/\/)?(?:[^/\s$]+\/)?([^/\s$]+\/[^/\s$]+?)(?:\.git)?\/?$/.exec(option(args, "-R", "--repo") ?? "")?.[1];
-  return { title: option(args, "-t", "--title"), repo: repo?.toLowerCase() ?? null };
+  const given = option(args, "-R", "--repo");
+  const repo = given === null ? null : /^(?:https?:\/\/)?(?:[^/\s$]+\/)?([^/\s$]+\/[^/\s$]+?)(?:\.git)?\/?$/.exec(given)?.[1].toLowerCase() ?? "?";
+  return { title: option(args, "-t", "--title"), repo };
 }
 
 /**
@@ -626,20 +630,29 @@ export function mixdogPulls(lines) {
 
 const plain = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
-/** Whether a pull request is what a command line created: made while it ran, under the title and in the repository given. */
-const fits = ({ title, repo }, { from, to }, pull) => Boolean(pull.createdAt && from && to && title)
-  && pull.createdAt >= from - MINUTE && pull.createdAt <= to + MINUTE && plain(title) === plain(pull.createdAs)
-  && (!repo || repo === `${pull.owner}/${pull.repo}`.toLowerCase());
+/**
+ * Whether a pull request is what a command line created: made while it ran, under the title and in the repository
+ * given. Null if that takes an answer that GitHub did not give.
+ */
+function fits({ title, repo }, { from, to }, pull) {
+  if (!title || !from || !to || (repo && repo !== `${pull.owner}/${pull.repo}`.toLowerCase())) return false;
+  if (pull.unread) return null;
+  return pull.createdAt >= from - MINUTE && pull.createdAt <= to + MINUTE && plain(title) === plain(pull.createdAs);
+}
 
 /**
- * Whether a session opened a pull request, given all it may have opened. What `gh pr create` alone printed is what it
- * created. A longer command line may have printed others, even ones another task created at that moment: there it has
- * to fit what the command created, and be the only one that does.
+ * Whether a session opened a pull request, given all it may have opened; null if GitHub has yet to say. What
+ * `gh pr create` alone printed is what it created. A longer command line may have printed others, even ones another
+ * task created at that moment: there it has to fit what the command created, and be the only one that does.
  */
 export function opened(pull, all = [pull]) {
-  if (!pull.made) return true; // The app says so itself.
-  return pull.made.some((run) => run.single || run.creations.some((one) => fits(one, run, pull)
-    && !all.some((other) => other !== pull && other.made?.some((its) => its.creations === run.creations && fits(one, its, other)))));
+  if (!pull.made || pull.made.some((run) => run.single)) return true; // Without `made` the app says so itself.
+  const answers = pull.made.flatMap((run) => run.creations.map((one) => {
+    const beside = all.filter((other) => other !== pull && other.made?.some((its) => its.creations === run.creations)).map((other) => fits(one, run, other));
+    const own = fits(one, run, pull);
+    return own === false || (own && beside.includes(true)) ? false : own && !beside.includes(null) ? true : null;
+  }));
+  return answers.includes(true) || (answers.includes(null) ? null : false);
 }
 
 function mixdogLog(home, session) {
@@ -751,9 +764,9 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   const pulls = items.flatMap((item) => item.prs ?? []);
   const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
   for (const item of items) {
-    // One that only GitHub can confirm stays in as `unsure`: the page may have seen it confirmed before.
-    if (item.prs) item.prs = item.prs.map((pull) => (opened(pull, item.prs) ? pull : { ...pull, unsure: true }))
-      .filter((pull) => !pull.unsure || pull.unread)
+    // One that GitHub's answer could still confirm stays in as `unsure`: the page may have seen it confirmed before.
+    if (item.prs) item.prs = item.prs.filter((pull) => opened(pull, item.prs) !== false)
+      .map((pull) => (opened(pull, item.prs) ? pull : { ...pull, unsure: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
