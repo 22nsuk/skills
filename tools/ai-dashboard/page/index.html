@@ -43,7 +43,7 @@ li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);fo
 .prs a,.prs p{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--face);font-size:13px;text-decoration:none;overflow-wrap:anywhere}
 .prs a:hover{border-color:var(--ink)}.prs span{color:var(--soft)}.prs .bad{border-color:var(--hot)}.prs .bad span{color:var(--hotink);font-weight:500}
 .prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
-details{margin-top:12px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
+details{margin-top:12px}section>details{margin:0}section>details>summary h2{margin:0}h2 b{font-weight:400;color:var(--soft);font-variant-numeric:tabular-nums}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
 .kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}
 .loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
@@ -63,21 +63,21 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
   <div class="bar" id="tools" role="group" aria-label="도구 고르기"><input id="find" type="search" placeholder="제목이나 저장소 찾기" aria-label="제목이나 저장소 찾기"></div>
   <div class="cols">
     <div>
-      <section id="needs"><h2>내 답 대기 <small>답하지 않으면 멈춰 있는 작업</small></h2><div></div></section>
-      <section id="check"><h2>확인 필요 <small>멈춘 것은 아니지만 한번 볼 작업</small></h2><div></div></section>
-      <section id="loose" class="loose" hidden><h2>다른 열린 PR <small>위 작업과 연결되지 않은 내 PR</small></h2><details><summary></summary><div></div></details></section>
+      <section id="needs"><details><summary><h2>내 답 대기 <b></b> <small>답하지 않으면 멈춰 있는 작업</small></h2></summary><div></div></details></section>
+      <section id="check"><details><summary><h2>확인 필요 <b></b> <small>멈춘 것은 아니지만 한번 볼 작업</small></h2></summary><div></div></details></section>
+      <section id="loose" class="loose" hidden><details><summary><h2>다른 열린 PR <b></b> <small>위 작업과 연결되지 않은 내 PR</small></h2></summary><div></div></details></section>
     </div>
     <div>
-      <section id="running"><h2>진행 중</h2><div></div></section>
-      <section id="done"><h2>최근 끝남</h2><div></div></section>
-      <section id="away" hidden><h2>치운 작업 <small>새 활동이 생기면 저절로 돌아옵니다</small></h2><details><summary></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
+      <section id="running"><details><summary><h2>진행 중 <b></b></h2></summary><div></div></details></section>
+      <section id="started" hidden><details><summary><h2>다른 대화가 시작한 세션 <b></b> <small>끝난 것만</small></h2></summary><div></div></details></section>
+      <section id="done"><details><summary><h2>최근 끝남 <b></b></h2></summary><div></div></details></section>
+      <section id="away" hidden><details><summary><h2>치운 작업 <b></b> <small>새 활동이 생기면 저절로 돌아옵니다</small></h2></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
     </div>
   </div>
-  <section>
-    <h2>바로 가기</h2>
+  <section id="go"><details><summary><h2>바로 가기</h2></summary>
     <p class="hint" style="margin-bottom:10px">듀엣, 닷, 클로드 프로젝트의 작업 상태는 읽을 수 없습니다. 자주 여는 프로젝트는 설정에서 주소를 추가하면 앱에서 열립니다.</p>
     <div class="links" id="links"></div>
-  </section>
+  </details></section>
 </main>
 <footer>
   <details id="settings"><summary>설정</summary>
@@ -112,9 +112,16 @@ const kept = (() => { try { return JSON.parse(localStorage.getItem("ai-dashboard
 const save = () => { try { localStorage.setItem("ai-dashboard", JSON.stringify(kept)); } catch {} };
 kept.hidden ??= {}; kept.links ??= []; kept.days ??= 7; kept.path ??= "~/.ai-dashboard/collect.mjs";
 
-let desktop = null, data = null, sample = false, failure = "", busy = false, gate = "", tool = "", showAll = false;
+let desktop = null, data = null, sample = false, failure = "", busy = false, gate = "", tool = "";
 let mine = [], mineNote = "", pulls = {}, pullsAt = 0, pullsBusy = false, pullsNote = "";
-const unfolded = new Set();
+const unfolded = new Set(), whole = new Set();
+// Whether each section is open. What the person chose is kept, except during a search, which opens all of them.
+const SHUT = ["started", "away"];
+let searched = {};
+kept.open ??= {};
+const isSearch = () => Boolean($("find").value.trim());
+const isUnfolded = (id) => (isSearch() ? searched[id] ?? true : kept.open[id] ?? !SHUT.includes(id));
+const unfold = (id, open) => { if (isSearch()) searched[id] = open; else { kept.open[id] = open; save(); } draw(); };
 
 const example = () => {
   const now = Date.now(), one = (id, tool, state, title, folder, ago, more) => ({ id, tool, state, title, folder, lastAt: now - ago, ...more });
@@ -139,6 +146,7 @@ const place = (at) => Math.min(100, Math.max(0, Math.log1p(Math.max(0, Date.now(
 
 const isOpen = (pull) => pull.state === "open" || pull.state === "draft";
 const pullsOf = (item) => { const all = (pulls[item.id] ?? item.prs ?? []).filter((pull) => !pull.unsure); return [...all.filter(isOpen), ...all.filter((pull) => !isOpen(pull))]; };
+const hasOpen = (item) => pullsOf(item).some(isOpen);
 const pullName = (pull) => `${pull.repo} #${pull.number}`;
 const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
   : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
@@ -175,9 +183,9 @@ const isAside = (item) => item.state === "check" && ["tidy", "offer", "command",
 /**
  * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
  * One that runs or waits for an answer keeps a row of its own. What else is worth a look moves the row it is under,
- * unless the session above went on after it: that one has had its report. An open pull request still counts.
+ * unless the session above went on after it: that one has had its report. An open pull request always moves it.
  */
-function families(items, isAway) {
+function families(items, isAway, hasOpen) {
   const byId = new Map(items.map((item) => [item.id, item]));
   const topOf = (item) => {
     const above = new Set([item.id]);
@@ -199,7 +207,7 @@ function families(items, isAway) {
     const own = kids.get(item.id);
     if (!own) return item;
     const row = { ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)) };
-    const isLoud = own.some((kid) => kid.state === "check" && (kid.lastAt > item.lastAt || ["pull", "likely"].includes(kid.reason)) && kid.reason !== "unread" && !isAside(kid) && !isAway(kid));
+    const isLoud = own.some((kid) => !isAway(kid) && (hasOpen(kid) || (kid.state === "check" && kid.lastAt > item.lastAt && kid.reason !== "unread" && !isAside(kid))));
     return isLoud && (item.state === "done" || isAside(item)) ? { ...row, state: "check", reason: "child", ask: undefined } : row;
   });
 }
@@ -209,19 +217,19 @@ function found() {
   const words = $("find").value.trim().toLowerCase();
   const matches = (item) => (!tool || item.tool === tool)
     && (!words || `${item.title} ${item.folder} ${(item.repos ?? []).join(" ")} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words));
-  return families((data?.items ?? []).map(settle), isAway).filter((item) => [item, ...(item.kids ?? [])].some(matches));
+  return families((data?.items ?? []).map(settle), isAway, hasOpen).filter((item) => [item, ...(item.kids ?? [])].some(matches));
 }
 
 /** The open pull requests of the person that no task in the list shows. */
 function looseOf(open, shown, { tool, words }) {
-  const known = new Set(shown.map((pull) => pull.url.toLowerCase()));
+  const known = new Set(shown.map((pull) => pull.url?.toLowerCase()));
   return tool ? [] : open.filter((pull) => !known.has(pull.url.toLowerCase()) && `${pull.title} ${pull.repo} #${pull.number}`.toLowerCase().includes(words));
 }
 
 /** Rows behind a line that says how many there are. It stays open when the list is drawn again, and a search opens it. */
 function fold(key, text, className, ...content) {
   const summary = el("summary", { textContent: text });
-  const box = el("details", { className, open: unfolded.has(key) || Boolean(className && $("find").value.trim()) }, summary, ...content);
+  const box = el("details", { className, open: unfolded.has(key) || Boolean(className && isSearch()) }, summary, ...content);
   summary.onclick = () => unfolded[box.open ? "delete" : "add"](key);
   return box;
 }
@@ -274,30 +282,41 @@ function row(item) {
   return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta, title: item.repos ? `폴더: ${item.folder}` : "" }), kidBox(item));
 }
 
+/** Puts the content of a section below its heading, which also says how much there is. */
+function fill(id, count, parts) {
+  $(id).querySelector("b").textContent = count;
+  $(id).querySelector("div").replaceChildren(...parts);
+}
+
+/** The rows of a section that may be long: the first eight and a button for the others. */
+function rowsOf(id, items) {
+  const shown = ["done", "started"].includes(id) && !whole.has(id) ? items.slice(0, 8) : items;
+  return [list(shown), ...(shown.length < items.length ? [el("button", { type: "button", textContent: `${items.length - shown.length}개 더 보기`, onclick: () => { whole.add(id); draw(); } })] : [])];
+}
+
 const list = (items) => el("ul", {}, ...items.map(row));
 
 function draw() {
   const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
   // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
-  const past = here.filter((item) => isAside(item) && Date.now() - item.lastAt > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
+  const past = here.filter((item) => isAside(item) && !hasOpen(item) && Date.now() - item.lastAt > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
   const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);
   const groups = { needs: of("needs"), running: of("running"), check: of("check"), done: of("done") };
-  $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}` }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
+  $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}`, onclick: () => unfold(id, true) }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
   $("scale").replaceChildren(...items.filter((item) => item.lastAt).map((item) => { const tick = el("i", { className: item.state, title: `${item.title} · ${age(item.lastAt)}` }); tick.style.left = `${place(item.lastAt)}%`; return tick; }),
     ...[["지금", 0], ["10분", 10 * MIN], ["1시간", HOUR], ["6시간", 6 * HOUR], ["1일", DAY], ["14일", 14 * DAY]].map(([name, ago]) => { const mark = el("span", { textContent: name }); mark.style.left = `${place(Date.now() - ago)}%`; return mark; }));
   $("scale").setAttribute("aria-label", `마지막 활동 시각 눈금. 답 대기 ${groups.needs.length}개, 진행 중 ${groups.running.length}개`);
   for (const [id, found] of Object.entries(groups)) {
-    const shown = id === "done" && !showAll ? found.slice(0, 8) : found;
-    const parts = [found.length ? list(shown) : el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
-    if (shown.length < found.length) parts.push(el("button", { type: "button", textContent: `${found.length - shown.length}개 더 보기`, onclick: () => { showAll = true; draw(); } }));
+    const parts = found.length ? rowsOf(id, found) : [el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
     if (id === "check" && past.length) parts.push(fold("past", `하루 넘게 지난 질문 ${past.length}개`, "fold", list(past)));
-    if (id === "done" && started.length) parts.push(fold("started", `다른 대화가 시작한 세션 ${started.length}개`, "fold", list(started)));
-    $(id).lastElementChild.replaceChildren(...parts);
+    fill(id, data ? found.length : "", parts);
   }
   drawLoose();
+  $("started").hidden = !started.length;
+  fill("started", started.length, rowsOf("started", started));
   $("away").hidden = !away.length;
-  $("away").querySelector("summary").textContent = `${away.length}개 보기`;
-  $("away").querySelector("div").replaceChildren(list(away));
+  fill("away", away.length, [list(away)]);
+  for (const box of document.querySelectorAll("section > details")) box.open = isUnfolded(box.parentElement.id);
   for (const button of $("tools").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === tool));
   drawNotes();
 }
@@ -309,10 +328,7 @@ function drawLoose() {
   const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
   const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
   $("loose").hidden = !loose.length && !mineNote;
-  const box = $("loose").querySelector("details");
-  box.open = !kept.looseShut || Boolean($("find").value.trim());
-  box.firstElementChild.textContent = `${loose.length}개 ${box.open ? "접기" : "보기"}`;
-  box.lastElementChild.replaceChildren(...[mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
+  fill("loose", loose.length, [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
 }
 
@@ -444,7 +460,7 @@ async function start(was = {}) {
   tool = was.tool ?? ""; $("find").value = was.find ?? ""; $("linkname").value = was.linkname ?? ""; $("linkurl").value = was.linkurl ?? "";
   $("settings").open = !!was.settings; $("days").value = String(kept.days); $("path").value = kept.path;
   $("find").before(...[["", "전체"], ...Object.entries(TOOLS)].map(([value, name]) => el("button", { type: "button", value, textContent: name, onclick: () => { tool = value; draw(); } })));
-  $("find").oninput = draw; $("reload").onclick = () => { pullsAt = 0; load(); };
+  $("find").oninput = () => { if (!isSearch()) searched = {}; draw(); }; $("reload").onclick = () => { pullsAt = 0; load(); };
   $("form").onsubmit = (event) => {
     event.preventDefault();
     const name = $("linkname").value.trim(), url = $("linkurl").value.trim();
@@ -454,7 +470,7 @@ async function start(was = {}) {
     $("linkname").value = $("linkurl").value = ""; $("path").value = kept.path; $("formnote").textContent = "저장했습니다.";
     save(); drawLinks(); pullsAt = 0; load();
   };
-  $("loose").querySelector("summary").onclick = (event) => { event.preventDefault(); kept.looseShut = !kept.looseShut; save(); draw(); };
+  for (const box of document.querySelectorAll("section > details")) box.firstElementChild.onclick = (event) => { event.preventDefault(); unfold(box.parentElement.id, !box.open); };
   $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();

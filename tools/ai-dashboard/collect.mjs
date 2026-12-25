@@ -33,7 +33,12 @@ export function oneLine(text, max = 90) {
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
 // "Tell me if anything goes wrong" asks for nothing now. "Decide whether to merge once it passes" does.
-const NOTICE = /((원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|려면(?!\s(말씀해|알려)))\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
+// "To undo it, tell me here" says only where or how to answer. "To deploy it, tell me the branch" needs the branch, and
+// after "to go on" the work waits for any answer.
+const NOTICE = new RegExp(`(${[
+  /(원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면\s(.*\s)?(말씀해|알려|확인해)/,
+  /(?<!(계속|진행|재개|시작)하|이어\s?가|마치|끝내)려면\s((.*\s)?확인해|(.*\s)?\S*라고\s(말씀해|알려)|((?!(?!언제든지\s)\S*[을를지]\s)\S+\s)*(\S+(에|에서|에게|께|(?<!경)로)|언제든지?|편하게|한마디)\s(말씀해|알려))/,
+].map((part) => part.source).join("|")})\\s?(주세요|주십시오)[.!]?$`);
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -501,7 +506,6 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
   const bySession = new Map([...sessions].map(([id, session]) => [session.sessionId, id]));
   const items = [];
-  const started = new Map(); // The files of sessions that a project chat started.
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
     const session = sessions.get(id);
@@ -511,17 +515,18 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
     // The start of what runs in the background may lie further back. It matters only while the session is open and idle.
     const summary = session?.postTurnSummary;
-    const mayWait = entry?.status === "idle" && !(tail.replyId && summary?.summarizes_uuid === tail.replyId && !summary.goes_on);
+    const mayWait = entry?.status === "idle" && !(tail.replyId && summary?.summarizes_uuid === tail.replyId && !summary.goes_on && summary.status_category !== "blocked");
     if (file && (!tail.reply || mayWait)) tail = claudeTail(readTail(file));
     // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
     const repos = claudeRepos(session, cwd, repoIn);
-    if (session?.remoteControlSpawn && file) started.set(`claude:${id}`, file);
+    // The app gives all sessions of project chats one title. What each was started for says more.
+    const request = session?.remoteControlSpawn && file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
     items.push({
       id: `claude:${id}`,
       tool: "claude",
-      title: oneLine(entry?.name || session?.title || folderName(cwd) || id),
+      title: request || oneLine(entry?.name || session?.title || folderName(cwd) || id),
       folder: folderName(cwd),
       ...(repos.length ? { repos } : {}),
       ...(session?.remoteControlSpawn ? { spawned: true } : {}),
@@ -543,10 +548,6 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
         break;
       }
     }
-  }
-  // The app gives all sessions of project chats one title. What each was started for tells them apart.
-  for (const same of Map.groupBy(items.filter((item) => started.has(item.id)), (item) => item.title).values()) {
-    if (same.length > 1) for (const item of same) item.title = requestIn(readHead(started.get(item.id), TAIL_BYTES / 8)) || item.title;
   }
   return { items, ...(desktop && !sessions.size ? { warning: "desktop app session list not found" } : {}) };
 }

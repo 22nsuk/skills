@@ -82,8 +82,9 @@ test("claudeTail finds the reply the person has not answered", () => {
 });
 
 test("findAsk leaves out advice for a case that may never come", () => {
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요."]) assert.equal(findAsk(text), null, text);
-  for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요."]) assert.equal(findAsk(text), text);
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "결과를 보려면 이 링크를 확인해 주세요."]) assert.equal(findAsk(text), null, text);
+  for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요.",
+    "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요."]) assert.equal(findAsk(text), text);
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -576,11 +577,20 @@ test("Claude sessions that are not open come from the desktop app's list", async
     add(id, { title: "자동 제목", remoteControlSpawn: {}, prs: [{ url: url(1), own: true }], postTurnSummary: { summarizes_uuid: `${id}-r`, status_category: "blocked" } });
     jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", `<message trigger="true">${text}</message>`, 9), say("assistant", "끝났습니다.", 5, { uuid: `${id}-r` })]);
   }
+  add("alone", { title: "다른 자동 제목", remoteControlSpawn: {} });
+  jsonl(path.join(dir, ".claude", "projects", "p", "alone.jsonl"), [say("user", '<message trigger="true">하나뿐인 일</message>', 9), say("assistant", "끝났습니다.", 5)]);
+  // What it waits for was started 300 KB before the end of its transcript.
+  add("open", { postTurnSummary: { summarizes_uuid: "open-r", status_category: "blocked", needs_action: "승인" } });
+  jsonl(path.join(dir, ".claude", "projects", "p", "open.jsonl"), [{ type: "user", timestamp: new Date(NOW).toISOString(), toolUseResult: { backgroundTaskId: "b1" }, message: { content: [] } },
+    { type: "system", content: "x".repeat(300_000) }, say("assistant", "기다립니다.", 5, { uuid: "open-r" })]);
   const more = await run({ LOCALAPPDATA: local });
   const one = (id) => more.items.find((item) => item.id === `claude:${id}`);
   assert.deepEqual(["child", "grandchild", "loop", "closed"].map((id) => one(id).parent), ["claude:closed", "claude:child", undefined, undefined], "past one that is archived");
   assert.deepEqual(["job1", "job2"].map((id) => [one(id).title, one(id).spawned, one(id).repos, one(id).state]),
     [["링크를 고쳐줘", true, ["shop"], "done"], ["PR을 보여줘", true, ["shop"], "done"]], "the project chat has its result");
+  assert.equal(one("alone").title, "하나뿐인 일", "also when no other session has its title");
+  assert.deepEqual([one("open").state, one("open").reason], ["running", "background"]);
+  add("open", {});
   const without = await run({ LOCALAPPDATA: dir });
   assert.deepEqual(states(without, "claude"), { open: "done" });
   assert.match(without.sources[0].warning, /not found/);

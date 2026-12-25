@@ -78,19 +78,23 @@ test("a pull request that only likely belongs to a task may add it to the list b
 test("a session started by another one is shown under it unless it needs the person", () => {
   const families = fromPage("isAside", "families");
   const item = (id, state, parent, more) => ({ id, state, title: id, lastAt: 1, ...(parent && { parent }), ...more });
-  const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
+  const hasOpen = (one) => Boolean(one.open);
+  const rows = (items, isAway = () => false) => families(items, isAway, hasOpen).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
   const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
   assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
   assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
   assert.deepEqual(rows([item("b", "check", "gone", { reason: "failed" })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
   const failed = item("b", "check", "a", { reason: "failed", lastAt: 9 });
   assert.deepEqual(rows([item("a", "done"), failed]), [["a", "check", "child", undefined, ["b"]]]);
-  assert.equal(families([item("a", "done"), failed], () => false)[0].lastAt, 9);
+  assert.equal(families([item("a", "done"), failed], () => false, hasOpen)[0].lastAt, 9);
   assert.equal(rows([item("a", "running"), failed])[0][1], "running");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
-  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, reason: "pull" }])[0][1], "check");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, open: true }])[0][1], "check", "its pull request is still open");
   assert.equal(rows([item("a", "done"), failed], (one) => one.id === "b")[0][1], "done", "it was put away");
-  for (const reason of ["unread", "tidy", "settled"]) assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason })])[0][1], "done", reason);
+  for (const reason of ["unread", "tidy", "settled"]) {
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason })])[0][1], "done", reason);
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason, open: true })])[0][1], "check", reason);
+  }
   assert.deepEqual(rows([item("a", "done", "b"), item("b", "done", "a")]), [plain("a"), plain("b")], "no task is lost in a circle");
 });
 
@@ -100,6 +104,7 @@ test("open pull requests that no task shows are listed apart", () => {
   const open = [pull(1), pull(2, "Fix login")];
   const numbers = (shown, more) => looseOf(open, shown, { tool: "", words: "", ...more }).map((one) => one.number);
   assert.deepEqual(numbers([{ url: "https://github.com/Me/Shop/pull/1" }]), [2]);
+  assert.deepEqual(numbers([{ repo: "shop", number: 42 }]), [1, 2], "one of the example has no address");
   assert.deepEqual(numbers([], { words: "login" }), [2]);
   assert.deepEqual(numbers([], { words: "shop #1" }), [1]);
   assert.deepEqual(numbers([], { tool: "codex" }), [], "they belong to no app");
