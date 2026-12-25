@@ -36,7 +36,7 @@ const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승�
 // closing something else may be one as well.
 const TIDY = new RegExp([
   /(보관|아카이브)\s?(할까요|하려면|해도|할지)|\barchive (this|the|these|it)\b|(지우|삭제하|정리하|닫으)려면/,
-  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((을|를|도|은|는|와|과).{0,15})?\s?((지울|삭제할|정리할|닫을)까요|(지워|삭제해|정리해|닫아)도)/,
+  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((을|를|도|은|는|와|과|,|·).{0,15})?\s?((지울|삭제할|정리할|닫을)까요|(지워|삭제해|정리해|닫아)도)/,
   /\b(delete|remove|clean up|close)\b.{0,25}\b(session|thread|worktree|branch)/,
 ].map((part) => part.source).join("|"), "i");
 const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
@@ -56,7 +56,7 @@ export function findAsk(text) {
     .filter(Boolean)
     .slice(-3);
   for (const line of lines.reverse()) {
-    const sentences = line.match(/[^.?!？]+[.?!？]*/g) ?? [line];
+    const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
     for (const sentence of sentences.reverse()) {
       if (ASKS.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
     }

@@ -34,6 +34,7 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
   assert.equal(findAsk("다 고쳤습니다.\n\n**PR을 열까요?**"), "PR을 열까요?");
   assert.equal(findAsk("시험이 통과했습니다. main에 병합할까요? 기본은 squash입니다."), "main에 병합할까요?");
   assert.equal(findAsk("Shall I push it?\n\n- yes\n- no"), "Shall I push it?");
+  assert.equal(findAsk("끝났습니다. 0.5GB인 a.md를 지울까요? 기본은 유지입니다."), "0.5GB인 a.md를 지울까요?");
   assert.equal(findAsk("둘 중 하나를 골라 주세요."), "둘 중 하나를 골라 주세요.");
   assert.equal(findAsk("왜 실패했을까요?\n원인은 경로였습니다.\n고쳤습니다.\n시험도 통과했습니다."), null);
   assert.equal(findAsk("끝났습니다.\n```\nwhat?\n```"), null);
@@ -45,7 +46,7 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
 });
 
 test("questions about archiving or cleaning up are kept apart", () => {
-  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "지우려면 말씀해 주세요.", "끝난 워크트리를 정리할까요?", "워크트리와 임시 폴더를 지울까요?", "세션 3개를 닫아도 될까요?", "worktree 정리할까요?", "Should I remove the old worktree?"]) assert.equal(isTidy(ask), true, ask);
+  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "지우려면 말씀해 주세요.", "끝난 워크트리를 정리할까요?", "워크트리와 임시 폴더를 지울까요?", "세션 3개를 닫아도 될까요?", "worktree 정리할까요?", "워크트리, 브랜치, 임시 폴더를 지울까요?", "Should I remove the old worktree?"]) assert.equal(isTidy(ask), true, ask);
   for (const ask of ["수정 커밋을 푸시할까요?", "PR을 병합하고 워크트리를 정리할까요?", "어느 워크트리에서 작업할까요?", "테스트용 워크트리를 만들까요?", "Which worktree should I use?",
     "보관함 화면부터 만들까요?", "이 설정 파일을 삭제할까요?", "세션 만료 코드를 지울까요?"]) assert.equal(isTidy(ask), false, ask);
 });
