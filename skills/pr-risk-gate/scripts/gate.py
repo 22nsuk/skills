@@ -138,7 +138,7 @@ DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 KST = timezone(timedelta(hours=9))
 # 막는 독립 리뷰. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
 # <!-- gate:review block --> 표식이 있거나, 자동 리뷰의 표식(dot-automatic-review)이 있고 [P0]~[P2] 지적이 있으면 막는다. [P3]은 막지 않는다.
-# 표식은 본문의 맨 앞이나 맨 끝에 한 줄로 적은 것만 읽는다. 사용법을 설명하는 예문은 글 가운데나 코드 블록 안에 있어서,
+# 표식은 본문의 맨 앞이나 맨 끝에 한 줄로 적은 것만 읽는다(주석 줄이 이어지면 모두). 사용법을 설명하는 예문은 글 가운데나 코드 블록 안에 있어서,
 # Markdown을 해석하지 않아도 섞이지 않는다.
 BLOCK_MARK = re.compile(r"<!--\s*gate:review\s+block\b.*-->")
 AUTO_REVIEW_MARK = re.compile(r"<!--\s*dot-automatic-review:.*-->")
