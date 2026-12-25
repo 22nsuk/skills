@@ -196,7 +196,8 @@ export async function readPulls(pulls, ask = gh) {
   for (let start = 0; start < groups.length; start += 100) {
     const part = groups.slice(start, start + 100);
     const fields = part.map(([{ owner, repo, number }], i) => `p${i}: repository(owner: "${owner}", name: "${repo}") {
-      pullRequest(number: ${number}) { state isDraft createdAt mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }`);
+      pullRequest(number: ${number}) { state isDraft createdAt mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        timelineItems(first: 1, itemTypes: RENAMED_TITLE_EVENT) { nodes { ... on RenamedTitleEvent { previousTitle } } } } }`);
     const data = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
     part.forEach((same, i) => {
       const found = data[`p${i}`]?.pullRequest;
@@ -204,7 +205,7 @@ export async function readPulls(pulls, ask = gh) {
       const open = found.state === "OPEN";
       const checks = CHECKS[found.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
       const state = { state: open && found.isDraft ? "draft" : found.state.toLowerCase(), title: oneLine(found.title),
-        createdAt: time(found.createdAt), endedAt: time(found.mergedAt ?? found.closedAt),
+        createdAt: time(found.createdAt), createdAs: found.timelineItems?.nodes?.[0]?.previousTitle ?? found.title, endedAt: time(found.mergedAt ?? found.closedAt),
         ...(open && checks ? { checks } : {}), ...(open && found.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
       for (const pull of same) Object.assign(pull, state);
     });
@@ -454,12 +455,14 @@ export async function collectCodex({ home, now, since, prs }) {
   const children = new Map();
   for (const row of rows) {
     if (!parents.get(row.id) || row.archived || row.updated_at * 1000 < now - 60 * MINUTE) continue;
-    if (codexTail(row.rollout_path, now).state !== "running") continue;
+    const { state, lastAt } = codexTail(row.rollout_path, now);
+    if (state !== "running") continue;
     // An agent may have been started by another agent: it counts for every task above it.
     const above = new Set([row.id]);
     for (let id = parents.get(row.id); id && !above.has(id); id = parents.get(id)) {
       above.add(id);
-      children.set(id, (children.get(id) ?? 0) + 1);
+      const one = children.get(id) ?? { count: 0, lastAt: 0 };
+      children.set(id, { count: one.count + 1, lastAt: Math.max(one.lastAt, lastAt) });
     }
   }
   const mine = rows.filter((row) => !row.archived && (row.updated_at * 1000 >= since || children.has(row.id))
@@ -468,8 +471,8 @@ export async function collectCodex({ home, now, since, prs }) {
     let state = codexTail(row.rollout_path, now);
     // Old records are compressed or removed. A task that has been still for a day is not running.
     if (state.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) state = { state: "done", lastAt: null };
-    const running = children.get(row.id) ?? 0;
-    if (running && state.state !== "needs") state = { state: "running", lastAt: state.lastAt };
+    const running = children.get(row.id);
+    if (running) state = { ...(state.state === "needs" ? state : { state: "running" }), lastAt: Math.max(state.lastAt ?? 0, running.lastAt) };
     return {
       id: `codex:${row.id}`,
       tool: "codex",
@@ -477,7 +480,7 @@ export async function collectCodex({ home, now, since, prs }) {
       folder: folderName(row.cwd),
       app: `codex://threads/${row.id}`,
       url: null,
-      ...(running ? { children: running } : {}),
+      ...(running ? { children: running.count } : {}),
       ...(prs ? { prs: pulls.get(row.id) ?? [] } : {}),
       ...state,
       lastAt: state.lastAt ?? row.updated_at * 1000,
@@ -520,9 +523,15 @@ function createdIn(text) {
 }
 
 /**
+ * Whether a command line is one command: outside quotation marks nothing joins another to it. A mark it reads wrongly
+ * makes it look like more than one, which is the careful side.
+ */
+const isSingle = (command) => !/[;&|`\n]|\$\(/.test(command.trim()
+  .replace(/@(["'])\r?\n[\s\S]*?\n\1@/g, "").replace(/'[^']*'|"(?:[^"\\`$]|[\\`][\s\S]|\$(?!\())*"/g, ""));
+
+/**
  * The pull requests a Mixdog session may have opened, from what its `gh pr create` commands printed. The same command
- * line may have looked up others, so each carries in `made` when its commands ran and whether `gh` was run only once;
- * `opened` decides with that.
+ * line may have looked up others, so each carries in `made` the commands that printed it; `opened` decides with those.
  */
 export function mixdogPulls(lines) {
   const calls = new Map();
@@ -538,7 +547,7 @@ export function mixdogPulls(lines) {
     }
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
-        calls.set(id, { from: time(item.createdAt), alone: args.command.match(/\bgh\b/gi)?.length === 1 });
+        calls.set(id, { from: time(item.createdAt), command: args.command, single: isSingle(args.command) });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
     const call = calls.get(item?.toolCallId);
@@ -556,13 +565,18 @@ export function mixdogPulls(lines) {
   return [...pulls.values()].reverse();
 }
 
+const letters = (text) => String(text ?? "").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+
 /**
- * Whether a session opened a pull request. GitHub's time of creation has to fall within one of its commands. Without
- * that time only a command line that ran `gh` once counts: it had no other pull request to print.
+ * Whether a session opened a pull request. What `gh pr create` alone printed is what it created. A longer command line
+ * may have printed others, even ones another task created at that moment: there GitHub has to say that it was created
+ * while the command ran, under a title the command gives.
  */
-export function opened({ made, createdAt }) {
+export function opened({ made, createdAt, createdAs }) {
   if (!made) return true; // The app says so itself.
-  return made.some(({ from, to, alone }) => (createdAt && from && to ? createdAt >= from - MINUTE && createdAt <= to + MINUTE : alone));
+  const title = letters(createdAs);
+  return made.some(({ from, to, command, single }) => single
+    || Boolean(createdAt && from && to && title && createdAt >= from - MINUTE && createdAt <= to + MINUTE && letters(command).includes(title)));
 }
 
 function mixdogLog(home, session) {
@@ -675,7 +689,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   const pulls = items.flatMap((item) => item.prs ?? []);
   if (pulls.length) await readPulls(pulls, askGitHub).catch((error) => { prError = oneLine(error.message, 200); });
   for (const item of items) {
-    if (item.prs) item.prs = item.prs.filter(opened).map(({ made, createdAt, ...pull }) => pull);
+    if (item.prs) item.prs = item.prs.filter(opened).map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
 }

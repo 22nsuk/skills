@@ -276,6 +276,19 @@ async function load() {
   if (!failure) loadPulls();
 }
 
+/** The pull requests read while GitHub could not be asked, with what it said before about the ones known then. */
+function keepStates(now, before) {
+  const known = new Map(before.map((pull) => [pull.url.toLowerCase(), pull]));
+  const merged = now.map((pull) => {
+    const old = known.get(pull.url.toLowerCase());
+    known.delete(pull.url.toLowerCase());
+    // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
+    const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
+    return old?.state && !ended ? { ...pull, ...old } : pull;
+  });
+  return [...merged, ...known.values()]; // Some count only once GitHub has confirmed them.
+}
+
 /** Asks GitHub about the pull requests. It takes seconds, so it runs beside load() and less often. */
 async function loadPulls() {
   if (pullsBusy || Date.now() - pullsAt < PULLS_EVERY) return;
@@ -283,7 +296,7 @@ async function loadPulls() {
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"]));
     const read = Object.fromEntries(next.items.map((item) => [item.id, item.prs ?? []]));
-    pulls = next.prError ? { ...read, ...pulls } : read; // Without GitHub, what it said before is better.
+    pulls = next.prError ? Object.fromEntries(Object.entries(read).map(([id, now]) => [id, keepStates(now, pulls[id] ?? [])])) : read;
     pullsNote = next.prError ? `깃허브에서 PR 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;

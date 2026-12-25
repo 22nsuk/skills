@@ -185,6 +185,13 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
   assert.deepEqual(mixdogPulls(lines).map((pull) => pull.number), [2, 1]);
 
   const printed = (text) => mixdogPulls([call("a", "shell", { command: "gh pr create" }), result("a", text)]).map((pull) => pull.number);
+  const single = (command) => mixdogPulls([call("a", "shell", { command }), result("a", url(1))])[0].made[0].single;
+  for (const command of ['gh pr create --title "a; b & c" --body "x\n| y `n `"z`" $5"', "gh pr create --body 'a\n$(b)'\n", `gh pr create --body @'\nit's; "x\n'@ --draft`]) {
+    assert.equal(single(command), true, command);
+  }
+  for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'"]) {
+    assert.equal(single(command), false, command);
+  }
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
   assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
   assert.deepEqual(printed(`[exit code: 0]\r\n${exists.replace("\n", "\r\n")}\r\n${url(5)}\r\n`), [], "and shown again by a later command");
@@ -199,7 +206,7 @@ test("readPulls fills in the states and keeps what it had for one GitHub does no
   pulls[4].state = "merged";
   const checks = (state) => ({ nodes: [{ commit: { statusCheckRollup: state && { state } } }] });
   const answers = [
-    { state: "OPEN", isDraft: false, title: "a", mergeable: "CONFLICTING", commits: checks("FAILURE") },
+    { state: "OPEN", isDraft: false, title: "a", timelineItems: { nodes: [{ previousTitle: "first" }] }, mergeable: "CONFLICTING", commits: checks("FAILURE") },
     { state: "OPEN", isDraft: true, title: "b", mergeable: "UNKNOWN", commits: checks(null) },
     { state: "MERGED", mergedAt: ago(5), isDraft: false, title: "c", mergeable: "UNKNOWN", commits: checks("FAILURE") },
     { state: "CLOSED", isDraft: true, title: "d", mergeable: "CONFLICTING", commits: checks("SUCCESS") },
@@ -214,6 +221,7 @@ test("readPulls fills in the states and keeps what it had for one GitHub does no
   assert.deepEqual(pulls.map(({ state, checks: check, conflict }) => [state, check, conflict]), [
     ["open", "fail", true], ["draft", undefined, undefined], ["merged", undefined, undefined], ["closed", undefined, undefined], ["merged", undefined, undefined]]);
   assert.equal(again.state, "open");
+  assert.deepEqual(pulls.slice(0, 2).map((pull) => pull.createdAs), ["first", "b"], "the title it was created with");
   assert.equal(pulls[2].endedAt, NOW - 5 * 60_000);
 });
 
@@ -344,6 +352,7 @@ test("the period of the list does not cut the line from a running agent to its t
     for (const id of ["codex:top", "mixdog:top", "codex:ancient", "mixdog:ancient"]) {
       const item = result.items.find((one) => one.id === id);
       assert.deepEqual([item?.state, item?.children], ["running", 1], `${id} over ${days} days`);
+      if (item.tool === "codex") assert.equal(item.lastAt, NOW - 60_000, "the time of the agent's work");
     }
     assert.ok(!result.items.some((item) => item.id.endsWith(":old")));
   }
@@ -361,29 +370,37 @@ test("a pull request that a command line only looked up is not the session's", a
       + line({ toolCallId: "a", content: output, toolTiming: { resultCompletedAt: START + 30_000 } }));
     const result = await take({ homedir: dir, prs: true, listAgents: async () => [], askGitHub });
     const { prs } = result.items.find((item) => item.id === "mixdog:lead");
-    for (const pull of prs) assert.ok(!("made" in pull) && !("createdAt" in pull));
+    for (const pull of prs) assert.ok(!("made" in pull) && !("createdAt" in pull) && !("createdAs" in pull));
     return prs.map((pull) => pull.number);
   };
-  // 11 was created by the command, 12 a day before it.
-  const created = { 11: START + 10_000, 12: START - 24 * 60 * 60_000 };
+  // 11 was created by the command, 12 a day before it, 13 half a minute before it and 14 during it, by other tasks.
+  const created = { 11: START + 10_000, 12: START - 24 * 60 * 60_000, 13: START - 30_000, 14: START + 20_000 };
+  const titles = { 11: "장바구니 (1/2): 합계 고침", 12: "a", 13: "결제 화면", 14: "로그인" };
   const github = async (input) => Object.fromEntries([...JSON.parse(input).query.matchAll(/(p\d+): [^{]*{\s*pullRequest\(number: (\d+)\)/g)]
-    .map(([, key, number]) => [key, { pullRequest: { state: "OPEN", title: "", createdAt: new Date(created[number]).toISOString() } }]));
+    .map(([, key, number]) => [key, { pullRequest: { state: "OPEN", title: titles[number], createdAt: new Date(created[number]).toISOString() } }]));
   const down = async () => { throw new Error("offline"); };
-  const both = "gh pr create --fill; gh pr view 12 --json url --jq .url";
+  const create = `gh pr create --title "${titles[11]}" --body "x"`;
+  const both = `${create}; gh pr view 12 --json url --jq .url`;
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, github), [11]);
+  assert.deepEqual(await run(both, `${url(11)}\n${url(13)}\n${url(14)}`, github), [11], "others created at that moment");
   assert.deepEqual(await run(both, `[exit code: 0]\npull request create failed\n${url(12)}`, github), []);
-  assert.deepEqual(await run("gh pr create; cat prs.txt", `${url(11)}\n${url(12)}`, github), [11]);
+  assert.deepEqual(await run(`${create}; cat prs.txt`, `${url(11)}\n${url(12)}`, github), [11]);
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, down), [], "GitHub cannot say which one was created");
-  assert.deepEqual(await run("git push && gh pr create --fill", url(11), down), [11], "gh ran once");
+  assert.deepEqual(await run(`${create}; cat prs.txt`, `${url(11)}\n${url(12)}`, down), []);
+  for (const ask of [github, down]) assert.deepEqual(await run("gh pr create --fill", url(11), ask), [11], "nothing else ran");
 });
 
 test("opened", () => {
-  const made = [{ from: NOW, to: NOW + 1000, alone: false }];
+  const made = [{ from: NOW, to: NOW + 1000, command: "git push; gh pr create --title 'Fix `a` in b'", single: false }];
+  const createdAs = "Fix `a` in b";
   assert.equal(opened({}), true, "the app says so itself");
-  assert.equal(opened({ made, createdAt: NOW + 500 }), true);
-  assert.equal(opened({ made, createdAt: NOW - 3 * 60_000 }), false);
-  assert.equal(opened({ made: [...made, { from: NOW - 200_000, to: NOW - 170_000, alone: false }], createdAt: NOW - 180_000 }), true, "any of its commands");
-  assert.equal(opened({ made: [{ from: null, to: null, alone: true }], createdAt: NOW }), true, "a log without times");
+  assert.equal(opened({ made, createdAt: NOW + 500, createdAs }), true);
+  assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "Other" }), false);
+  assert.equal(opened({ made, createdAt: NOW + 500, createdAs: "" }), false);
+  assert.equal(opened({ made }), false, "GitHub did not say");
+  assert.equal(opened({ made, createdAt: NOW - 3 * 60_000, createdAs }), false);
+  assert.equal(opened({ made: [...made, { ...made[0], from: NOW - 200_000, to: NOW - 170_000 }], createdAt: NOW - 180_000, createdAs }), true, "any of its commands");
+  assert.equal(opened({ made: [{ from: null, to: null, command: "gh pr create", single: true }] }), true, "a log without times");
 });
 
 test("Claude sessions that are not open come from the desktop app's list", async () => {
