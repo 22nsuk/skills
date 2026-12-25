@@ -717,7 +717,7 @@ class FakeGitHub:
         self.config_by_ref = {}  # ref(커밋이나 브랜치)별로 다른 config.toml. 없는 ref는 config_text
         self.default_head = "d" * 40  # 기본 브랜치의 최신 커밋
 
-    def gh(self, endpoint, *, paginate=None, method="GET", data=None):
+    def gh(self, endpoint, *, paginate=None, method="GET", data=None, accept=None):
         self.calls.append((method, endpoint))
         for fragment, action in list(self.before):  # 이 호출 직전에 누군가 PR을 바꾼 상황을 흉내 낸다
             if fragment in endpoint:
@@ -736,7 +736,8 @@ class FakeGitHub:
             if "/comments" in endpoint:  # 게이트가 단 코멘트는 그 PR에서만 보인다
                 return [item for item in self.comments if item.get("issue", number) == number]
             if "/reviews" in endpoint:
-                return self.reviews.get(number, [])
+                full = accept == "application/vnd.github.full+json"  # 실제 API도 이 형식으로 물어야 body_text를 준다
+                return [{key: value for key, value in item.items() if full or key != "body_text"} for item in self.reviews.get(number, [])]
             if "/actions/runs?head_sha=" in endpoint:
                 return self.runs.get(endpoint.split("head_sha=")[1].split("&")[0], [])
             if re.search(r"/commits/\w+/pulls", endpoint):
@@ -867,6 +868,12 @@ class Calls(unittest.TestCase):
         ran, slept = self.replies(broken, busy, (0, '{"ok": 1}', ""))
         self.assertEqual(gate.gh("repos/o/r"), {"ok": 1})
         self.assertEqual((ran.call_count, slept.call_count), (3, 2))
+
+    def test_the_wanted_format_is_sent_as_a_header(self):
+        ran, _ = self.replies((0, "[[]]", ""))
+        gate.gh("repos/o/r/pulls/1/reviews", paginate=True, accept=gate.WITH_TEXT)
+        args = ran.call_args.args[0]
+        self.assertEqual(args[args.index("--header") + 1], "Accept: application/vnd.github.full+json")
 
     def test_retries_end_and_never_repeat_a_write_or_a_refusal(self):
         busy = (1, "", "gh: busy (HTTP 502)")
@@ -1159,21 +1166,32 @@ class GitHubSide(unittest.TestCase):
         # 사람의 의견, 빈 답글, 자동 리뷰나 표식을 인용한 글은 막지 않는다.
         for text in ("", "[P1] 이런 뜻인가요?", f"문서의 `{mark}` 설명", f"> {mark}", "> [P2] 문제\n> <!-- dot-automatic-review: x -->\n\n고쳤습니다"):
             self.assertIsNone(finding(text, auto=False), text)
-        # 코드 블록 안의 예문이나 다른 글과 한 줄에 있는 표식은 아니다. 코드 블록이 끝난 뒤의 표식은 읽는다.
-        auto = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
-        for fence in ("```", "~~~", "````"):
-            example = f"예:\n{fence}html\n{mark}\n{fence}\n"
-            self.assertIsNone(finding(example, auto=False), fence)
-            self.assertIsNone(finding(f"[P1] 인용\n{fence}\n{auto}\n{fence}", auto=False), fence)
-            self.assertIsNone(finding(example.replace("\n", "\r\n"), auto=False), fence)
-            self.assertEqual(finding(f"{example}\n{mark}\n\n{example}", auto=False), "", fence)
-        self.assertIsNone(finding(f"````\n```\n{mark}\n```\n````", auto=False))  # 긴 울타리 안의 짧은 울타리는 닫지 않는다
         self.assertIsNone(finding(f"{mark} 이렇게 적어요", auto=False))
-        # 닫히지 않았거나 목록·인용 안에 있는 코드 블록은 뒤의 표식을 가리지 않는다.
-        for text in (f"```\n코드\n{mark}", f"- ```sh\n  x\n  ```\n{mark}\n\n```\ny\n```", f"> ```\n> x\n\n{mark}\n\n> ```\n> y\n> ```"):
-            self.assertEqual(finding(text, auto=False), "", text)
+        # 코드로 적은 예문은 화면의 글(body_text)에 보인다. 화면의 글은 GitHub의 Markdown 해석기(cmark-gfm)로 그린 것이다.
+        auto = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
+        for opening, closing in (("```", "```"), (" ```", "```"), ("   ~~~html", "   ~~~"), ("````\n```", "```\n````")):
+            for example in (mark, auto):
+                body, shown = f"[P1] 예:\n{opening}\n{example}\n{closing}", f"[P1] 예:\n{example}"
+                self.assertIsNone(finding(body, auto=False, body_text=shown), opening)
+                self.assertIsNone(finding(body.replace("\n", "\r\n"), auto=False, body_text=shown), opening)
+                self.assertEqual(finding(f"{example}\n\n{body}", auto=False, body_text=shown), "P1", opening)  # 진짜도 함께 있다
+        # 화면의 글이 없거나, 예문을 다른 모양으로 적었어도 진짜 표식은 놓치지 않는다.
+        self.assertEqual(finding(f"```\n{mark}\n```", auto=False), "")
+        self.assertEqual(finding(f"{mark}\n\n&lt;!-- gate:review block --&gt;처럼 적어요", auto=False, body_text=f"{mark}처럼 적어요"), "")
+        self.assertEqual(finding("<!-- gate:review block: A &amp; B -->", auto=False, body_text=""), "")
         self.assertIsNone(finding("[P1] x", author_association="NONE"))
         self.assertIsNone(finding("[P1] x", state="DISMISSED"))
+
+    def test_an_example_mark_in_a_code_block_does_not_stop_a_merge(self):
+        mark = "<!-- gate:review block -->"
+        example = review(f" ```\n{mark}\n ```", sha(1), auto=False, body_text=mark)
+        for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", ENFORCE, merge=True)):
+            for reviews, merged in (([example], 1), ([example, review(mark, sha(1), auto=False, body_text="")], 0)):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+                fake.checks[sha(1)] = "success"
+                fake.reviews[1] = reviews
+                out(merge)
+                self.assertEqual(len(fake.merged), merged)
 
     def test_github_error_details_left_out_of_stderr_are_kept(self):
         def failure(body, stderr="gh: Validation Failed (HTTP 422)"):
