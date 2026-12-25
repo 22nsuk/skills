@@ -1088,13 +1088,86 @@ class GitHubSide(unittest.TestCase):
         self.assertIn("막고 있어서", fake.comment(2))
         # 고친 커밋의 리뷰에 막을 지적이 없으면 풀린다.
         fake.checks[sha(2)] = "success"
-        fake.reviews[2].append(review("기존 P2 해소.", "b"))
+        fake.reviews[2].append(review("기존 P2 해소.", sha(2)))
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertEqual(fake.merged[-1], (2, sha(2), "squash"))
 
+    def test_a_review_posted_while_ci_is_read_stops_the_merge(self):
+        for late in (review("[P2] 늦게 찾음", sha(1)), {"user": {"login": "kim"}, "state": "CHANGES_REQUESTED"}):
+            for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", CFG, merge=True)):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+                # sweep은 CI를 먼저 읽으니, 첫 리뷰 조회가 끝난 뒤의 PR 재조회 때 올라온 것으로 흉내 낸다.
+                reads = []
+                real = fake.gh
+
+                def gh(endpoint, **options):
+                    answer = real(endpoint, **options)
+                    if "/reviews" in endpoint:
+                        reads.append(list(answer))
+                        fake.reviews[1] = [late]
+                    return answer
+                with mock.patch.object(gate, "gh", gh):
+                    out(merge)
+                self.assertEqual(reads, [[], [late]])
+                self.assertFalse(fake.did("PUT"))
+
+    def test_review_order_is_commit_order_not_posting_order(self):
+        commits = [{"sha": name} for name in "abcd"]
+
+        def held(*reviews, commits=commits, head="d"):
+            return bool(gate.review_block(reviews, CFG.trusted, gate.commit_order(commits, head)))
+        # 앞 커밋의 깨끗한 리뷰나 pass가 늦게 올라와도 뒤 커밋의 막음을 풀지 않는다. head(d)가 아니어도 그렇다.
+        for commit in "bd":
+            self.assertTrue(held(review("[P2] x", commit), review("문제 없음", "a")))
+            self.assertTrue(held(review("[P2] x", commit), review("<!-- gate:review pass -->", "a", auto=False)))
+        # 고친 커밋(c)의 리뷰가 푼 막음은 그 뒤 기본 브랜치만 합친 커밋(d)에서도 풀려 있다.
+        self.assertFalse(held(review("[P2] x", "b"), review("해소", "c")))
+        self.assertFalse(held(review("해소", "c"), review("[P2] 늦게 온 앞 커밋의 지적", "b")))
+        # 앞 커밋의 막음이 늦게 겹쳐 올라와도 뒤 커밋의 막음은 남는다.
+        self.assertTrue(held(review("[P2] x", "c"), review("[P2] y", "a"), review("해소", "b")))
+        # 고쳐 쓴 기록: 목록에 없는 커밋의 리뷰는 풀지 못하고, 지금 기록의 리뷰는 옛 커밋의 막음을 푼다.
+        self.assertTrue(held(review("[P2] x", "old1"), review("해소", "old2")))
+        self.assertFalse(held(review("[P2] x", "old1"), review("해소", "d")))
+        # 목록이 잘릴 만큼 커밋이 많으면 head를 본 리뷰만 푼다.
+        many = [{"sha": str(n)} for n in range(250)]
+        self.assertTrue(held(review("[P2] x", "3"), review("해소", "9"), commits=many, head="z"))
+        self.assertFalse(held(review("[P2] x", "3"), review("해소", "z"), commits=many, head="z"))
+
+    def test_a_quoted_example_never_clears_a_block(self):
+        def verdict(text, **extra):
+            return (gate.review_verdict(review(text, "a", **extra), CFG.trusted) or (None,))[0]
+        example = "<!-- gate:review pass -->"
+        for quoted in (f"문서의 `{example}` 설명", f"> {example}", f"```\n{example}\n```\n고쳐 주세요", f"{example}\n\n이 예문은 틀렸습니다"):
+            self.assertEqual(verdict(f"[P2] 문제\n\n{quoted}"), "found", quoted)
+            self.assertIsNone(verdict(quoted, auto=False), quoted)
+        self.assertEqual(verdict(f"[P2] 받아들임\n\n{example}"), "pass")  # 자동 리뷰의 표식 바로 앞, 본문 끝
+        self.assertEqual(verdict(f"확인함\n{example}\n", auto=False), "pass")
+        # 막음은 표식 뒤에 서명이 붙어도 읽는다. 자동 리뷰의 표식을 인용만 한 글은 깨끗한 리뷰로 치지 않는다.
+        self.assertEqual(verdict("<!-- gate:review block -->\n\n---\n_서명_", auto=False), "block")
+        self.assertIsNone(verdict("표식은 `<!-- dot-automatic-review: x -->`입니다", auto=False))
+
+    def test_a_marked_block_says_what_clears_it(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+        fake.reviews[1] = [review("<!-- gate:review block -->", "a", auto=False), review("문제 없음", sha(1))]
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertFalse(fake.merged)
+        self.assertIn("`<!-- gate:review pass -->`로 끝나는 리뷰가 달리면", fake.comment(1))
+
+    def test_a_long_refusal_keeps_its_reason(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+        fake.merge_error = f"gh 실패 (exit 1): gh: {'rule ' * 300}핵심 이유 {'tail ' * 20}(HTTP 405)"
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertIn("핵심 이유", fake.comment(1))
+        fake.merge_error = f"gh 실패 (exit 1): gh: {'rule ' * 20000}핵심 이유 (HTTP 405)"
+        _, printed = out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertIn("핵심 이유", printed)
+        self.assertLess(len(fake.comment(1)), 65536)
+
     def test_review_block_is_cleared_only_by_a_later_verdict(self):
+        newer = gate.commit_order([{"sha": name} for name in "abc"], "c")
+
         def held(*reviews):
-            return bool(gate.review_block(reviews, CFG.trusted))
+            return bool(gate.review_block(reviews, CFG.trusted, newer))
         block = review("[P1] 데이터 손실", "a")
         self.assertFalse(held())
         self.assertTrue(held(block))
@@ -1104,17 +1177,17 @@ class GitHubSide(unittest.TestCase):
         # 같은 커밋에 덧붙인 자동 리뷰는 고친 결과가 아니다. 다른 커밋을 본 리뷰나 pass 표식은 푼다.
         self.assertTrue(held(block, review("[P3] 문구", "a")))
         self.assertFalse(held(block, review("[P3] 문구", "b")))
-        self.assertFalse(held(block, review("확인함 <!-- gate:review pass -->", "a", auto=False)))
+        self.assertFalse(held(block, review("확인함\n<!-- gate:review pass -->", "a", auto=False)))
         self.assertTrue(held(review("해소", "a"), review("[P2, 차단] 새 문제", "b")))
         self.assertFalse(held(review("[P3, 비차단] 문구", "a")))
         # 표식이 있으면 심각도보다 표식을 따른다. 둘 다 있으면 막는다.
-        self.assertTrue(held(review("고쳐 주세요 <!-- gate:review block -->", "a", auto=False)))
+        self.assertTrue(held(review("고쳐 주세요\n<!-- gate:review block -->", "a", auto=False)))
         # 표식으로 막은 것은 다른 리뷰어의 것일 수 있다. 자동 리뷰가 깨끗해도 남고, pass 표식만 푼다.
         marked = review("<!-- gate:review block -->", "a", auto=False)
         self.assertTrue(held(marked, review("문제 없음", "b")))
         self.assertTrue(held(marked, review("[P2] x", "b"), review("해소", "c")))
         self.assertFalse(held(marked, review("<!-- gate:review pass -->", "b", auto=False)))
-        self.assertFalse(held(review("[P2] 받아들임 <!-- gate:review pass -->", "a")))
+        self.assertFalse(held(review("[P2] 받아들임\n<!-- gate:review pass -->", "a")))
         self.assertTrue(held(review("<!-- gate:review pass --> <!-- gate:review block -->", "a")))
         # 신뢰하지 않는 작성자의 리뷰는 막지도 풀지도 못한다.
         self.assertFalse(held(review("[P1] x", "a", author_association="NONE")))

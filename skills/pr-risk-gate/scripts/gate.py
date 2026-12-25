@@ -135,14 +135,16 @@ DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # 표식에 적고 사람에게 보이는 시각의 시간대. GitHub이 주는 시각(merged_at 등)은 UTC다.
 KST = timezone(timedelta(hours=9))
 # 독립 리뷰의 판정. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
-#   <!-- gate:review block -->  막음      <!-- gate:review pass -->  막지 않음(앞의 막음을 푼다)
+#   <!-- gate:review block -->  막음      <!-- gate:review pass -->  막지 않음(앞의 막음을 푼다. 본문 끝에 있을 때만)
 # 이 표식이 없어도 자동 리뷰의 표식(dot-automatic-review)이 있으면 지적의 심각도로 읽는다. [P0]~[P2]는 막고 [P3]은 막지 않는다.
 REVIEW_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+(block|pass)\b[^>\n]*-->")
 AUTO_REVIEW_MARK = re.compile(r"<!--[ \t]*dot-automatic-review:")
+MARK_LINE = re.compile(r" {0,3}(?:<!--(?:(?!-->).)*-->[ \t]*)+")  # 표식(주석)만 있는 줄. 인용(>)이나 글 속의 예문은 아니다
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
                        r"|TLS handshake timeout|error connecting to", re.IGNORECASE)
+ANSWER_LIMIT = 5000  # 코멘트에 싣는 GitHub의 답. 코멘트는 65536자까지라, 넘으면 실행 기록에 전체를 남긴다
 RETRY_WAITS = (2, 5)  # 초. 다시 하는 횟수만큼 적는다
 CHECKED = re.compile(r"^\s*[-*]\s*\[[xX]\]\s*(.+)$")
 ITEM = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.*)$")
@@ -568,7 +570,7 @@ def run(args, *, data=None, cwd=None):
         lines = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
         if args[0] == "gh" and len(lines) > 1:
             # GitHub이 여러 줄로 답하면 gh의 마지막 줄에는 "(HTTP 405)"만 남는다. 이유가 적힌 앞줄부터 싣는다.
-            lines = [" ".join(lines)[:400] + ("" if len(" ".join(lines)) <= 400 else f" … {lines[-1][-80:]}")]
+            lines = [" ".join(lines)]
         raise GateError(f"{args[0]} 실패 (exit {done.returncode}): {lines[-1] if lines else '출력 없음'}")
     return done.stdout
 
@@ -720,54 +722,89 @@ def review_verdict(review, trusted):
     """리뷰 하나의 판정. ("block" 또는 "found", 이유) / ("pass" 또는 "clean", "") / None(판정이 없는 리뷰).
 
     block과 pass는 gate:review 표식으로 적은 판정이고, found와 clean은 자동 리뷰에 막을 지적이 있는지다. 신뢰하는 작성자의 리뷰만 읽는다.
+    푸는 판정(pass, clean)은 본문 끝에 따로 적은 표식만 믿는다. 문서의 예문을 인용한 리뷰가 막음을 풀지 않게.
+    막는 판정은 어디에 있든 읽는다. 표식 뒤에 서명이 붙어도 놓치지 않는다. 잘못 읽어도 사람이 볼 뿐이다.
     """
     body = review.get("body") or ""
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
-    marks = REVIEW_MARK.findall(body)
+    lines = [line for line in body.splitlines() if line.strip()]
+    ending = []
+    while lines and MARK_LINE.fullmatch(lines[-1]):
+        ending.append(lines.pop())
+    alone = "\n".join(ending + [line for line in lines if MARK_LINE.fullmatch(line)])
+    ending = "\n".join(ending)
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
-    if marks:
-        return ("block", found) if "block" in marks else ("pass", "")
-    if AUTO_REVIEW_MARK.search(body):
-        return ("found", found) if found else ("clean", "")
-    return None
+    if "block" in REVIEW_MARK.findall(alone):
+        return "block", found
+    if "pass" in REVIEW_MARK.findall(ending):
+        return "pass", ""
+    if found and AUTO_REVIEW_MARK.search(body):
+        return "found", found
+    return ("clean", "") if AUTO_REVIEW_MARK.search(ending) else None
 
 
-def review_block(reviews, trusted):
-    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 이유) 또는 None. 판정이 있는 리뷰가 없으면 막지 않는다.
+def commit_order(commits, head):
+    """newer(a, b): 커밋 a가 b보다 나중인가. 확실하지 않으면 아니라고 본다(그러면 막음이 남는다).
+
+    리뷰가 올라온 순서는 커밋 순서가 아니다. 앞 커밋의 리뷰가 늦게 올라올 수 있다. PR의 커밋 목록에 없는 커밋은 고쳐 쓴 옛 기록이다.
+    GitHub은 커밋을 250개까지만 준다. 그만큼 많으면 못 본 커밋이 있을 수 있어 head만 나중으로 친다.
+    """
+    rank = {item.get("sha"): index for index, item in enumerate(commits)} if len(commits) < 250 else {}
+    rank[head] = len(commits)
+
+    def newer(a, b):
+        if a not in rank or a == b:
+            return False
+        return rank[a] > rank[b] if b in rank else a == head or len(commits) < 250
+    return newer
+
+
+def review_block(reviews, trusted, newer):
+    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 판정, 이유) 또는 None. 판정이 있는 리뷰가 없으면 막지 않는다.
 
     새 커밋이 올라왔다는 것만으로는 풀지 않는다. 기본 브랜치를 합친 커밋도 새 커밋이라, 그러면 고치지 않은 지적이 사라진다.
-    pass 표식은 앞의 막음을 모두 푼다. 막을 지적이 없는 자동 리뷰는 다른 커밋에 남긴 자동 리뷰의 막음만 푼다. 같은 커밋에
-    덧붙인 것은 고친 결과가 아니고, 표식으로 막은 리뷰는 다른 리뷰어의 것일 수 있어서다.
+    pass 표식은 그 커밋까지의 앞선 막음을 모두 푼다. 막을 지적이 없는 자동 리뷰는 그보다 앞 커밋에 남긴 자동 리뷰의 막음만 푼다.
+    같은 커밋에 덧붙인 것은 고친 결과가 아니고, 표식으로 막은 리뷰는 다른 리뷰어의 것일 수 있어서다.
     """
-    marked = found = None
-    for review in reviews:  # GitHub은 오래된 것부터 준다
-        verdict = review_verdict(review, trusted)
-        if not verdict:
-            continue
-        kind, why = verdict
-        if kind == "block":
-            marked = (review, why)
-        elif kind == "found":
-            found = (review, why)
+    held, clean = [], []
+    for review in reviews:  # GitHub은 올라온 순서로 준다
+        kind, why = review_verdict(review, trusted) or (None, "")
+        commit = review.get("commit_id")
+        if kind in ("block", "found"):
+            held.append((review, kind, why))
         elif kind == "pass":
-            marked = found = None
-        elif found and review.get("commit_id") != found[0].get("commit_id"):
-            found = None
-    return marked or found
+            held = [item for item in held if item[0].get("commit_id") != commit and not newer(commit, item[0].get("commit_id"))]
+        elif kind == "clean":
+            clean.append(commit)
+    held = [item for item in held if item[1] == "block" or not any(newer(commit, item[0].get("commit_id")) for commit in clean)]
+    return held[-1] if held else None
+
+
+def review_stop(repo, pr, cfg):
+    """리뷰가 이 PR의 머지를 막는가. (sweep 표에 적을 짧은 말, 코멘트에 적을 메모) 또는 None."""
+    endpoint = pull_endpoint(repo, pr["number"])
+    reviews = gh(endpoint + "/reviews?per_page=100", paginate=True)
+    if changes_requested(reviews):
+        return "변경 요청 있음", "변경 요청 리뷰가 남아 있어서 머지하지 않아요. 사람이 보고 머지해 주세요."
+    if not any((review_verdict(review, cfg.trusted) or ("",))[0] in ("block", "found") for review in reviews):
+        return None  # 막은 적이 없으면 커밋 순서를 물어볼 것도 없다
+    held = review_block(reviews, cfg.trusted, commit_order(gh(endpoint + "/commits?per_page=100", paginate=True), pr["head"]))
+    if not held:
+        return None
+    review, kind, why = held
+    link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
+    todo = ("고친 뒤 본문이 `<!-- gate:review pass -->`로 끝나는 리뷰가 달리면 다시 확인해요." if kind == "block"
+            else "고친 커밋을 새로 리뷰해 막을 지적이 없으면 다시 확인해요.")
+    return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. {todo} "
+                       "그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
 
 
 def merge_ready(repo, pr, cfg, ci=None):
     """auto인 PR을 지금 머지해도 되는가. (준비됨, sweep 표에 적을 짧은 말, 코멘트에 적을 메모)"""
-    reviews = gh(pull_endpoint(repo, pr["number"]) + "/reviews?per_page=100", paginate=True)
-    if changes_requested(reviews):
-        return False, "변경 요청 있음", "변경 요청 리뷰가 남아 있어서 머지하지 않아요. 사람이 보고 머지해 주세요."
-    held = review_block(reviews, cfg.trusted)
-    if held:
-        review, why = held
-        link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
-        return False, "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. "
-                                 "고친 커밋을 새로 리뷰해 막을 지적이 없으면 다시 확인해요. 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
+    stop = review_stop(repo, pr, cfg)  # CI를 기다리는 동안에도 막혔다고 알리려고 먼저 본다. 머지 직전에 merge_now가 다시 본다
+    if stop:
+        return False, *stop
     ci = ci or ci_status(repo, pr["head"])
     if ci == "pending":
         return False, f"CI {ci}", "CI를 기다려요. CI가 끝날 때마다 다시 확인해서, 모두 통과하면 머지해요."
@@ -786,6 +823,9 @@ def refusal(repo, pr, answer):
     except GateError:
         now = {}
     answer = re.sub(r"^gh 실패 \(exit \d+\):\s*(?:gh:\s*)?", "", str(answer))
+    if len(answer) > ANSWER_LIMIT:
+        print(f"GitHub의 답 전체: {answer}")
+        answer = f"{answer[:ANSWER_LIMIT]} … 전체는 이 실행의 기록에 있어요"
     state, base = now.get("mergeable_state"), pr.get("base_ref") or "기본 브랜치"
     if now.get("merged"):
         return "이미 머지됨", "다른 곳에서 먼저 머지했어요."
@@ -808,7 +848,13 @@ def refusal(repo, pr, answer):
 
 
 def merge_now(repo, pr, cfg):
-    """분류한 그 커밋을 머지한다. head SHA를 실어 보내서, 그 사이 새 커밋이 오면 GitHub이 거절한다. (머지함, 짧은 말, 메모)"""
+    """분류한 그 커밋을 머지한다. head SHA를 실어 보내서, 그 사이 새 커밋이 오면 GitHub이 거절한다. (머지함, 짧은 말, 메모)
+
+    CI를 보는 사이 막는 리뷰가 올라왔을 수 있어, 요청 바로 앞에서 리뷰를 한 번 더 본다.
+    """
+    stop = review_stop(repo, pr, cfg)
+    if stop:
+        return False, *stop
     try:
         done = gh(pull_endpoint(repo, pr["number"]) + "/merge", method="PUT",
                   data={"sha": pr["head"], "merge_method": cfg.method})
