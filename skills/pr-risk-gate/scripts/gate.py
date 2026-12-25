@@ -5,7 +5,6 @@ Python 3.11+ (표준 라이브러리만). 로컬 명령은 Git, GitHub 명령은
 """
 import argparse
 import base64
-import html
 import json
 import os
 import re
@@ -14,6 +13,7 @@ import sys
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
+from itertools import takewhile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -138,10 +138,11 @@ DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 KST = timezone(timedelta(hours=9))
 # 막는 독립 리뷰. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
 # <!-- gate:review block --> 표식이 있거나, 자동 리뷰의 표식(dot-automatic-review)이 있고 [P0]~[P2] 지적이 있으면 막는다. [P3]은 막지 않는다.
-# 표식은 한 줄에 따로 적은 진짜 주석만 읽는다. 인용(>)이나 글 속의 표식은 아니고, 코드 블록 안의 예문은 written()이 가린다.
-BLOCK_MARK = re.compile(r"^<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->(?=[ \t\r]*$)", re.MULTILINE)
-AUTO_REVIEW_MARK = re.compile(r"^<!--[ \t]*dot-automatic-review:[^\n]*?-->(?=[ \t\r]*$)", re.MULTILINE)
-WITH_TEXT = "application/vnd.github.full+json"  # body와 함께 body_text도 받는다
+# 표식은 본문의 맨 앞이나 맨 끝에 한 줄로 적은 것만 읽는다. 사용법을 설명하는 예문은 글 가운데나 코드 블록 안에 있어서,
+# Markdown을 해석하지 않아도 섞이지 않는다.
+BLOCK_MARK = re.compile(r"<!--\s*gate:review\s+block\b.*-->")
+AUTO_REVIEW_MARK = re.compile(r"<!--\s*dot-automatic-review:.*-->")
+COMMENT_LINE = re.compile(r"<!--.*-->\s*")
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
@@ -621,10 +622,8 @@ def local_pr(repo, base, head="HEAD"):
             "head": head_sha, "base_sha": base_sha, "base": base, "labels": [], "files": files}
 
 
-def gh(endpoint, *, paginate=None, method="GET", data=None, accept=None):
+def gh(endpoint, *, paginate=None, method="GET", data=None):
     args = ["gh", "api", "--method", method, endpoint]
-    if accept:
-        args += ["--header", f"Accept: {accept}"]
     if paginate:
         args += ["--paginate", "--slurp"]
     if data is not None:
@@ -739,14 +738,10 @@ def changes_requested(reviews):
     return "CHANGES_REQUESTED" in latest.values()
 
 
-def written(mark, review):
-    """이 표식이 진짜 주석으로 적혔는가. GitHub이 화면에 그린 글(body_text)에는 주석은 없고 코드로 적은 예문은 보인다.
-
-    그래서 Markdown을 직접 해석하지 않고, 본문에 적힌 수가 화면에 보이는 수보다 많으면 진짜로 센다. 화면의 글이 없으면 모두 진짜로 센다.
-    """
-    body, shown = (review.get(key) or "" for key in ("body", "body_text"))
-    plain = html.unescape  # 글에는 <를 &lt;로 적어도 화면에는 <로 보인다. 양쪽을 같은 모양으로 맞춰 센다
-    return any(plain(body).count(plain(text)) > plain(shown).count(plain(text)) for text in mark.findall(body))
+def edge_marks(body):
+    """본문의 맨 앞과 맨 끝에 이어서 적은 주석 줄. 빈 줄은 건너뛴다."""
+    lines = [line for line in body.splitlines() if line.strip()]
+    return [line for side in (lines, reversed(lines)) for line in takewhile(COMMENT_LINE.fullmatch, side)]
 
 
 def review_finding(review, trusted):
@@ -755,7 +750,8 @@ def review_finding(review, trusted):
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
-    return found if written(BLOCK_MARK, review) or (found and written(AUTO_REVIEW_MARK, review)) else None
+    marks = edge_marks(body)
+    return found if any(map(BLOCK_MARK.match, marks)) or (found and any(map(AUTO_REVIEW_MARK.match, marks))) else None
 
 
 def moved_on(repo, base, old, new):
@@ -787,7 +783,7 @@ def review_block(repo, pr, reviews, trusted):
 
 def review_stop(repo, pr, cfg):
     """리뷰가 이 PR의 머지를 막는가. (sweep 표에 적을 짧은 말, 코멘트에 적을 메모) 또는 None."""
-    reviews = gh(pull_endpoint(repo, pr["number"]) + "/reviews?per_page=100", paginate=True, accept=WITH_TEXT)
+    reviews = gh(pull_endpoint(repo, pr["number"]) + "/reviews?per_page=100", paginate=True)
     if changes_requested(reviews):
         return "변경 요청 있음", "변경 요청 리뷰가 남아 있어서 머지하지 않아요. 사람이 보고 머지해 주세요."
     held = review_block(repo, pr, reviews, cfg.trusted)
