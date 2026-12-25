@@ -13,7 +13,6 @@ import sys
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -728,17 +727,16 @@ def review_finding(review, trusted):
     return found if BLOCK_MARK.search(body) or (found and AUTO_REVIEW_MARK.search(body)) else None
 
 
-@lru_cache(maxsize=None)
-def own_commits(repo, base, sha):
-    """이 커밋까지 PR이 더한 커밋. 다른 브랜치를 합친 커밋은 뺀다. 그래서 기본 브랜치를 합치기만 하면 늘지 않는다."""
-    commits = gh(f"repos/{repo}/compare/{quote(base, safe='/')}...{sha}")["commits"]
-    return {commit["sha"] for commit in commits if len(commit["parents"]) == 1}
-
-
 def moved_on(repo, base, old, new):
-    """old를 본 리뷰 뒤에 PR이 커밋을 더했는가. 비교하지 못하면 아니라고 본다(그러면 막음이 남는다)."""
+    """old를 본 리뷰 뒤에 PR이 커밋을 더했는가. 비교하지 못하면 아니라고 본다(그러면 막음이 남는다).
+
+    리뷰 뒤에 생겼고 기본 브랜치에는 없는 커밋을 찾는다. 병합 커밋은 세지 않지만, 그 커밋이 다른 브랜치에서 가져온 수정은 센다.
+    """
+    def added(since):
+        commits = gh(f"repos/{repo}/compare/{quote(since, safe='/')}...{new}?per_page=100", paginate="commits")
+        return {commit["sha"] for commit in commits if len(commit["parents"]) == 1}
     try:
-        return old != new and not own_commits(repo, base, new) <= own_commits(repo, base, old)
+        return old != new and bool(added(old) & added(base))
     except (GateError, KeyError, TypeError):
         return False
 

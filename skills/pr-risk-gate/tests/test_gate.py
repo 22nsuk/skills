@@ -707,7 +707,7 @@ class FakeGitHub:
         self.runs, self.reviews, self.before = {}, {}, []  # 커밋별 Actions 실행 / PR별 리뷰 / (경로 조각, 할 일)
         self.comments, self.calls, self.repo_labels, self.graphql_error = [], [], [], None
         self.read_only, self.merge_error, self.merged = False, None, []
-        self.compared = {}  # head별로 기본 브랜치에 없는 커밋. "merge"로 시작하면 다른 브랜치를 합친 커밋이다
+        self.compared = {}  # (앞, 뒤): 뒤에만 있는 커밋. "merge"로 시작하면 병합 커밋이다
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
         self.review_md = None  # 기본 브랜치의 REVIEW.md 내용. None이면 파일이 없다(404)
@@ -750,10 +750,11 @@ class FakeGitHub:
                     return [min(landed, key=lambda item: item["merged_at"])]
                 return [item for item in linked if item.get("merged_at") or item["state"] == "open"]
             if "/compare/" in endpoint:
-                commits = self.compared.get(endpoint.rsplit("...", 1)[1], [])
+                assert paginate == "commits", endpoint  # 한 쪽만 읽으면 250개에서 잘린다
+                commits = self.compared.get(tuple(endpoint.split("/compare/")[1].split("?")[0].split("...")), [])
                 if isinstance(commits, Exception):
                     raise commits
-                return {"commits": [{"sha": name, "parents": [{}] * (2 if name.startswith("merge") else 1)} for name in commits]}
+                return [{"sha": name, "parents": [{}] * (2 if name.startswith("merge") else 1)} for name in commits]
             if "/check-runs" in endpoint:
                 state = self.checks.get(endpoint.split("/commits/")[1].split("/")[0], "success")
                 if isinstance(state, list):
@@ -903,7 +904,6 @@ class GitHubSide(unittest.TestCase):
         self.enterContext(mock.patch.object(gate, "UNTRUSTED_EVENT", False))
 
     def use(self, fake):
-        gate.own_commits.cache_clear()
         for name in ("gh", "graphql"):
             patcher = mock.patch.object(gate, name, getattr(fake, name))
             patcher.start()
@@ -1095,8 +1095,7 @@ class GitHubSide(unittest.TestCase):
         self.assertIn("막고 있어서", fake.comment(2))
         # 고친 커밋이 올라오면 새 리뷰가 없어도 풀린다.
         fake.checks[sha(2)] = "success"
-        fake.compared = {"a": ["c1"], sha(2): ["c1", "c2"]}
-        gate.own_commits.cache_clear()
+        fake.compared = {("a", sha(2)): ["c2"], ("main", sha(2)): ["c1", "c2"]}
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertEqual(fake.merged[-1], (2, sha(2), "squash"))
 
@@ -1121,10 +1120,17 @@ class GitHubSide(unittest.TestCase):
 
     def test_a_new_commit_clears_a_block_but_merging_the_base_does_not(self):
         fake = self.use(FakeGitHub([]))
-        fake.compared = {"b": ["c1", "c2"], "main": ["c1", "c2", "merge1"], "again": ["c1", "c2", "merge1", "merge2"],
-                         "landed": ["c2", "merge1"],  # c1이 기본 브랜치에 따로 들어간 뒤 합쳤다. PR의 diff는 줄지만 고친 것은 없다
-                         "fix": ["c1", "c2", "c3"], "both": ["c1", "c2", "merge1", "c3"], "amended": ["c1", "c4"],
-                         "gone": gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")}
+        # b는 리뷰가 본 커밋이고, PR은 그때까지 c1·c2를 더했다. m1·m2는 기본 브랜치의 커밋이다. head마다 (b 뒤의 커밋, main에 없는 커밋)
+        heads = {"merged": (["m1", "merge1"], ["c1", "c2", "merge1"]),
+                 "again": (["m1", "merge1", "m2", "merge2"], ["c1", "c2", "merge1", "merge2"]),
+                 "landed": (["m1", "merge1"], ["c2", "merge1"]),  # c1이 기본 브랜치에 따로 들어간 뒤 합쳤다
+                 "reset": ([], ["c1"]),  # 커밋을 덜어 내기만 했다
+                 "fix": (["c3"], ["c1", "c2", "c3"]), "both": (["m1", "c3", "merge1"], ["c1", "c2", "c3", "merge1"]),
+                 "pulled": (["c3", "merge1"], ["c1", "c2", "c3", "merge1"]),  # 고친 브랜치를 합쳤다
+                 "amended": (["c4"], ["c1", "c4"])}
+        for head, (after, own) in heads.items():
+            fake.compared.update({("b", head): after, ("main", head): own})
+        fake.compared["gone", "fix"] = gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")
 
         def held(head, *reviews):
             return bool(gate.review_block("o/r", {"base_ref": "main", "head": head}, reviews, CFG.trusted))
@@ -1132,13 +1138,13 @@ class GitHubSide(unittest.TestCase):
         self.assertFalse(held("b"))  # 리뷰가 없으면 막지 않는다
         self.assertTrue(held("b", block))
         self.assertFalse(fake.calls)  # 막는 리뷰가 없거나 head를 본 리뷰면 비교할 것도 없다
-        for head in ("main", "again", "landed"):
+        for head in ("merged", "again", "landed", "reset"):
             self.assertTrue(held(head, block), head)
-        for head in ("fix", "both", "amended"):
+        for head in ("fix", "both", "pulled", "amended"):
             self.assertFalse(held(head, block), head)
             self.assertTrue(held(head, block, review("[P1] 새 문제", head)), head)
         # 올라온 순서나 깨끗한 리뷰는 상관없다. 새 커밋이 올라오지 않은 막는 리뷰가 있는지만 본다.
-        self.assertTrue(held("main", review("문제 없음", "main"), block, review("문제 없음", "main")))
+        self.assertTrue(held("merged", review("문제 없음", "merged"), block, review("문제 없음", "merged")))
         self.assertTrue(held("fix", review("[P2] x", "gone")))  # 비교하지 못하면 사람이 본다
 
     def test_what_counts_as_a_blocking_review(self):
