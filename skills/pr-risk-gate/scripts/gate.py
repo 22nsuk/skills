@@ -13,13 +13,15 @@ import sys
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 
 VERSION = "1.9.0"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
-# Actions가 pull_request나 pull_request_review로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이라 머지(merge 명령)는 하지 않는다.
-UNTRUSTED_EVENT = os.environ.get("GITHUB_EVENT_NAME") in ("pull_request", "pull_request_review")
+# Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이라 머지(merge 명령)는 하지 않는다.
+UNTRUSTED_EVENT = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
 BOT = os.environ.get("PR_GATE_BOT", "github-actions[bot]")
 # 분류 워크플로와 병합 워크플로의 job 이름과 파일. CI 통과를 볼 때 게이트 자신은 세지 않는다.
 OWN_CHECKS = ("pr-risk-gate", "pr-risk-gate-merge")
@@ -134,15 +136,11 @@ STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
 DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # 표식에 적고 사람에게 보이는 시각의 시간대. GitHub이 주는 시각(merged_at 등)은 UTC다.
 KST = timezone(timedelta(hours=9))
-# 독립 리뷰의 판정. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
-#   <!-- gate:review block -->  막음      <!-- gate:review pass -->  막지 않음(앞의 막음을 푼다. 본문 끝에 있을 때만)
-# 이 표식이 없어도 자동 리뷰의 표식(dot-automatic-review)이 있으면 지적의 심각도로 읽는다. [P0]~[P2]는 막고 [P3]은 막지 않는다.
-# 막는 표식은 넓게 읽고(뒤에 글이 붙어도), 푸는 표식은 정한 꼴 그대로만 읽는다. 잘못 읽어도 "사람이 본다"로 끝나게.
-BLOCK_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->")
-PASS_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+pass[ \t]*-->")
-AUTO_REVIEW_MARK = re.compile(r"<!--[ \t]*dot-automatic-review:([^\n]*?)-->")
-MARK_LINE = re.compile(r"(?:<!--(?:(?!-->).)*-->[ \t]*)+")  # 줄 처음부터 표식(주석)만 있는 줄. 인용(>), 목록, 글 속의 예문은 아니다
-FENCE = re.compile(r"([ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})(.*)")  # 코드 블록을 여닫을 수 있는 줄
+# 막는 독립 리뷰. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
+# <!-- gate:review block --> 표식이 있거나, 자동 리뷰의 표식(dot-automatic-review)이 있고 [P0]~[P2] 지적이 있으면 막는다. [P3]은 막지 않는다.
+# 표식은 줄 처음부터 따로 적은 것만 읽는다. 인용(>)이나 글 속의 예문은 아니다.
+BLOCK_MARK = re.compile(r"^<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->", re.MULTILINE)
+AUTO_REVIEW_MARK = re.compile(r"^<!--[ \t]*dot-automatic-review:[^\n]*?-->", re.MULTILINE)
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
@@ -721,77 +719,43 @@ def changes_requested(reviews):
     return "CHANGES_REQUESTED" in latest.values()
 
 
-def ends_in_code(lines):
-    """본문 끝이 코드 블록 안일 수 있는가. 확실하지 않으면 그렇다고 본다(그러면 막음을 풀지 않는다).
-
-    Markdown을 다 해석하지 않는다. 들여쓰기가 같은 두 줄로 여닫고, 그 사이의 줄이 그보다 왼쪽에 있지 않은 코드 블록만 닫혔다고
-    본다. 목록 기호나 인용과 한 줄에 있는 코드 블록은 어디서 끝나는지 여기서 가리지 않는다.
-    """
-    opened = None
-    for line in lines:
-        fence = FENCE.fullmatch(line)
-        if opened:
-            indent, marks = opened
-            if not line.startswith(indent):
-                return True
-            if fence and fence[1] == indent and fence[2].startswith(marks) and not fence[3].strip():
-                opened = None
-        elif fence:
-            if fence[1].strip():
-                return True
-            opened = fence[1], fence[2]
-    return opened is not None
-
-
-def review_verdict(review, trusted):
-    """리뷰 하나의 판정. ("block" 또는 "found", 이유) / ("pass" 또는 "clean", "") / None(판정이 없는 리뷰).
-
-    block과 pass는 gate:review 표식으로 적은 판정이고, found와 clean은 자동 리뷰에 막을 지적이 있는지다. 신뢰하는 작성자의 리뷰만 읽는다.
-    막는 쪽은 넓게 읽는다. 따로 적은 줄이면 코드 블록 안이어도 막는다. 푸는 쪽은 좁게 읽는다. 표식이 본문 끝에 있고, 코드 블록
-    안일 수 없고, 막을 지적이 함께 없고, 자동 리뷰면 표식에 적힌 커밋이 리뷰가 달린 커밋과 같아야 한다.
-    """
+def review_finding(review, trusted):
+    """이 리뷰가 막는 이유. 지적의 심각도("P1, P2")나 표식만 있으면 "". 막지 않으면 None. 신뢰하는 작성자의 리뷰만 읽는다."""
+    body = review.get("body") or ""
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
-    body = review.get("body") or ""
-    lines = [line for line in re.split(r"\r\n?|\n", body) if line.strip()]
-    alone = "\n".join(line for line in lines if MARK_LINE.fullmatch(line))
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
-    if BLOCK_MARK.search(alone):
-        return "block", found
-    if found:
-        return ("found", found) if AUTO_REVIEW_MARK.search(alone) else None
-    ending = []
-    while lines and MARK_LINE.fullmatch(lines[-1]):
-        ending.append(lines.pop())
-    ending = "\n".join(ending)
-    automatic = AUTO_REVIEW_MARK.findall(ending)
-    if ends_in_code(lines) or any(f"head={review.get('commit_id')}" not in text.split() for text in automatic):
-        return None
-    if PASS_MARK.search(ending):
-        return "pass", ""
-    return ("clean", "") if automatic else None
+    return found if BLOCK_MARK.search(body) or (found and AUTO_REVIEW_MARK.search(body)) else None
 
 
-def review_block(reviews, trusted, head):
-    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 판정, 이유) 또는 None. 막은 리뷰가 없으면 막지 않는다.
+@lru_cache(maxsize=None)
+def change(repo, base, sha):
+    """기본 브랜치와 갈라진 뒤 이 커밋까지 바꾼 내용. 파일마다 더하고 뺀 줄만 본다(기본 브랜치가 나아가면 줄 번호와 주변 줄은 달라진다)."""
+    files = gh(f"repos/{repo}/compare/{quote(base, safe='/')}...{sha}")["files"]
+    return sorted((item["filename"], item["status"],
+                   [line for line in item["patch"].splitlines() if line[:1] in ("+", "-")] if item.get("patch") else [item.get("sha")])
+                  for item in files)
 
-    한 번 막힌 PR은 지금 head를 본 리뷰만 푼다. 새 커밋이 올라왔다는 것만으로 풀면 기본 브랜치를 합치기만 해도 고치지 않은 지적이
-    사라진다. 다른 커밋의 리뷰로 풀면 늦게 올라온 앞 커밋의 리뷰나 고쳐 쓴 기록에 속는다. 커밋의 앞뒤는 확실히 알 수 없다.
-    head의 pass 표식은 앞 커밋의 막음과, 같은 head에 먼저 올라온 막음을 푼다. head의 깨끗한 자동 리뷰는 앞 커밋에 남긴 자동 리뷰의
-    막음만 푼다. 같은 커밋에 덧붙인 것은 고친 결과가 아니고, 표식으로 막은 리뷰는 다른 리뷰어의 것일 수 있어서다.
+
+def same_change(repo, base, old, new):
+    """두 커밋에서 PR의 내용이 같은가. 기본 브랜치를 합치거나 rebase만 했으면 같다. 비교하지 못하면 같다고 본다(그러면 막음이 남는다)."""
+    try:
+        return old == new or change(repo, base, old) == change(repo, base, new)
+    except (GateError, KeyError, TypeError):
+        return True
+
+
+def review_block(repo, pr, reviews, trusted):
+    """지금 내용을 막고 있는 독립 리뷰. (리뷰, 이유) 또는 None.
+
+    리뷰는 자기가 본 내용만 막는다. PR의 내용이 바뀌면 지적을 고친 것으로 보고 다시 CI만 본다. 푸는 데 새 리뷰가 필요하지 않다.
+    리뷰가 늘 달리는 것은 아니어서, 필요하게 하면 고친 PR이 멈춘다. 내용이 그대로면 새 커밋이어도 막음이 남는다.
     """
-    held, cleared = [], set()
-    for review in reviews:  # GitHub은 올라온 순서로 준다
-        kind, why = review_verdict(review, trusted) or (None, "")
-        here = review.get("commit_id") == head
-        if kind in ("block", "found"):
-            held.append((review, kind, why, here))
-        elif kind == "pass" and here:
-            held, cleared = [], {"block", "found"}
-        elif kind == "clean" and here:
-            cleared.add("found")
-    held = [item[:3] for item in held if item[3] or item[1] not in cleared]
-    return held[-1] if held else None
+    for review in reversed(reviews):
+        why = review_finding(review, trusted)
+        if why is not None and same_change(repo, pr["base_ref"], review.get("commit_id"), pr["head"]):
+            return review, why
+    return None
 
 
 def review_stop(repo, pr, cfg):
@@ -799,15 +763,13 @@ def review_stop(repo, pr, cfg):
     reviews = gh(pull_endpoint(repo, pr["number"]) + "/reviews?per_page=100", paginate=True)
     if changes_requested(reviews):
         return "변경 요청 있음", "변경 요청 리뷰가 남아 있어서 머지하지 않아요. 사람이 보고 머지해 주세요."
-    held = review_block(reviews, cfg.trusted, pr["head"])
+    held = review_block(repo, pr, reviews, cfg.trusted)
     if not held:
         return None
-    review, kind, why = held
+    review, why = held
     link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
-    todo = ("고친 뒤, PR의 마지막 커밋에 본문이 `<!-- gate:review pass -->`로 끝나는 리뷰가 달리면 다시 확인해요." if kind == "block"
-            else "고친 뒤, PR의 마지막 커밋을 새로 리뷰해 막을 지적이 없으면 다시 확인해요.")
-    return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. {todo} "
-                       "그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
+    return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. "
+                       "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요. 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
 
 
 def merge_ready(repo, pr, cfg, ci=None):
@@ -1088,7 +1050,7 @@ def run_merge(repo, head, cfg, *, post):
     다시 분류하기 전에 CI가 끝나면 새 커밋이 머지될 수 있다. 여기서는 판정한 커밋만 머지한다.
     """
     if UNTRUSTED_EVENT:
-        raise GateError("merge는 pull_request와 pull_request_review 이벤트에서 돌지 않아요. 그때 워크플로 파일은 PR 쪽 사본이에요. "
+        raise GateError("merge는 pull_request 이벤트에서 돌지 않아요. 그때 워크플로 파일은 PR 쪽 사본이에요. "
                         "병합 워크플로(workflow_run)에서 부르세요.")
     if not REPO_NAME.fullmatch(repo) or not re.fullmatch(r"[0-9a-f]{40}", head):
         raise GateError("OWNER/REPO 형식의 저장소 이름과 커밋 SHA 40자리가 필요해요.")

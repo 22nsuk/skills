@@ -707,6 +707,7 @@ class FakeGitHub:
         self.runs, self.reviews, self.before = {}, {}, []  # 커밋별 Actions 실행 / PR별 리뷰 / (경로 조각, 할 일)
         self.comments, self.calls, self.repo_labels, self.graphql_error = [], [], [], None
         self.read_only, self.merge_error, self.merged = False, None, []
+        self.compared = {}  # 커밋별로 PR이 바꾼 내용: [(파일, patch)]. 없는 커밋은 모두 같은 내용이다
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
         self.review_md = None  # 기본 브랜치의 REVIEW.md 내용. None이면 파일이 없다(404)
@@ -748,6 +749,11 @@ class FakeGitHub:
                 if landed:
                     return [min(landed, key=lambda item: item["merged_at"])]
                 return [item for item in linked if item.get("merged_at") or item["state"] == "open"]
+            if "/compare/" in endpoint:
+                files = self.compared.get(endpoint.rsplit("...", 1)[1], [])
+                if isinstance(files, Exception):
+                    raise files
+                return {"files": [{"filename": name, "status": "modified", "sha": patch, "patch": patch} for name, patch in files]}
             if "/check-runs" in endpoint:
                 state = self.checks.get(endpoint.split("/commits/")[1].split("/")[0], "success")
                 if isinstance(state, list):
@@ -897,6 +903,7 @@ class GitHubSide(unittest.TestCase):
         self.enterContext(mock.patch.object(gate, "UNTRUSTED_EVENT", False))
 
     def use(self, fake):
+        gate.change.cache_clear()
         for name in ("gh", "graphql"):
             patcher = mock.patch.object(gate, name, getattr(fake, name))
             patcher.start()
@@ -1086,9 +1093,10 @@ class GitHubSide(unittest.TestCase):
         fake.checks[sha(2)] = "pending"
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertIn("막고 있어서", fake.comment(2))
-        # 고친 커밋의 리뷰에 막을 지적이 없으면 풀린다.
+        # 고친 커밋이 올라오면 새 리뷰가 없어도 풀린다.
         fake.checks[sha(2)] = "success"
-        fake.reviews[2].append(review("기존 P2 해소.", sha(2)))
+        fake.compared = {"a": [("README.md", "+고치기 전")], sha(2): [("README.md", "+고친 뒤")]}
+        gate.change.cache_clear()
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertEqual(fake.merged[-1], (2, sha(2), "squash"))
 
@@ -1111,70 +1119,45 @@ class GitHubSide(unittest.TestCase):
                 self.assertEqual(reads, [[], [late]])
                 self.assertFalse(fake.did("PUT"))
 
-    def test_only_a_review_of_the_current_head_clears_a_block(self):
-        def held(*reviews, head="c"):
-            return bool(gate.review_block(reviews, CFG.trusted, head))
-        block, passed = review("[P2] x", "b"), "<!-- gate:review pass -->"
-        for commit in ("a", "b", "z"):  # 앞 커밋, 막은 그 커밋, 기록을 고쳐 써 사라진 커밋
-            self.assertTrue(held(block, review("문제 없음", commit)))
-            self.assertTrue(held(block, review(passed, commit, auto=False)))
-        # amend: A는 깨끗했고 B에서 막혔다. B를 고쳐 쓴 C는 아직 아무도 보지 않았다.
-        self.assertTrue(held(review("문제 없음", "a"), block))
-        self.assertFalse(held(review("문제 없음", "a"), block, review("해소", "c")))
-        # 풀린 뒤 기본 브랜치를 합친 새 head도 다시 리뷰해야 한다. 막힌 적이 없는 PR은 리뷰를 기다리지 않는다.
-        self.assertTrue(held(block, review("해소", "c"), head="d"))
-        self.assertFalse(held(review("문제 없음", "c"), head="d"))
-        # head의 판정은 앞 커밋의 막음이 늦게 올라와도 그대로다. head의 막음은 앞 커밋의 리뷰가 늦게 올라와도 남는다.
-        for clear in (review("문제 없음", "c"), review(passed, "c", auto=False)):
-            self.assertFalse(held(clear, block))
-        self.assertFalse(held(review(passed, "c", auto=False), review("<!-- gate:review block -->", "b", auto=False)))
-        self.assertTrue(held(review("[P2] x", "c"), review("문제 없음", "a")))
-        self.assertTrue(held(review(passed, "c", auto=False), review("[P2] 새로 찾음", "c")))
+    def test_a_review_blocks_only_the_content_it_saw(self):
+        fake = self.use(FakeGitHub([]))
+        first = "@@ -1,2 +1,2 @@\n 주변\n-전\n+후"
+        fake.compared = {"b": [("a.py", first)],
+                         "main": [("a.py", "@@ -9,2 +9,2 @@\n 달라진 주변\n-전\n+후")],  # 기본 브랜치만 합쳤다. 줄 번호와 주변 줄만 다르다
+                         "fix": [("a.py", first + "\n+고침")], "more": [("a.py", first), ("b.py", first)],
+                         "gone": gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")}
 
-    def verdict(self, text, **extra):
-        return (gate.review_verdict(review(text, "a", **extra), CFG.trusted) or (None,))[0]
+        def held(head, *reviews):
+            return bool(gate.review_block("o/r", {"base_ref": "main", "head": head}, reviews, CFG.trusted))
+        block = review("[P2] x", "b")
+        self.assertFalse(held("b"))  # 리뷰가 없으면 막지 않는다
+        self.assertFalse(fake.calls)  # 막는 리뷰가 없거나 head를 본 리뷰면 비교할 것도 없다
+        self.assertTrue(held("b", block))
+        self.assertFalse(fake.calls)
+        self.assertTrue(held("main", block))
+        for head in ("fix", "more"):
+            self.assertFalse(held(head, block))
+            self.assertTrue(held(head, block, review("[P1] 새 문제", head)))
+        # 올라온 순서나 다른 커밋의 깨끗한 리뷰는 상관없다. 그 내용을 막은 리뷰가 있는지만 본다.
+        self.assertTrue(held("fix", review("[P2] x", "fix"), review("문제 없음", "b")))
+        self.assertTrue(held("main", review("문제 없음", "a"), block, review("문제 없음", "a")))
+        self.assertFalse(held("fix", review("문제 없음", "fix"), block))
+        self.assertTrue(held("fix", review("[P2] x", "gone")))  # 비교하지 못하면 사람이 본다
 
-    def test_a_quoted_or_unclear_pass_never_clears_a_block(self):
-        passed = "<!-- gate:review pass -->"
-        fences = (f"```\n{passed}\n```", f"```html\n{passed}", f"~~~\n```\n{passed}\n~~~", f"````\n```\n{passed}\n````", f"> ```\n> {passed}",
-                  f"- ```\n  {passed}\n  ```", f"```\n- ```\n{passed}", f"```\n> ```\n{passed}", f"```\n     ```\n{passed}",
-                  # 인용이나 목록이 끝나며 앞의 코드 블록도 끝나고, 다음 ```가 새 코드 블록을 연다
-                  f"> ```\n```\n{passed}", f"- ```\n```\n{passed}", f"- x\n  ```\n```\n{passed}", f"- x\n  ```\ny\n  ```\n{passed}")
-        for quoted in (f"문서의 `{passed}` 설명", f"> {passed}", f"{passed}\n\n이 예문은 틀렸습니다", *fences):
-            with self.subTest(quoted=quoted):
-                self.assertIsNone(self.verdict(quoted, auto=False))
-                self.assertEqual(self.verdict(f"[P2] 문제\n\n{quoted}"), "found")
-        for unclear in ("pass?", "pass (대기)", "pass-pending", "passed", "pass verdict=block"):
-            self.assertIsNone(self.verdict(f"<!-- gate:review {unclear} -->", auto=False), unclear)
-        self.assertEqual(self.verdict(f"[P2] 문제\n\n{passed}"), "found")  # 막을 지적과 함께 있으면 풀지 않는다
-        self.assertIsNone(self.verdict(f"[P2] 문제\n\n{passed}", auto=False))
-        self.assertEqual(self.verdict(f"지적을 받아들임\n\n{passed}"), "pass")
-        self.assertEqual(self.verdict(f"```\n코드\n```\n- 목록\n  ```\n  코드\n  ```\n확인함\n{passed}\n", auto=False), "pass")
-
-    def test_a_block_is_read_wherever_it_stands_alone(self):
-        block = "<!-- gate:review block -->"
-        for text in (block, f"{block}\n\n---\n_서명_", f"> ```\n> 코드\n\n{block}", f"```\n{block}\n```", "<!-- gate:review block: 데이터 손실 -->"):
-            self.assertEqual(self.verdict(text, auto=False), "block", text)
-        for quoted in (f"문서의 `{block}` 설명", f"> {block}"):
-            self.assertIsNone(self.verdict(quoted, auto=False), quoted)
-
-    def test_an_automatic_review_counts_only_with_its_own_mark(self):
-        mark = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
-        # 자동 리뷰를 인용한 사람의 답글은 판정이 아니다.
-        self.assertIsNone(self.verdict(f"> [P2] 문제\n>\n> {mark}\n\n고쳤습니다", auto=False))
-        self.assertIsNone(self.verdict(f"표식은 `{mark}`입니다", auto=False))
-        self.assertEqual(self.verdict(f"[P2] 문제\n{mark}\n서명", auto=False), "found")
-        # 다른 커밋을 본 결과가 이 커밋에 달렸으면 풀지 않는다. 막는 지적은 그대로 막는다.
-        for text in ("문제 없음", "확인함\n<!-- gate:review pass -->"):
-            self.assertIsNone(self.verdict(f"{text}\n{mark.replace('head=a', 'head=b')}", auto=False))
-        self.assertEqual(self.verdict(f"[P2] 문제\n{mark.replace('head=a', 'head=b')}", auto=False), "found")
-
-    def test_a_marked_block_says_what_clears_it(self):
-        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
-        fake.reviews[1] = [review("<!-- gate:review block -->", "a", auto=False), review("문제 없음", sha(1))]
-        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
-        self.assertFalse(fake.merged)
-        self.assertIn("`<!-- gate:review pass -->`로 끝나는 리뷰가 달리면", fake.comment(1))
+    def test_what_counts_as_a_blocking_review(self):
+        def finding(text, **extra):
+            return gate.review_finding(review(text, "a", **extra), CFG.trusted)
+        mark = "<!-- gate:review block -->"
+        self.assertEqual(finding("**[P2] 하나** [P1, 차단] 둘 [P3] 셋"), "P1, P2")
+        self.assertEqual(finding(f"고쳐 주세요\n{mark}\n\n---\n_서명_", auto=False), "")
+        self.assertEqual(finding("<!-- gate:review block: 데이터 손실 -->", auto=False), "")
+        for text in ("문제 없음", "기존 P2 해소", "[P3, 비차단] 문구"):
+            self.assertIsNone(finding(text), text)
+        # 사람의 의견, 빈 답글, 자동 리뷰나 표식을 인용한 글은 막지 않는다.
+        for text in ("", "[P1] 이런 뜻인가요?", f"문서의 `{mark}` 설명", f"> {mark}", "> [P2] 문제\n> <!-- dot-automatic-review: x -->\n\n고쳤습니다"):
+            self.assertIsNone(finding(text, auto=False), text)
+        self.assertIsNone(finding("[P1] x", author_association="NONE"))
+        self.assertIsNone(finding("[P1] x", state="DISMISSED"))
 
     def test_a_long_refusal_keeps_its_reason(self):
         fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
@@ -1185,34 +1168,6 @@ class GitHubSide(unittest.TestCase):
         _, printed = out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
         self.assertIn("핵심 이유", printed)
         self.assertLess(len(fake.comment(1)), 65536)
-
-    def test_review_block_is_cleared_only_by_a_later_verdict(self):
-        def held(*reviews):  # 마지막에 올라온 리뷰의 커밋이 head다
-            return bool(gate.review_block(reviews, CFG.trusted, reviews[-1]["commit_id"] if reviews else "a"))
-        block = review("[P1] 데이터 손실", "a")
-        self.assertFalse(held())
-        self.assertTrue(held(block))
-        # 판정이 없는 리뷰(빈 답글, 사람의 의견)는 막지도 풀지도 않는다.
-        self.assertTrue(held(block, review("", "b", auto=False)))
-        self.assertFalse(held(review("[P1] 이런 뜻인가요?", "a", auto=False)))
-        # 같은 커밋에 덧붙인 자동 리뷰는 고친 결과가 아니다. 다른 커밋을 본 리뷰나 pass 표식은 푼다.
-        self.assertTrue(held(block, review("[P3] 문구", "a")))
-        self.assertFalse(held(block, review("[P3] 문구", "b")))
-        self.assertFalse(held(block, review("확인함\n<!-- gate:review pass -->", "a", auto=False)))
-        self.assertTrue(held(review("해소", "a"), review("[P2, 차단] 새 문제", "b")))
-        self.assertFalse(held(review("[P3, 비차단] 문구", "a")))
-        # 표식이 있으면 심각도보다 표식을 따른다. 둘 다 있으면 막는다.
-        self.assertTrue(held(review("고쳐 주세요\n<!-- gate:review block -->", "a", auto=False)))
-        # 표식으로 막은 것은 다른 리뷰어의 것일 수 있다. 자동 리뷰가 깨끗해도 남고, pass 표식만 푼다.
-        marked = review("<!-- gate:review block -->", "a", auto=False)
-        self.assertTrue(held(marked, review("문제 없음", "b")))
-        self.assertTrue(held(marked, review("[P2] x", "b"), review("해소", "c")))
-        self.assertFalse(held(marked, review("<!-- gate:review pass -->", "b", auto=False)))
-        self.assertFalse(held(block, review("받아들임\n<!-- gate:review pass -->", "a")))
-        self.assertTrue(held(review("<!-- gate:review pass --> <!-- gate:review block -->", "a")))
-        # 신뢰하지 않는 작성자의 리뷰는 막지도 풀지도 못한다.
-        self.assertFalse(held(review("[P1] x", "a", author_association="NONE")))
-        self.assertTrue(held(block, review("<!-- gate:review pass -->", "b", author_association="CONTRIBUTOR")))
 
     def test_merge_refuses_untrusted_runs_and_bad_input(self):
         # pull_request로 돌면 워크플로 파일이 PR 쪽 사본이다. 거기서는 분류만 하고 merge 명령은 거절한다.
@@ -2088,7 +2043,6 @@ class Install(unittest.TestCase):
             self.assertIn('    workflows: ["CI", "PR Risk Gate"]\n', merge.read_text(encoding="utf-8"))  # 예약 실행만 하는 것은 빼고
             self.assertIn("  contents: read\n", workflow.read_text(encoding="utf-8"))
             self.assertNotIn("contents: write", workflow.read_text(encoding="utf-8"))
-            self.assertIn("  pull_request_review:\n", workflow.read_text(encoding="utf-8"))  # 이벤트를 고를 때 함께 바뀌지 않는다
             # 분류 워크플로는 머지하지 않으니, enforce여도 이벤트를 바꿀 수 있다.
             self.assertIn("pull_request → pull_request_target",
                           self.run_install(repo.root, "--event", "pull_request_target", "--apply").stdout)
@@ -2190,8 +2144,6 @@ class Install(unittest.TestCase):
         self.assertNotIn("head.ref", text)
         self.assertNotIn("secrets.", text)
         self.assertIn("python3 -I ", text)
-        # 막던 리뷰가 풀리면 이 워크플로가 돌고, 그 끝에 병합 워크플로가 깨어 다시 확인한다.
-        self.assertIn("  pull_request_review:\n    types: [submitted, edited, dismissed]\n", text)
 
     def test_workflow_passes_on_the_pr_that_installs_the_gate(self):
         text = (KIT / "assets" / "workflow.yml").read_text(encoding="utf-8")

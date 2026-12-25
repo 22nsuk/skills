@@ -2,15 +2,11 @@ name: PR Risk Gate
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled, edited]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
 
 # edited는 본문 수정이에요. 작성자가 PR 템플릿의 "민감한 곳"을 나중에 체크하면 다시 분류해요.
 # 이 워크플로는 라벨과 코멘트만 달고 머지하지 않아요. enforce에서 auto PR의 머지는 병합 워크플로(pr-risk-gate-merge.yml)가
 # 기본 브랜치의 파일로 다시 판정해서 해요.
-# pull_request_review는 리뷰가 올라오거나 바뀔 때예요. 막던 리뷰가 풀렸을 때 병합 워크플로가 다시 확인하게 깨우는 역할이에요.
-# 이때 이 파일은 아래 이벤트와 상관없이 PR 쪽 사본이지만, 하는 일은 같아요(라벨과 코멘트).
-# 첫 이벤트는 install.py가 골라요(바꾸려면 install.py --event).
+# 이벤트는 install.py가 골라요(바꾸려면 install.py --event).
 #   pull_request_target  기본 브랜치의 워크플로로 돌아요. PR이 이 파일을 고쳐도 그 PR의 판정에 쓰이지 않아요.
 #                        공개 저장소에서는 GitHub이 기본으로 막아요(2026-12-02부터). Settings → Actions → Policies에서 허용해야 해요.
 #   pull_request         어디서나 돌지만 이 파일은 PR 쪽 사본이에요. 포크에서 온 PR은 토큰이 읽기 전용이라 라벨 대신 실행 요약에 적어요.
