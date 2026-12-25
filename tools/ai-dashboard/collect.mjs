@@ -576,7 +576,7 @@ function createdTitle(words) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
-  if (args[0] !== "pr" || args[1] !== "create" || args.some((word) => word.startsWith("--dry-run"))) return undefined;
+  if (args[0] !== "pr" || args[1] !== "create" || args.some((word) => /^--dry-run(=(1|t|true))?$/i.test(word))) return undefined;
   const at = args.findLastIndex((word) => /^(-t|--title(=.*)?)$/s.test(word));
   return at < 0 ? null : args[at].startsWith("--title=") ? args[at].slice(8) : args[at + 1] ?? null;
 }

@@ -187,10 +187,10 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
   const printed = (text) => mixdogPulls([call("a", "shell", { command: "gh pr create" }), result("a", text)]).map((pull) => pull.number);
   const found = (command) => mixdogPulls([call("a", "shell", { command }), result("a", url(1))])[0]?.made[0];
   const single = (command) => found(command).single;
-  for (const command of ['gh pr create --title "a; b & c" --body "x\n| y `n `"z`" $5"', "gh pr create --body 'a\n$(b)'\n", `gh pr create --body @'\nit's; "x\n'@ --draft`]) {
+  for (const command of ["gh pr create --dry-run=false", 'gh pr create --title "a; b & c" --body "x\n| y `n `"z`" $5"', "gh pr create --body 'a\n$(b)'\n", `gh pr create --body @'\nit's; "x\n'@ --draft`]) {
     assert.equal(single(command), true, command);
   }
-  for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'", "gh pr create -t a $more", "gh pr create @more", "gh pr create --draft=$draft"]) {
+  for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'", "gh pr create -t a $more", "gh pr create @more", "gh pr create --draft=$draft", "gh pr create --dry-run=$dry"]) {
     assert.equal(single(command), false, command);
   }
   const titles = (command) => found(command)?.titles;
@@ -206,7 +206,7 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
     ["@'\ngh pr create --title no\n'@ | Set-Content b.md\ngh pr create --title a", ["a"]],
     ["# gh pr create --title no\ngh pr create --title a", ["a"]],
     ["gh pr list --search 'gh pr create'", undefined], ["gh pr list --search create; echo pr create", undefined], ["echo gh pr create", undefined],
-    ["gh pr create --dry-run", undefined], ["gh pr create --dry-run=true -t a", undefined], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
+    ["gh pr create --dry-run", undefined], ["gh pr create --dry-run=true -t a", undefined], ["gh pr create --dry-run=false -t a", ["a"]], ["gh pr create --dry-run=$dry -t a", ["a"]], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
   ]) assert.deepEqual(titles(command), expected, command);
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
   assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
