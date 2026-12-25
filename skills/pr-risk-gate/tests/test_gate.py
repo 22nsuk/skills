@@ -707,6 +707,7 @@ class FakeGitHub:
         self.runs, self.reviews, self.before = {}, {}, []  # 커밋별 Actions 실행 / PR별 리뷰 / (경로 조각, 할 일)
         self.comments, self.calls, self.repo_labels, self.graphql_error = [], [], [], None
         self.read_only, self.merge_error, self.merged = False, None, []
+        self.compared = {}  # (앞, 뒤): 뒤에만 있는 커밋. "merge"로 시작하면 병합 커밋이다
         self.tree = ["README.md", "docs/a.md"]
         self.default_branch = "main"
         self.review_md = None  # 기본 브랜치의 REVIEW.md 내용. None이면 파일이 없다(404)
@@ -748,6 +749,12 @@ class FakeGitHub:
                 if landed:
                     return [min(landed, key=lambda item: item["merged_at"])]
                 return [item for item in linked if item.get("merged_at") or item["state"] == "open"]
+            if "/compare/" in endpoint:
+                assert paginate == "commits", endpoint  # 한 쪽만 읽으면 250개에서 잘린다
+                commits = self.compared.get(tuple(endpoint.split("/compare/")[1].split("?")[0].split("...")), [])
+                if isinstance(commits, Exception):
+                    raise commits
+                return [{"sha": name, "parents": [{}] * (2 if name.startswith("merge") else 1)} for name in commits]
             if "/check-runs" in endpoint:
                 state = self.checks.get(endpoint.split("/commits/")[1].split("/")[0], "success")
                 if isinstance(state, list):
@@ -835,7 +842,48 @@ def headed(number, files, **extra):
     return raw_pr(number, files, **({"head": {"sha": sha(number), "repo": {"full_name": "o/r"}}} | extra))
 
 
+def review(text, commit, *, auto=True, **extra):
+    """자동 리뷰 하나. PR 작성자와 같은 계정이 의견(COMMENTED)으로 남긴다."""
+    mark = f"\n\n<!-- dot-automatic-review: repo=o/r pr=1 head={commit} -->" if auto else ""
+    return {"user": {"login": "me"}, "state": "COMMENTED", "author_association": "OWNER", "commit_id": commit,
+            "body": text + mark} | extra
+
+
 ENFORCE = gate.Config({"mode": "enforce"})
+
+
+class Calls(unittest.TestCase):
+    """gh를 부르는 자리. 실제 프로세스 대신 정해 둔 답을 돌려준다."""
+
+    def replies(self, *replies):
+        done = [subprocess.CompletedProcess([], code, stdout.encode(), stderr.encode()) for code, stdout, stderr in replies]
+        for patcher in (mock.patch.object(gate.subprocess, "run", side_effect=done), mock.patch.object(gate.time, "sleep")):
+            started = patcher.start()
+            self.addCleanup(patcher.stop)
+            yield started
+
+    def test_reads_are_retried_after_a_passing_failure(self):
+        broken, busy = (1, "", "unexpected end of JSON input"), (1, "", "gh: No server is currently available (HTTP 503)")
+        ran, slept = self.replies(broken, busy, (0, '{"ok": 1}', ""))
+        self.assertEqual(gate.gh("repos/o/r"), {"ok": 1})
+        self.assertEqual((ran.call_count, slept.call_count), (3, 2))
+
+    def test_retries_end_and_never_repeat_a_write_or_a_refusal(self):
+        busy = (1, "", "gh: busy (HTTP 502)")
+        for method, replies, times in (("GET", [busy] * 4, 3), ("PUT", [busy] * 2, 1), ("POST", [busy] * 2, 1),
+                                       ("GET", [(1, "", "gh: Not Found (HTTP 404)")] * 2, 1)):
+            with self.subTest(method=method, times=times):
+                ran, _ = self.replies(*replies)
+                with self.assertRaises(gate.GateError):
+                    gate.gh("repos/o/r", method=method)
+                self.assertEqual(ran.call_count, times)
+
+    def test_a_refusal_written_over_several_lines_keeps_its_reason(self):
+        # 실제로 겪었다. 마지막 줄만 보면 " (HTTP 405)"만 남아 이유를 알 수 없었다.
+        list(self.replies((1, "", "gh: Repository rule violations found\n\nHead branch is out of date\n\n (HTTP 405)\n")))
+        with self.assertRaises(gate.GateError) as caught:
+            gate.gh("repos/o/r/pulls/1/merge", method="PUT", data={})
+        self.assertIn("Repository rule violations found Head branch is out of date (HTTP 405)", str(caught.exception))
 
 
 def raw_pr(number, files, **extra):
@@ -1005,8 +1053,161 @@ class GitHubSide(unittest.TestCase):
         out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
         self.assertEqual(fake.did("GRAPHQL"), [("GRAPHQL", "disable")])  # 사람이 켠 자동 머지는 그대로 둔다
         self.assertIn("예전 판이 켠 GitHub 자동 머지를 껐어요", fake.comment(1))
-        self.assertIn("머지하지 못했어요. (gh 실패 (exit 1): gh: Pull Request is not mergeable (HTTP 405))", fake.comment(1))
+        self.assertIn("머지하지 못했어요.", fake.comment(1))
+        self.assertIn("(GitHub의 답: Pull Request is not mergeable (HTTP 405))", fake.comment(1))
         self.assertEqual(fake.pulls[1]["state"], "open")
+
+    def test_refused_merge_says_why_and_what_to_do(self):
+        cases = [("behind", "브랜치가 뒤처짐", "gh api -X PUT repos/o/r/pulls/1/update-branch"), ("dirty", "충돌", "충돌을 풀어"),
+                 ("blocked", "규칙이 막음", "브랜치 규칙이 막았어요"), ("unknown", "머지 실패", "이유를 확인한 뒤")]
+        for state, short, todo in cases:
+            with self.subTest(state=state):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"], mergeable_state=state)]))
+                fake.merge_error = "gh 실패 (exit 1): gh: Repository rule violations found (HTTP 405)"
+                out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+                self.assertIn(todo, fake.comment(1))
+                self.assertIn("Repository rule violations found", fake.comment(1))
+                self.assertIn(f"| {short} |", out(gate.sweep, "o/r", CFG, merge=True)[1])
+                self.assertFalse(fake.did("PUT", "update-branch"))  # 알려 주기만 하고 브랜치를 바꾸지 않는다
+        # 거절된 사이 다른 곳에서 머지됐거나 새 커밋이 올라왔으면 그렇게 적는다.
+        for change, said in ((lambda pull: pull.update(merged=True), "먼저 머지했어요"),
+                             (lambda pull: pull["head"].update(sha="f" * 40), "새 커밋이 올라왔어요")):
+            fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+            fake.merge_error = "gh 실패 (exit 1): gh: Head branch was modified (HTTP 409)"
+            fake.before.append(("/merge", lambda: change(fake.pulls[1])))
+            out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+            self.assertIn(said, fake.comment(1))
+
+    def test_a_blocking_review_stops_the_merge_and_no_review_does_not(self):
+        # 자동 리뷰는 작성자와 같은 계정이라 "변경 요청"이 아니라 의견으로 온다. 리뷰가 없는 PR은 그대로 머지한다.
+        fake = self.use(FakeGitHub([headed(n, ["README.md"]) for n in (1, 2, 3)]))
+        fake.reviews[2] = [review("1. **[P2] 기록이 사라집니다.**", "a", html_url="https://github.com/o/r/pull/2#r1")]
+        fake.reviews[3] = [review("**[P3] 문구**", "a")]
+        for number in (1, 2, 3):
+            out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)
+        self.assertEqual([number for number, *_ in fake.merged], [1, 3])
+        self.assertIn("[독립 리뷰](https://github.com/o/r/pull/2#r1)가 막고 있어서 머지하지 않아요 (P2 지적)", fake.comment(2))
+        self.assertIn("리뷰가 막음 |", out(gate.sweep, "o/r", CFG, merge=True)[1])
+        self.assertEqual(len(fake.merged), 2)
+        # CI가 아직 돌고 있어도 막는 리뷰를 먼저 알린다.
+        fake.checks[sha(2)] = "pending"
+        out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
+        self.assertIn("막고 있어서", fake.comment(2))
+        # 고친 커밋이 올라오면 새 리뷰가 없어도 풀린다.
+        fake.checks[sha(2)] = "success"
+        fake.compared = {("a", sha(2)): ["c2"], ("main", sha(2)): ["c1", "c2"]}
+        out(gate.run_merge, "o/r", sha(2), ENFORCE, post=True)
+        self.assertEqual(fake.merged[-1], (2, sha(2), "squash"))
+
+    def test_a_review_posted_while_ci_is_read_stops_the_merge(self):
+        for late in (review("[P2] 늦게 찾음", sha(1)), {"user": {"login": "kim"}, "state": "CHANGES_REQUESTED"}):
+            for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", CFG, merge=True)):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+                # sweep은 CI를 먼저 읽으니, 첫 리뷰 조회가 끝난 뒤의 PR 재조회 때 올라온 것으로 흉내 낸다.
+                reads = []
+                real = fake.gh
+
+                def gh(endpoint, **options):
+                    answer = real(endpoint, **options)
+                    if "/reviews" in endpoint:
+                        reads.append(list(answer))
+                        fake.reviews[1] = [late]
+                    return answer
+                with mock.patch.object(gate, "gh", gh):
+                    out(merge)
+                self.assertEqual(reads, [[], [late]])
+                self.assertFalse(fake.did("PUT"))
+
+    def test_a_new_commit_clears_a_block_but_merging_the_base_does_not(self):
+        fake = self.use(FakeGitHub([]))
+        # b는 리뷰가 본 커밋이고, PR은 그때까지 c1·c2를 더했다. m1·m2는 기본 브랜치의 커밋이다. head마다 (b 뒤의 커밋, main에 없는 커밋)
+        heads = {"merged": (["m1", "merge1"], ["c1", "c2", "merge1"]),
+                 "again": (["m1", "merge1", "m2", "merge2"], ["c1", "c2", "merge1", "merge2"]),
+                 "landed": (["m1", "merge1"], ["c2", "merge1"]),  # c1이 기본 브랜치에 따로 들어간 뒤 합쳤다
+                 "reset": ([], ["c1"]),  # 커밋을 덜어 내기만 했다
+                 "fix": (["c3"], ["c1", "c2", "c3"]), "both": (["m1", "c3", "merge1"], ["c1", "c2", "c3", "merge1"]),
+                 "pulled": (["c3", "merge1"], ["c1", "c2", "c3", "merge1"]),  # 고친 브랜치를 합쳤다
+                 "amended": (["c4"], ["c1", "c4"])}
+        for head, (after, own) in heads.items():
+            fake.compared.update({("b", head): after, ("main", head): own})
+        fake.compared["gone", "fix"] = gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")
+
+        def held(head, *reviews):
+            return bool(gate.review_block("o/r", {"base_ref": "main", "head": head}, reviews, CFG.trusted))
+        block = review("[P2] x", "b")
+        self.assertFalse(held("b"))  # 리뷰가 없으면 막지 않는다
+        self.assertTrue(held("b", block))
+        self.assertFalse(fake.calls)  # 막는 리뷰가 없거나 head를 본 리뷰면 비교할 것도 없다
+        for head in ("merged", "again", "landed", "reset"):
+            self.assertTrue(held(head, block), head)
+        for head in ("fix", "both", "pulled", "amended"):
+            self.assertFalse(held(head, block), head)
+            self.assertTrue(held(head, block, review("[P1] 새 문제", head)), head)
+        # 올라온 순서나 깨끗한 리뷰는 상관없다. 새 커밋이 올라오지 않은 막는 리뷰가 있는지만 본다.
+        self.assertTrue(held("merged", review("문제 없음", "merged"), block, review("문제 없음", "merged")))
+        self.assertTrue(held("fix", review("[P2] x", "gone")))  # 비교하지 못하면 사람이 본다
+
+    def test_what_counts_as_a_blocking_review(self):
+        def finding(text, **extra):
+            return gate.review_finding(review(text, "a", **extra), CFG.trusted)
+        mark = "<!-- gate:review block -->"
+        self.assertEqual(finding("**[P2] 하나** [P1, 차단] 둘 [P3] 셋"), "P1, P2")
+        for text in ("문제 없음", "기존 P2 해소", "[P3, 비차단] 문구"):
+            self.assertIsNone(finding(text), text)
+        # 표식은 본문의 맨 앞이나 맨 끝에 한 줄로 적는다. 표식이 여럿이면 이어서 적는다.
+        auto = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
+        for text in (mark, f"{mark}\n고쳐 주세요\n\n---\n_서명_", f"고쳐 주세요\n\n{mark}\n", f"\r\n{mark}\r\n고쳐 주세요\r\n", f"{auto}\n{mark}\n글",
+                     f"글\n{mark}\n\n{auto}", "<!-- gate:review block: 데이터 손실 -->\n글", f"{mark}\n\n예: `{mark}`\n```\n{mark}\n```", f"```\n닫지 않은 코드\n\n{mark}"):
+            self.assertEqual(finding(text, auto=False), "", text)
+        self.assertEqual(finding(f"{auto}\n## 리뷰\n[P1] 문제", auto=False), "P1")
+        # 글 가운데, 코드 블록, 인용 안의 표식은 예문이다. 섞여 있어도 같다.
+        inline, quoted = f"글 {mark} 글", f"> {mark}"
+        fenced = [f"{space}{fence}\n{mark}\n{space}{fence}" for space in ("", " ", "   ") for fence in ("```", "~~~~")]
+        examples = [inline, f"문서의 `{mark}` 설명", quoted, f"    {mark}", *fenced]
+        for text in [*examples, "\n\n".join(examples), "\n\n".join(reversed(examples)), f"{inline}\n\n{fenced[0]}", f"{quoted}\n\n{fenced[1]}",
+                     f"예:\n{mark}\n이렇게 적어요", f"{mark} 이렇게 적어요", "", "[P1] 이런 뜻인가요?", f"[P1] 인용\n```\n{auto}\n```", f"> [P2] 문제\n> {auto}\n\n고쳤습니다"]:
+            self.assertIsNone(finding(text, auto=False), text)
+        self.assertIsNone(finding("[P1] x", author_association="NONE"))
+        self.assertIsNone(finding("[P1] x", state="DISMISSED"))
+
+    def test_an_example_mark_does_not_stop_a_merge(self):
+        mark = "<!-- gate:review block -->"
+        example = review(f"글 {mark} 글\n\n ```\n{mark}\n ```", sha(1), auto=False)
+        for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", ENFORCE, merge=True)):
+            for reviews, merged in (([example], 1), ([example, review(mark, sha(1), auto=False)], 0)):
+                fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+                fake.checks[sha(1)] = "success"
+                fake.reviews[1] = reviews
+                out(merge)
+                self.assertEqual(len(fake.merged), merged)
+
+    def test_github_error_details_left_out_of_stderr_are_kept(self):
+        def failure(body, stderr="gh: Validation Failed (HTTP 422)"):
+            done = subprocess.CompletedProcess([], 1, body if isinstance(body, bytes) else json.dumps(body).encode(), stderr.encode())
+            with mock.patch.object(gate.subprocess, "run", return_value=done), self.assertRaises(gate.GateError) as caught:
+                gate.run(["gh", "api", "x"])
+            return str(caught.exception).removeprefix("gh 실패 (exit 1): gh: ")
+        # 실제 응답의 모양이다(gh 2.89.0). stderr에는 앞의 한 줄만 나온다.
+        self.assertEqual(failure({"message": "Validation Failed", "errors": [{"resource": "Search", "field": "q", "code": "missing"}]}),
+                         "Validation Failed (HTTP 422) (Search q missing)")
+        self.assertEqual(failure({"message": "Validation Failed", "errors": [{"code": "custom", "message": "첫째\n줄"}, "둘째"]}),
+                         "Validation Failed (HTTP 422) (첫째 줄; 둘째)")
+        self.assertEqual(failure({"errors": "Not allowed"}), "Validation Failed (HTTP 422) (Not allowed)")
+        # gh가 이미 적은 이유는 되풀이하지 않는다.
+        self.assertEqual(failure({"errors": [{"message": "규칙 위반"}]}, "gh: Validation Failed\n규칙 위반 (HTTP 422)"),
+                         "Validation Failed 규칙 위반 (HTTP 422)")
+        for body in (b"", b"<html>", {"message": "Not Found"}, ["x"], {"errors": None}, {"errors": [None, {}]}):
+            self.assertEqual(failure(body), "Validation Failed (HTTP 422)", body)
+
+    def test_a_long_refusal_keeps_its_reason(self):
+        fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+        fake.merge_error = f"gh 실패 (exit 1): gh: {'rule ' * 300}핵심 이유 {'tail ' * 20}(HTTP 405)"
+        out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertIn("핵심 이유", fake.comment(1))
+        fake.merge_error = f"gh 실패 (exit 1): gh: {'rule ' * 20000}핵심 이유 (HTTP 405)"
+        _, printed = out(gate.run_merge, "o/r", sha(1), ENFORCE, post=True)
+        self.assertIn("핵심 이유", printed)
+        self.assertLess(len(fake.comment(1)), 65536)
 
     def test_merge_refuses_untrusted_runs_and_bad_input(self):
         # pull_request로 돌면 워크플로 파일이 PR 쪽 사본이다. 거기서는 분류만 하고 merge 명령은 거절한다.

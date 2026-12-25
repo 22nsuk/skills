@@ -3,7 +3,7 @@ name: pr-risk-gate
 description: PR을 위험도로 나눠 사람이 볼 것을 줄이는 게이트를 저장소에 들이고 운영한다. 허용 목록에 든 변경만 자동 머지 대상(auto)이고 민감 경로는 언제나 사람(critical), 나머지는 훑어보기(review)다. 과거 PR로 백테스트, GitHub Actions 설치, REVIEW.md 규칙 학습, PR 올리기 전 5단계 로컬 리뷰와 훅, 열린 PR 분류·일괄 머지를 다룬다. "PR 리뷰가 밀린다", "에이전트가 만든 PR을 다 못 본다", "자동 머지 걸어도 될까", "위험한 PR만 보고 싶다", "REVIEW.md 만들어 줘", "PR 올리기 전에 리뷰해 줘", "열린 PR 정리해 줘", "auto가 0건이다", "Dependabot PR을 자동으로", "risk-based auto-merge", "PR triage", "review bottleneck" 같은 말에 쓴다. 자동 머지나 리뷰 병목 이야기가 나오면 사용자가 스킬 이름을 말하지 않아도 쓴다. 이미 열린 PR 하나의 버그를 깊게 찾아 달라는 요청에는 쓰지 않는다(그건 일반 코드 리뷰다).
 compatibility: Python 3.11+ (표준 라이브러리만), Git. GitHub 명령에는 로그인된 gh. Windows·macOS·Linux.
 metadata:
-  version: "1.8.0"
+  version: "1.9.0"
 ---
 
 # PR Risk Gate
@@ -153,8 +153,9 @@ critical → review → auto 순으로 등급, CI, 이유가 나온다. 사용�
 - **critical을 좁은 예외로 내리기**: 넓은 경로 규칙(`.github/**`, `scripts/**`)이 사람이 훑어보면 충분한 파일까지 잡아 `critical`이 몰리면 `paths.critical_except`에 그 부분만 적는다(예: `.github/ISSUE_TEMPLATE/**`, `scripts/test_*.py`). 규칙 자체를 좁히면 그 폴더에 새로 생기는 파일이 조용히 빠지지만, 예외는 적은 것만 빠진다. 키워드와 뒤의 규칙(조건부 코드와 함께 온 테스트 포함)은 그대로 듣고, 게이트 자신의 파일, 워크플로와 저장소 안 액션(`.github/actions/`), REVIEW.md, 에이전트 설정과 지침(`.claude/`, `.github/copilot-instructions.md`, `.github/instructions/`, `.github/agents/`, `.github/chatmodes/`), PR 템플릿(`.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE/`)은 예외로도 빠지지 않는다(이 목록은 gate.py에 있어 설정과 상관없이 듣는다). 사람이 반드시 봐야 할 파일이면 `paths.review`에 명시한다. 이것도 느슨하게 만드는 변경이라 `--compare`로 내려가는 PR을 보이고 사용자가 정한다.
 - **봇의 버전 올림**: `authors.auto_bots`에 봇을, `paths.bot_updates`에 그 봇이 고치는 파일을 적는다. PR의 커밋이 전부 그 봇의 것(GitHub 서명)일 때만 열리고, 봇 브랜치에 사람이나 에이전트가 커밋을 얹으면 닫혀 평소 규칙으로 돌아간다. 봇이 올린 변경이 맞는지는 CI가 본다는 전제이므로, 그 파일을 실제로 검사하는 CI가 있는지 먼저 확인한다.
 - **자동 머지 켜기**: 조건과 순서는 [references/github-setup.md](references/github-setup.md). 요약하면 observe로 지켜본 기록이 있고, auto가 될 PR에도 CI가 돌아 대개 통과하고(러너 부족 같은 이유로 자주 실패하면 그 비율을 먼저 말한다), 기본 브랜치 규칙이 머지 전 승인을 요구하지 않고, 사용자가 켜라고 했을 때 `install.py REPO --enforce on --apply`. config의 `mode`를 바꾸고 병합 워크플로(`pr-risk-gate-merge.yml`)를 더한다. 두 파일이 기본 브랜치에 올라가야 적용된다.
-  - 켜면: `auto` PR은 그 커밋의 CI가 모두 통과하고 변경 요청 리뷰가 없으면 그 커밋으로 머지된다. `review`·`critical`은 observe와 같다(라벨과 코멘트만). 멈추려면 `gate:hold` 라벨을 붙인다.
+  - 켜면: `auto` PR은 그 커밋의 CI가 모두 통과하고 막는 리뷰가 없으면 그 커밋으로 머지된다. 막는 리뷰는 변경 요청과, `[P0]`~`[P2]` 지적이나 (본문 맨 앞이나 맨 끝의) `<!-- gate:review block -->` 표식이 있는 독립 리뷰다. **리뷰가 없는 PR은 기다리지 않고 머지된다.** 리뷰를 기다리게 하는 기능은 없다(읽는 규칙은 github-setup.md "독립 리뷰어 붙이기"). `review`·`critical`은 observe와 같다(라벨과 코멘트만). 멈추려면 `gate:hold` 라벨을 붙인다.
   - 병합 워크플로는 게이트와 CI 워크플로가 끝날 때 깬다. 깨울 목록은 install이 저장소의 워크플로에서 채운다. CI 워크플로를 더하거나 이름을 바꾸면 `--enforce on`(또는 `--update`)을 다시 돌린다.
+  - 머지가 거절되면 코멘트의 "자동 머지" 줄에 GitHub의 답과 할 일이 나온다. 브랜치가 뒤처진 PR은 적힌 `update-branch` 명령을 사용자가 시켰을 때 사용자 계정으로 돌린다.
   - `merge.method`가 기본 브랜치의 평소 머지 방식과 다르면 install이 알린다. 바꿀지는 사용자가 정한다.
 - 설정을 느슨하게 만드는 변경(`critical`이나 `review`에서 빼기, `safe`에 넣기, 한도 올리기)은 **무엇이 사람 눈을 거치지 않게 되는지** 먼저 말하고, 사용자가 정한 뒤에 한다.
 - Claude Team·Enterprise 플랜이고 Claude GitHub App을 쓰는 저장소는 같은 일을 하는 공식 기능(Claude Approvals)이 있다. 그쪽이 맞으면 그렇게 알린다(github-setup.md "대안").
