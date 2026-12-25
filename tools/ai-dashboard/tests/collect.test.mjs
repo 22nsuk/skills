@@ -53,7 +53,8 @@ test("questions about archiving or cleaning up are kept apart", () => {
     "보관함 화면부터 만들까요?", "이 설정 파일을 삭제할까요?", "세션 만료 코드를 지울까요?", "세션을 저장하는 코드를 삭제할까요?",
     "원본 파일을 삭제하려면 승인이 필요합니다. 진행할까요?", "지우려면 말씀해 주세요.", "Should I archive the repository before migrating it?", "Should I remove the session cookie check?",
     "Should I remove this file from the worktree?", "Should I delete the file on this branch?", "워크트리에서 이 파일을 지울까요?", "워크트리와 원본 파일을 삭제할까요?",
-    "Should I delete files outside the worktree?", "Should I delete everything inside this worktree?", "Should I close the active database session?", "로그인 세션을 삭제할까요?", "데이터베이스 세션을 닫아도 될까요?"]) assert.equal(isTidy(ask), false, ask);
+    "Should I delete files outside the worktree?", "Should I delete everything inside this worktree?", "Should I close the active database session?", "로그인 세션을 삭제할까요?", "남은 작업을 정리할까요?", "데이터베이스 세션을 닫아도 될까요?",
+    "이 세션을 닫을까요, 아니면 실패한 시험을 계속 고칠까요?", "Should I close the session, or continue debugging the failing tests?", "Should I back up the changes before I delete the worktree?"]) assert.equal(isTidy(ask), false, ask);
 });
 
 test("claudeTail finds the reply the person has not answered", () => {

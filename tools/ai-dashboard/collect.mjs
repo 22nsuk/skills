@@ -32,16 +32,17 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// The few forms that ask only whether to put away what is left once the work is done: this session, the merged branch,
-// session AB-12. Any other wording, such as a login session or a file in a worktree, is a question that work waits for.
-const TIDY = new RegExp([
-  /(^|(^|\s)(이|이번|그|이제|그럼|끝난|완료된|병합된|남은|작업의|[\w-]*\d[\w-]*)\s)(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?/,
-  /((와|과|,|·)\s?((임시|작업|남은|[\w-]+)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?\s?((이제|지금|모두|다|전부|바로)\s)?/,
-  /((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면|(보관해|아카이브해|지워|삭제해|정리해|닫아)도\s?(될|되|돼|괜찮))/,
-  /|(^|\s)이 작업(을|도|은)?\s?(보관|아카이브)(할까요|하려면|해도)/,
-  /|\b((archive|close)( DET)+ (session|thread|chat)s?|(archive|delete|remove|clean up)( DET)+ (worktrees?|branch(es)?))(?=[?.,]| now|$)/,
-].map((part) => part.source).join("").replaceAll("DET", "(this|that|the|these|old|finished|completed|merged|unused|[\\w-]*\\d[\\w-]*)"), "i");
-const WORK = /(병합(?!된)|머지|merge(?!d)|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
+// The few questions that ask only whether to put away what is left once the work is done: this session, the merged
+// branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
+const TIDY = [
+  new RegExp([
+    /^((이제|그럼|이|이번|그|끝난|완료된|병합된|남은|작업의|[\w-]*\d[\w-]*)\s)*(작업(?=[을도은]?\s?(보관|아카이브))|세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?/,
+    /((와|과|,|·)\s?((임시|작업|남은|[\w-]+)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?\s?((이제|지금|모두|다|전부|바로)\s)?/,
+    /((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면 (말씀해|알려) ?주세요|(보관해|아카이브해|지워|삭제해|정리해|닫아)도 ?(될까요|되나요|괜찮을까요|괜찮나요))[?.]*$/,
+  ].map((part) => part.source).join(""), "i"),
+  new RegExp(String.raw`^((should|shall|can|may) i |(do you want|would you like) me to )?((archive|close)( DET)+ (session|thread|chat)s?|(archive|delete|remove|clean up)( DET)+ (worktrees?|branch(es)?))( now)?[?.]*$`
+    .replaceAll("DET", String.raw`(this|that|the|these|old|finished|completed|merged|unused|[\w-]*\d[\w-]*)`), "i"),
+];
 
 // A box of side notes some replies end with. Its questions are not for the person.
 const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
@@ -67,7 +68,7 @@ export function findAsk(text) {
 }
 
 /** Whether a question is only about archiving or cleaning up. */
-export const isTidy = (ask) => TIDY.test(ask) && !WORK.test(ask);
+export const isTidy = (ask) => TIDY.some((form) => form.test(ask.trim()));
 
 // "needs" is work that stands still until the person answers. "check" is worth a look, but waits for nothing.
 const asked = (ask) => (isTidy(ask) ? { state: "check", reason: "tidy", ask } : { state: "needs", ask });
