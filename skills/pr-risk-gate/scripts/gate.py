@@ -139,7 +139,8 @@ KST = timezone(timedelta(hours=9))
 # 이 표식이 없어도 자동 리뷰의 표식(dot-automatic-review)이 있으면 지적의 심각도로 읽는다. [P0]~[P2]는 막고 [P3]은 막지 않는다.
 REVIEW_MARK = re.compile(r"<!--[ \t]*gate:review[ \t]+(block|pass)\b[^>\n]*-->")
 AUTO_REVIEW_MARK = re.compile(r"<!--[ \t]*dot-automatic-review:")
-MARK_LINE = re.compile(r" {0,3}(?:<!--(?:(?!-->).)*-->[ \t]*)+")  # 표식(주석)만 있는 줄. 인용(>)이나 글 속의 예문은 아니다
+MARK_LINE = re.compile(r"(?:<!--(?:(?!-->).)*-->[ \t]*)+")  # 줄 처음부터 표식(주석)만 있는 줄. 인용(>), 목록, 글 속의 예문은 아니다
+FENCE = re.compile(r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|>[ \t]?)*)(`{3,}|~{3,})(.*)")  # 코드 블록을 여닫는 줄(목록과 인용 안의 것도)
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
@@ -718,84 +719,86 @@ def changes_requested(reviews):
     return "CHANGES_REQUESTED" in latest.values()
 
 
+def outside_code(lines):
+    """코드 블록(``` 또는 ~~~) 밖의 줄. 닫지 않은 코드 블록은 GitHub처럼 글 끝까지 코드로 본다."""
+    out, opened = [], None
+    for line in lines:
+        fence = FENCE.fullmatch(line)
+        if opened:
+            # 닫는 줄은 같은 글자를 여는 줄만큼 쓰고, 목록 기호 없이 여는 줄보다 네 칸 넘게 들어가지 않는다
+            prefix, marks = opened
+            if (fence and fence[2].startswith(marks) and not fence[3].strip() and len(fence[1]) < len(prefix) + 4
+                    and not fence[1].strip(" \t>") and (">" in prefix or ">" not in fence[1])):
+                opened = None
+        elif fence and not (fence[2][0] == "`" and "`" in fence[3]):
+            opened = fence[1], fence[2]
+        else:
+            out.append(line)
+    return out
+
+
 def review_verdict(review, trusted):
     """리뷰 하나의 판정. ("block" 또는 "found", 이유) / ("pass" 또는 "clean", "") / None(판정이 없는 리뷰).
 
     block과 pass는 gate:review 표식으로 적은 판정이고, found와 clean은 자동 리뷰에 막을 지적이 있는지다. 신뢰하는 작성자의 리뷰만 읽는다.
-    푸는 판정(pass, clean)은 본문 끝에 따로 적은 표식만 믿는다. 문서의 예문을 인용한 리뷰가 막음을 풀지 않게.
-    막는 판정은 어디에 있든 읽는다. 표식 뒤에 서명이 붙어도 놓치지 않는다. 잘못 읽어도 사람이 볼 뿐이다.
+    표식은 코드 블록과 인용 밖에 따로 적은 줄만 읽는다. 푸는 판정(pass, clean)은 본문 끝의 표식이어야 하고, 막을 지적이 함께 있으면
+    푸는 것으로 치지 않는다. 예문을 인용한 리뷰가 막음을 풀지 않게.
     """
     body = review.get("body") or ""
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
     lines = [line for line in body.splitlines() if line.strip()]
+    prose = outside_code(lines)
     ending = []
-    while lines and MARK_LINE.fullmatch(lines[-1]):
+    while lines and prose and lines[-1] is prose[-1] and MARK_LINE.fullmatch(lines[-1]):
         ending.append(lines.pop())
-    alone = "\n".join(ending + [line for line in lines if MARK_LINE.fullmatch(line)])
+        prose.pop()
+    alone = "\n".join(ending + [line for line in prose if MARK_LINE.fullmatch(line)])
     ending = "\n".join(ending)
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
     if "block" in REVIEW_MARK.findall(alone):
         return "block", found
+    if found:
+        return ("found", found) if AUTO_REVIEW_MARK.search(body) else None
     if "pass" in REVIEW_MARK.findall(ending):
         return "pass", ""
-    if found and AUTO_REVIEW_MARK.search(body):
-        return "found", found
     return ("clean", "") if AUTO_REVIEW_MARK.search(ending) else None
 
 
-def commit_order(commits, head):
-    """newer(a, b): 커밋 a가 b보다 나중인가. 확실하지 않으면 아니라고 본다(그러면 막음이 남는다).
+def review_block(reviews, trusted, head):
+    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 판정, 이유) 또는 None. 막은 리뷰가 없으면 막지 않는다.
 
-    리뷰가 올라온 순서는 커밋 순서가 아니다. 앞 커밋의 리뷰가 늦게 올라올 수 있다. PR의 커밋 목록에 없는 커밋은 고쳐 쓴 옛 기록이다.
-    GitHub은 커밋을 250개까지만 준다. 그만큼 많으면 못 본 커밋이 있을 수 있어 head만 나중으로 친다.
+    한 번 막힌 PR은 지금 head를 본 리뷰만 푼다. 새 커밋이 올라왔다는 것만으로 풀면 기본 브랜치를 합치기만 해도 고치지 않은 지적이
+    사라진다. 다른 커밋의 리뷰로 풀면 늦게 올라온 앞 커밋의 리뷰나 고쳐 쓴 기록에 속는다. 커밋의 앞뒤는 확실히 알 수 없다.
+    head의 pass 표식은 앞 커밋의 막음과, 같은 head에 먼저 올라온 막음을 푼다. head의 깨끗한 자동 리뷰는 앞 커밋에 남긴 자동 리뷰의
+    막음만 푼다. 같은 커밋에 덧붙인 것은 고친 결과가 아니고, 표식으로 막은 리뷰는 다른 리뷰어의 것일 수 있어서다.
     """
-    rank = {item.get("sha"): index for index, item in enumerate(commits)} if len(commits) < 250 else {}
-    rank[head] = len(commits)
-
-    def newer(a, b):
-        if a not in rank or a == b:
-            return False
-        return rank[a] > rank[b] if b in rank else a == head or len(commits) < 250
-    return newer
-
-
-def review_block(reviews, trusted, newer):
-    """지금 PR을 막고 있는 독립 리뷰. (리뷰, 판정, 이유) 또는 None. 판정이 있는 리뷰가 없으면 막지 않는다.
-
-    새 커밋이 올라왔다는 것만으로는 풀지 않는다. 기본 브랜치를 합친 커밋도 새 커밋이라, 그러면 고치지 않은 지적이 사라진다.
-    pass 표식은 그 커밋까지의 앞선 막음을 모두 푼다. 막을 지적이 없는 자동 리뷰는 그보다 앞 커밋에 남긴 자동 리뷰의 막음만 푼다.
-    같은 커밋에 덧붙인 것은 고친 결과가 아니고, 표식으로 막은 리뷰는 다른 리뷰어의 것일 수 있어서다.
-    """
-    held, clean = [], []
+    held, cleared = [], set()
     for review in reviews:  # GitHub은 올라온 순서로 준다
         kind, why = review_verdict(review, trusted) or (None, "")
-        commit = review.get("commit_id")
+        here = review.get("commit_id") == head
         if kind in ("block", "found"):
-            held.append((review, kind, why))
-        elif kind == "pass":
-            held = [item for item in held if item[0].get("commit_id") != commit and not newer(commit, item[0].get("commit_id"))]
-        elif kind == "clean":
-            clean.append(commit)
-    held = [item for item in held if item[1] == "block" or not any(newer(commit, item[0].get("commit_id")) for commit in clean)]
+            held.append((review, kind, why, here))
+        elif kind == "pass" and here:
+            held, cleared = [], {"block", "found"}
+        elif kind == "clean" and here:
+            cleared.add("found")
+    held = [item[:3] for item in held if item[3] or item[1] not in cleared]
     return held[-1] if held else None
 
 
 def review_stop(repo, pr, cfg):
     """리뷰가 이 PR의 머지를 막는가. (sweep 표에 적을 짧은 말, 코멘트에 적을 메모) 또는 None."""
-    endpoint = pull_endpoint(repo, pr["number"])
-    reviews = gh(endpoint + "/reviews?per_page=100", paginate=True)
+    reviews = gh(pull_endpoint(repo, pr["number"]) + "/reviews?per_page=100", paginate=True)
     if changes_requested(reviews):
         return "변경 요청 있음", "변경 요청 리뷰가 남아 있어서 머지하지 않아요. 사람이 보고 머지해 주세요."
-    if not any((review_verdict(review, cfg.trusted) or ("",))[0] in ("block", "found") for review in reviews):
-        return None  # 막은 적이 없으면 커밋 순서를 물어볼 것도 없다
-    held = review_block(reviews, cfg.trusted, commit_order(gh(endpoint + "/commits?per_page=100", paginate=True), pr["head"]))
+    held = review_block(reviews, cfg.trusted, pr["head"])
     if not held:
         return None
     review, kind, why = held
     link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
-    todo = ("고친 뒤 본문이 `<!-- gate:review pass -->`로 끝나는 리뷰가 달리면 다시 확인해요." if kind == "block"
-            else "고친 커밋을 새로 리뷰해 막을 지적이 없으면 다시 확인해요.")
+    todo = ("고친 뒤, PR의 마지막 커밋에 본문이 `<!-- gate:review pass -->`로 끝나는 리뷰가 달리면 다시 확인해요." if kind == "block"
+            else "고친 뒤, PR의 마지막 커밋을 새로 리뷰해 막을 지적이 없으면 다시 확인해요.")
     return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. {todo} "
                        "그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
 
