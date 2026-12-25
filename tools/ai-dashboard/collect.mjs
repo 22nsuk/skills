@@ -32,14 +32,15 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// Only what is left over once the work is done, as the object of an act that puts it away. Which worktree to use, or
-// whether to delete a file in one, is a question that the work waits for, and so is any that may be one.
+// The few forms that ask only whether to put away what is left once the work is done: this session, the merged branch,
+// session AB-12. Any other wording, such as a login session or a file in a worktree, is a question that work waits for.
 const TIDY = new RegExp([
-  /(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?((와|과|,|·)\s?((임시|작업|남은|[\w-]+)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?/,
-  /\s?((이제|지금|모두|다|전부|바로)\s)?((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면|(보관해|아카이브해|지워|삭제해|정리해|닫아)도\s?(될|되|돼|괜찮))/,
-  /|작업(을|를|도|은|는)?\s?(보관|아카이브)(할까요|하려면|해도)/,
-  /|\b(archive|delete|remove|clean up|close)( (?!(from|on|in|of|for|to|at|with|and|or) )[^\s?.,]+){0,3} (session|thread|chat|worktree|branch)(e?s)?(?=[?.,]| now|$)/,
-].map((part) => part.source).join(""), "i");
+  /(^|(^|\s)(이|이번|그|이제|그럼|끝난|완료된|병합된|남은|작업의|[\w-]*\d[\w-]*)\s)(세션|대화|스레드|워크트리|브랜치|session|thread|worktree|branch)(들|\s?\d+개)?/,
+  /((와|과|,|·)\s?((임시|작업|남은|[\w-]+)\s)?(세션|대화|스레드|워크트리|브랜치|폴더|worktree|branch))*(을|를|도|은|는)?\s?((이제|지금|모두|다|전부|바로)\s)?/,
+  /((보관할|아카이브할|지울|삭제할|정리할|닫을)까요|(보관하|아카이브하|지우|삭제하|정리하|닫으)려면|(보관해|아카이브해|지워|삭제해|정리해|닫아)도\s?(될|되|돼|괜찮))/,
+  /|(^|\s)이 작업(을|도|은)?\s?(보관|아카이브)(할까요|하려면|해도)/,
+  /|\b((archive|close)( DET)+ (session|thread|chat)s?|(archive|delete|remove|clean up)( DET)+ (worktrees?|branch(es)?))(?=[?.,]| now|$)/,
+].map((part) => part.source).join("").replaceAll("DET", "(this|that|the|these|old|finished|completed|merged|unused|[\\w-]*\\d[\\w-]*)"), "i");
 const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
 
 // A box of side notes some replies end with. Its questions are not for the person.
