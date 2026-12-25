@@ -45,8 +45,9 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
 });
 
 test("questions about archiving or cleaning up are kept apart", () => {
-  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "지우려면 말씀해 주세요."]) assert.equal(isTidy(ask), true, ask);
-  for (const ask of ["수정 커밋을 푸시할까요?", "PR을 병합하고 워크트리를 정리할까요?"]) assert.equal(isTidy(ask), false, ask);
+  for (const ask of ["이 세션을 보관할까요?", "Archive this session?", "지우려면 말씀해 주세요.", "끝난 워크트리를 정리할까요?", "워크트리와 임시 폴더를 지울까요?", "세션 3개를 닫아도 될까요?", "worktree 정리할까요?", "Should I remove the old worktree?"]) assert.equal(isTidy(ask), true, ask);
+  for (const ask of ["수정 커밋을 푸시할까요?", "PR을 병합하고 워크트리를 정리할까요?", "어느 워크트리에서 작업할까요?", "테스트용 워크트리를 만들까요?", "Which worktree should I use?",
+    "보관함 화면부터 만들까요?", "이 설정 파일을 삭제할까요?", "세션 만료 코드를 지울까요?"]) assert.equal(isTidy(ask), false, ask);
 });
 
 test("claudeTail finds the reply the person has not answered", () => {
@@ -96,6 +97,8 @@ test("claudeState trusts the desktop app's summary only while it is about the la
   const state = (summary, of = tail, entry = null) => claudeState(entry, of, { postTurnSummary: { summarizes_uuid: "r2", ...summary } });
   const blocked = { status_category: "blocked", needs_action: "병합 승인", asks_user: true };
   assert.deepEqual(state(blocked), { state: "needs", ask: "병합 승인" });
+  assert.equal(state({ ...blocked, needs_action: "어느 워크트리에서 작업할까요?" }).state, "needs");
+  assert.equal(state({ ...blocked, needs_action: "끝난 워크트리를 정리할까요?" }).reason, "tidy");
   assert.deepEqual(state({ ...blocked, asks_user: undefined }), { state: "check", reason: "blocked", ask: "병합 승인" });
   assert.equal(state({ ...blocked, summarizes_uuid: "r1" }).state, "done");
   assert.equal(state(blocked, tail, { status: "busy" }).state, "running");
