@@ -176,8 +176,9 @@ function settle(item) {
   // that is not shown because it is not known to belong to the task may still be open, a closed one that could not be
   // read may have been opened again, and a list that could not be read may lack a new one.
   const isOver = (pull) => pull.endedAt && !pull.likely && !pull.unlisted && (!pull.unread || pull.state === "merged");
-  if (facts.question && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > (facts.question.at ?? item.lastAt))) {
-    facts.aside = { ...facts.question, reason: "settled" };
+  const asked = facts.question ?? (facts.aside?.reason === "earlier" ? facts.aside : null);
+  if (asked && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > (asked.at ?? item.lastAt))) {
+    facts.aside = facts.question && { ...asked, reason: "settled" }; // One from an earlier turn is not worth a look then.
     delete facts.question;
   }
   return judge({ ...item, facts });

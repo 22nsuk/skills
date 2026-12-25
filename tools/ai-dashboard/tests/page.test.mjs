@@ -65,13 +65,14 @@ test("the strongest fact of a task decides where it goes", () => {
 test("a pull request that only likely belongs to a task may add it to the list but not take its question off", () => {
   const body = page.match(/^function settle\([\s\S]*?^}/m)[0];
   const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", "judge", `${body}; return settle;`)(
-    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls }, judge)({ id: "a", lastAt: state === "late" ? 3 : 1, facts: { late: { question: { ask: "?", at: 1 } }, needs: { question: { ask: "?" } }, waits: { waiting: {} }, done: {}, stuck: { stuck: { reason: "failed" } } }[state] });
+    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls }, judge)({ id: "a", lastAt: state === "late" ? 3 : 1, facts: { earlier: { aside: { reason: "earlier", ask: "?", at: 1 } }, late: { question: { ask: "?", at: 1 } }, needs: { question: { ask: "?" } }, waits: { waiting: {} }, done: {}, stuck: { stuck: { reason: "failed" } } }[state] });
   const open = { state: "open" }, ended = { state: "merged", endedAt: 2 }, likely = true;
   assert.equal(settle("done", open).reason, "pull");
   assert.equal(settle("done", { ...open, likely }).reason, "likely");
   assert.equal(settle("done", { ...open, likely }, open).reason, "pull");
   assert.equal(settle("done", ended).state, "done");
   assert.equal(settle("late", ended).reason, "settled", "an agent of it went on after that");
+  assert.deepEqual([settle("earlier", ended).state, settle("earlier", { ...ended, endedAt: 0.5 }).reason, settle("earlier", open).reason], ["done", "earlier", "earlier"]);
   assert.equal(settle("waits", ended).state, "needs", "the app says so");
   assert.deepEqual([settle("stuck", open).reason, settle("stuck", open).facts.pull], ["failed", { reason: "pull" }], "both are known");
   assert.equal(settle("needs", ended).reason, "settled");
