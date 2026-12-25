@@ -193,7 +193,7 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
   for (const command of ["gh pr create; cat a", "gh pr create\ncat a", "gh pr create | tee a", "git push && gh pr create", 'gh pr create --body "$(cat a)"', "gh pr create --body 'a'; cat 'b'"]) {
     assert.equal(single(command), false, command);
   }
-  const titles = (command) => found(command)?.titles;
+  const titles = (command) => found(command)?.creations.map((one) => one.title);
   for (const [command, expected] of [
     ["git push; gh pr create --title 'it''s; a' --body x", ["it's; a"]],
     ['cd a && gh pr create -t "say `"hi`" & go"', ['say "hi" & go']],
@@ -208,6 +208,9 @@ test("mixdogPulls takes what `gh pr create` printed and not addresses that were 
     ["gh pr list --search 'gh pr create'", undefined], ["gh pr list --search create; echo pr create", undefined], ["echo gh pr create", undefined],
     ["gh pr create --dry-run", undefined], ["rg 'x; gh pr create'", undefined], ["(gh pr view) # ; gh pr create", undefined],
   ]) assert.deepEqual(titles(command), expected, command);
+  for (const [args, repo] of [["-R Me/Shop", "me/shop"], ["-Rme/shop", "me/shop"], ["--repo=https://github.com/me/a.b.git", "me/a.b"], ["--repo github.com/me/shop -t b", "me/shop"], ["-R $repo", null], ["", null]]) {
+    assert.equal(found(`gh pr create -t a ${args}`).creations[0].repo, repo, args);
+  }
   const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(5)}`;
   assert.deepEqual(printed(`[exit code: 1]\n${exists}\n`), []);
   assert.deepEqual(printed(`[exit code: 0]\r\n${exists.replace("\n", "\r\n")}\r\n${url(5)}\r\n`), [], "and shown again by a later command");
@@ -251,10 +254,26 @@ test("readPulls marks only the pull requests that GitHub did not answer for", as
     const data = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`p${i}`, { pullRequest }]));
     return { data: { ...data, p50: { pullRequest: null } }, errors: [{ path: ["p50", "pullRequest"], message: "Something went wrong" }] };
   });
-  assert.equal(some, "offline");
+  assert.equal(some, "Something went wrong");
   assert.deepEqual(many.filter((pull) => pull.unread).map((pull) => pull.number), [51, ...Array.from({ length: 50 }, (_, i) => i + 101)]);
   assert.ok(many.every((pull) => pull.unread ? pull.state === null : pull.state === "open"));
   assert.equal(await readPulls(pullsIn(url(1), url(2)), async () => ({ data: { p0: { pullRequest }, p1: null }, errors: [{ path: ["p1"], message: "Try again" }] })), "Try again");
+
+  const three = pullsIn(url(1), url(2), url(3));
+  const failed = (i, ...path) => ({ path: [`p${i}`, "pullRequest", ...path], message: "Timeout" });
+  assert.equal(await readPulls(three, async () => ({ data: { p0: { pullRequest }, p1: { pullRequest }, p2: { pullRequest: { ...pullRequest, state: "MERGED" } } },
+    errors: [failed(0, "commits", "nodes", 0, "commit", "statusCheckRollup"), failed(1, "timelineItems"), failed(2, "mergeable")] })), "Timeout");
+  assert.deepEqual(three.map(({ state, missing, unread }) => [state, missing, unread]),
+    [["open", ["checks"], undefined], [null, undefined, true], ["merged", undefined, undefined]], "a part of the answer is missing");
+
+  let running = 0, most = 0;
+  await readPulls(pullsIn(...Array.from({ length: 250 }, (_, i) => url(i + 1))), async () => {
+    most = Math.max(most, ++running);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    running--;
+    return { data: {} };
+  });
+  assert.equal(most, 3, "all at once, within one time limit");
 });
 
 function codexHome(dir) {
@@ -413,7 +432,7 @@ test("a pull request that a command line only looked up is not the session's", a
   const github = async (input) => ({ data: answers(input) });
   const partly = (...failed) => async (input) => {
     const data = answers(input);
-    const lost = Object.keys(data).filter((key) => failed.some((number) => input.includes(`${key}: repository`) && data[key].pullRequest.title === titles[number]));
+    const lost = Object.keys(data).filter((key) => failed.some((number) => data[key].pullRequest.title === titles[number]));
     for (const key of lost) data[key] = null;
     return { data, errors: lost.map((key) => ({ path: [key], message: "Something went wrong" })) };
   };
@@ -426,6 +445,9 @@ test("a pull request that a command line only looked up is not the session's", a
   assert.deepEqual(await run(`${create}; cat prs.txt`, `${url(11)}\n${url(12)}`, github), [11]);
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, down), ["12?", "11?"], "GitHub cannot say which one was created");
   assert.deepEqual(await run(both, `${url(11)}\n${url(12)}`, partly(11)), ["11?"]);
+  const elsewhere = `${url(11, "beta")}\n${url(11)}`;
+  assert.deepEqual(await run(`${create} --repo me/shop; gh pr view 11 -R me/beta`, elsewhere, github), [11], "the same title elsewhere");
+  assert.deepEqual(await run(`${create}; gh pr view 11 -R me/beta`, elsewhere, github), []);
   assert.deepEqual(await run(`${create}; cat prs.txt`, `${url(11)}\n${url(12)}`, down), ["12?", "11?"]);
   // Another task created 15, whose title is a part of that of 11, at the same time.
   assert.deepEqual(await run(`${create}; gh pr view 15`, `${url(11)}\n${url(15)}`, github), [11]);
@@ -437,7 +459,7 @@ test("a pull request that a command line only looked up is not the session's", a
 });
 
 test("opened", () => {
-  const made = [{ from: NOW, to: NOW + 1000, titles: [null, "Fix `a` in  b"], single: false }];
+  const made = [{ from: NOW, to: NOW + 1000, creations: [{ title: null, repo: null }, { title: "Fix `a` in  b", repo: null }], single: false }];
   const createdAs = "Fix `a` in b";
   assert.equal(opened({}), true, "the app says so itself");
   assert.equal(opened({ made, createdAt: NOW + 500, createdAs }), true);
@@ -447,7 +469,16 @@ test("opened", () => {
   assert.equal(opened({ made }), false, "GitHub did not say");
   assert.equal(opened({ made, createdAt: NOW - 3 * 60_000, createdAs }), false);
   assert.equal(opened({ made: [...made, { ...made[0], from: NOW - 200_000, to: NOW - 170_000 }], createdAt: NOW - 180_000, createdAs }), true, "any of its commands");
-  assert.equal(opened({ made: [{ from: null, to: null, titles: [null], single: true }] }), true, "a log without times");
+  assert.equal(opened({ made: [{ from: null, to: null, creations: [], single: true }] }), true, "a log without times");
+
+  // The same title at the same time, in two repositories.
+  const pair = (repo) => {
+    const run = [{ from: NOW, to: NOW + 1000, creations: [{ title: "a", repo }], single: false }];
+    const all = ["alpha", "beta"].map((name) => ({ owner: "Me", repo: name, made: run.map((one) => ({ ...one })), createdAt: NOW, createdAs: "a" }));
+    return all.map((pull) => opened(pull, all));
+  };
+  assert.deepEqual(pair("me/alpha"), [true, false]);
+  assert.deepEqual(pair(null), [false, false], "nothing says which");
 });
 
 test("Claude sessions that are not open come from the desktop app's list", async () => {

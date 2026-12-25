@@ -138,6 +138,14 @@ const pullName = (pull) => `${pull.repo} #${pull.number}`;
 const pullState = ({ state, checks, conflict }) => state === "merged" ? "병합됨" : state === "closed" ? "닫힘" : conflict ? "충돌" : checks === "fail" ? "검사 실패"
   : checks === "pending" ? "검사 중" : state === "draft" ? "초안" : checks === "pass" ? "검사 통과" : state === "open" ? "열림" : "";
 
+/** What to add to that when GitHub did not say all of it this time, and why. */
+function pullDoubt(pull) {
+  const said = pullState({ ...pull, ...Object.fromEntries((pull.missing ?? []).map((part) => [part, null])) });
+  if (pull.unread) return pullState(pull) ? [" (이전)", "깃허브에서 새로 읽지 못해 마지막으로 읽은 상태입니다."] : ["", "깃허브에서 상태를 읽지 못했습니다."];
+  if (!pull.missing) return ["", ""];
+  return [pullState(pull) === said ? " (일부 미확인)" : " (이전)", "열려 있는 것은 확인했지만 검사 결과나 충돌 여부는 새로 읽지 못했습니다."];
+}
+
 /** Where a task belongs once its pull requests are known. The collector sorts it without them. */
 function settle(item) {
   const all = pullsOf(item);
@@ -176,8 +184,8 @@ function link(name, url, app) {
 function pullBox(item) {
   const all = pullsOf(item);
   if (!all.length) return null;
-  const chips = all.map((pull) => el(web(pull.url) ? "a" : "p", { className: pull.conflict || pull.checks === "fail" ? "bad" : "", title: [pull.title, pull.unread && "깃허브에서 새로 읽지 못해 마지막으로 읽은 상태입니다."].filter(Boolean).join("\n"),
-    ...(web(pull.url) ? { href: pull.url, target: "_blank", rel: "noopener" } : {}) }, pullName(pull), el("span", { textContent: pullState(pull) + (pull.unread && pullState(pull) ? " (이전)" : "") })));
+  const chips = all.map((pull) => el(web(pull.url) ? "a" : "p", { className: pull.conflict || pull.checks === "fail" ? "bad" : "", title: [pull.title, pullDoubt(pull)[1]].filter(Boolean).join("\n"),
+    ...(web(pull.url) ? { href: pull.url, target: "_blank", rel: "noopener" } : {}) }, pullName(pull), el("span", { textContent: pullState(pull) + pullDoubt(pull)[0] })));
   const shown = all.length > 4 ? 3 : all.length;
   const box = el("div", { className: "prs" }, ...chips.slice(0, shown));
   box.setAttribute("role", "group"); box.setAttribute("aria-label", "연계된 PR");
@@ -246,11 +254,11 @@ function drawNotes() {
   $("reload").hidden = sample || !data;
 }
 
-function run(command, args) {
+function run(command, args, seconds = 30) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
     const child = desktop.childProcess.spawn(command, args);
-    const timer = setTimeout(() => { child.kill().catch(() => {}); reject(new Error("30초 안에 끝나지 않았습니다.")); }, 30000);
+    const timer = setTimeout(() => { child.kill().catch(() => {}); reject(new Error(`${seconds}초 안에 끝나지 않았습니다.`)); }, seconds * 1000);
     child.stdout.on("data", (chunk) => { out += chunk; });
     child.stderr.on("data", (chunk) => { err += chunk; });
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
@@ -284,7 +292,7 @@ function mergePulls(next, before) {
     const known = new Map((before[item.id] ?? []).map((pull) => [pull.url.toLowerCase(), pull]));
     merged[item.id] = (item.prs ?? []).flatMap((pull) => {
       const old = known.get(pull.url.toLowerCase());
-      if (!pull.unread) return [pull];
+      if (!pull.unread) return [{ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) }];
       if (pull.unsure && !old) return []; // Whether the task opened it is not known.
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
@@ -299,9 +307,9 @@ async function loadPulls() {
   if (pullsBusy || Date.now() - pullsAt < PULLS_EVERY) return;
   pullsBusy = true; pullsAt = Date.now();
   try {
-    const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"]));
+    const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"], 60));
     pulls = mergePulls(next, pulls);
-    const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread).map((pull) => pull.url.toLowerCase())).size;
+    const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread || pull.missing).map((pull) => pull.url.toLowerCase())).size;
     pullsNote = next.prError ? `깃허브에서 ${unread ? `PR ${unread}개의` : "PR"} 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;

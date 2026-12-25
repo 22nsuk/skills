@@ -191,30 +191,26 @@ const CHECKS = { SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pend
 
 /**
  * Fills in the state of pull requests from GitHub, in place, and returns what went wrong, if anything did. Those it
- * could not read keep what they had and are marked `unread`. One that GitHub does not know or show is an answer too.
+ * could not read keep what they had and are marked `unread`; `missing` names what it could not read of the others.
+ * That GitHub does not know or show one is an answer too.
  */
 export async function readPulls(pulls, ask = gh) {
   let failure;
-  const byUrl = Map.groupBy(pulls, (pull) => pull.url.toLowerCase());
-  const groups = [...byUrl.values()];
-  for (let start = 0; start < groups.length; start += 100) {
-    const part = groups.slice(start, start + 100);
+  const groups = [...Map.groupBy(pulls, (pull) => pull.url.toLowerCase()).values()];
+  const parts = Array.from({ length: Math.ceil(groups.length / 100) }, (_, i) => groups.slice(i * 100, (i + 1) * 100));
+  // Together, so that many pull requests take no longer than a few.
+  await Promise.all(parts.map(async (part) => {
     const fields = part.map(([{ owner, repo, number }], i) => `p${i}: repository(owner: "${owner}", name: "${repo}") {
       pullRequest(number: ${number}) { state isDraft createdAt mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         timelineItems(first: 1, itemTypes: RENAMED_TITLE_EVENT) { nodes { ... on RenamedTitleEvent { previousTitle } } } } }`);
-    let answer;
-    try {
-      answer = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
-    } catch (error) {
-      for (const pull of groups.slice(start).flat()) pull.unread = true;
-      return error.message;
-    }
+    const { data = {}, errors = [] } = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` })).catch((error) => ({ errors: [error] }));
     part.forEach((same, i) => {
-      const found = answer.data[`p${i}`]?.pullRequest;
-      if (!found) {
-        const error = answer.errors?.find((one) => one.path?.[0] === `p${i}`);
-        if (error?.type === "NOT_FOUND") return;
-        failure ??= error?.message ?? answer.errors?.[0]?.message ?? "GitHub left it out of its answer";
+      const found = data[`p${i}`]?.pullRequest;
+      const own = errors.filter((one) => one.path?.[0] === `p${i}`);
+      if (!found && own[0]?.type === "NOT_FOUND") return;
+      const lost = own.map((one) => ({ commits: "checks", mergeable: "conflict" })[one.path[2]]);
+      if (!found || own.length) failure ??= (own[0] ?? errors[0])?.message ?? "GitHub left a pull request out of its answer";
+      if (!found || lost.includes(undefined)) {
         for (const pull of same) pull.unread = true;
         return;
       }
@@ -222,10 +218,10 @@ export async function readPulls(pulls, ask = gh) {
       const checks = CHECKS[found.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
       const state = { state: open && found.isDraft ? "draft" : found.state.toLowerCase(), title: oneLine(found.title),
         createdAt: time(found.createdAt), createdAs: found.timelineItems?.nodes?.[0]?.previousTitle ?? found.title, endedAt: time(found.mergedAt ?? found.closedAt),
-        ...(open && checks ? { checks } : {}), ...(open && found.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
+        ...(open && checks ? { checks } : {}), ...(open && found.mergeable === "CONFLICTING" ? { conflict: true } : {}), ...(open && lost.length ? { missing: lost } : {}) };
       for (const pull of same) Object.assign(pull, state);
     });
-  }
+  }));
   return failure;
 }
 
@@ -572,20 +568,27 @@ function commandsIn(line) {
   return { commands: commands.filter((words) => words.length), clear };
 }
 
-/** The title that a command gives the pull request it creates, null if it gives none, undefined if it creates none. */
-function createdTitle(words) {
+/** The value of an option of `gh`, null if it is not given. */
+function option(args, short, long) {
+  const at = args.findLastIndex((word) => word === long || word.startsWith(short) || word.startsWith(`${long}=`));
+  if (at < 0) return null;
+  return args[at] === short || args[at] === long ? args[at + 1] ?? null : args[at].slice(args[at].startsWith("--") ? long.length + 1 : 2);
+}
+
+/** The title and the repository that a command gives the pull request it creates, each null if it gives none; undefined if it creates none. */
+function creation(words) {
   const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
   if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
   const args = own.slice(1);
   if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
-  const at = args.findLastIndex((word) => /^(-t|--title(=.*)?)$/s.test(word));
-  return at < 0 ? null : args[at].startsWith("--title=") ? args[at].slice(8) : args[at + 1] ?? null;
+  const repo = /^(?:https?:\/\/)?(?:[^/\s$]+\/)?([^/\s$]+\/[^/\s$]+?)(?:\.git)?\/?$/.exec(option(args, "-R", "--repo") ?? "")?.[1];
+  return { title: option(args, "-t", "--title"), repo: repo?.toLowerCase() ?? null };
 }
 
 /**
  * The pull requests a Mixdog session may have opened, from what its `gh pr create` commands printed. The same command
- * line may have looked up others, so each carries in `made` when each command line that printed it ran, the titles it
- * gave and whether it did nothing else; `opened` decides with those.
+ * line may have looked up others, so each carries in `made` when each command line that printed it ran, what it created
+ * and whether it did nothing else; `opened` decides with those.
  */
 export function mixdogPulls(lines) {
   const calls = new Map();
@@ -602,8 +605,8 @@ export function mixdogPulls(lines) {
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
         const { commands, clear } = commandsIn(args.command);
-        const titles = commands.map(createdTitle).filter((title) => title !== undefined);
-        if (titles.length) calls.set(id, { from: time(item.createdAt), titles, single: clear && commands.length === 1 });
+        const creations = commands.map(creation).filter(Boolean);
+        if (creations.length) calls.set(id, { from: time(item.createdAt), creations, single: clear && commands.length === 1 });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
     const call = calls.get(item?.toolCallId);
@@ -623,15 +626,20 @@ export function mixdogPulls(lines) {
 
 const plain = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
+/** Whether a pull request is what a command line created: made while it ran, under the title and in the repository given. */
+const fits = ({ title, repo }, { from, to }, pull) => Boolean(pull.createdAt && from && to && title)
+  && pull.createdAt >= from - MINUTE && pull.createdAt <= to + MINUTE && plain(title) === plain(pull.createdAs)
+  && (!repo || repo === `${pull.owner}/${pull.repo}`.toLowerCase());
+
 /**
- * Whether a session opened a pull request. What `gh pr create` alone printed is what it created. A longer command line
- * may have printed others, even ones another task created at that moment: there GitHub has to say that it was created
- * while the command ran, under the title that `gh pr create` was given.
+ * Whether a session opened a pull request, given all it may have opened. What `gh pr create` alone printed is what it
+ * created. A longer command line may have printed others, even ones another task created at that moment: there it has
+ * to fit what the command created, and be the only one that does.
  */
-export function opened({ made, createdAt, createdAs }) {
-  if (!made) return true; // The app says so itself.
-  return made.some(({ from, to, titles, single }) => single
-    || Boolean(createdAt && from && to && createdAt >= from - MINUTE && createdAt <= to + MINUTE && titles.some((title) => title && plain(title) === plain(createdAs))));
+export function opened(pull, all = [pull]) {
+  if (!pull.made) return true; // The app says so itself.
+  return pull.made.some((run) => run.single || run.creations.some((one) => fits(one, run, pull)
+    && !all.some((other) => other !== pull && other.made?.some((its) => its.creations === run.creations && fits(one, its, other)))));
 }
 
 function mixdogLog(home, session) {
@@ -744,8 +752,8 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
   for (const item of items) {
     // One that only GitHub can confirm stays in as `unsure`: the page may have seen it confirmed before.
-    if (item.prs) item.prs = item.prs.filter((pull) => opened(pull) || pull.unread)
-      .map((pull) => (opened(pull) ? pull : { ...pull, unsure: true }))
+    if (item.prs) item.prs = item.prs.map((pull) => (opened(pull, item.prs) ? pull : { ...pull, unsure: true }))
+      .filter((pull) => !pull.unsure || pull.unread)
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };

@@ -3,8 +3,9 @@ import fs from "node:fs";
 import { test } from "node:test";
 
 const page = fs.readFileSync(new URL("../page/index.html", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-/** A function of the page that needs nothing else from it. */
-const fromPage = (name) => new Function(`${page.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]}; return ${name};`)();
+/** The last of some functions of the page, which need nothing else from it. */
+const fromPage = (...names) => new Function(`${names.map((name) =>
+  page.match(new RegExp(`^(function ${name}\\([\\s\\S]*?^}|const ${name} = [\\s\\S]*?;$)`, "m"))[0]).join("\n")}; return ${names.at(-1)};`)();
 
 test("a pull request that GitHub did not answer for keeps its last state, and the others get their new one", () => {
   const mergePulls = fromPage("mergePulls");
@@ -25,4 +26,25 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   assert.deepEqual(states([unread(11, "open")], [unread(11)]), [[11, "open", true]]);
   assert.deepEqual(states([], [known]), [], "the app no longer has it");
   assert.deepEqual(mergePulls({ sources: [{ id: "codex", ok: false }], items: [] }, { "codex:a": [known], "claude:b": [known] }), { "codex:a": [known] });
+});
+
+test("what GitHub did not say of a pull request keeps its last value and is marked", () => {
+  const mergePulls = fromPage("mergePulls");
+  const pullState = fromPage("pullState");
+  const pullDoubt = fromPage("pullState", "pullDoubt");
+  const url = "https://github.com/me/shop/pull/1";
+  const shown = (now, before) => {
+    const [pull] = mergePulls({ sources: [], items: [{ id: "codex:a", prs: [{ url, ...now }] }] }, { "codex:a": before ? [{ url, ...before }] : [] })["codex:a"];
+    return pullState(pull) + pullDoubt(pull)[0];
+  };
+  const missing = ["checks"];
+  assert.equal(shown({ state: "open", missing }, { state: "open", checks: "fail" }), "검사 실패 (이전)");
+  assert.equal(shown({ state: "open", missing }, { state: "draft" }), "열림 (일부 미확인)");
+  assert.equal(shown({ state: "open", missing }), "열림 (일부 미확인)");
+  assert.equal(shown({ state: "open", missing, conflict: true }, { state: "open", checks: "fail" }), "충돌 (일부 미확인)");
+  assert.equal(shown({ state: "open", checks: "pass", missing: ["conflict"] }, { state: "open", conflict: true }), "충돌 (이전)");
+  assert.equal(shown({ state: "open" }, { state: "open", checks: "fail" }), "열림", "it has no checks any more");
+  assert.equal(shown({ state: "merged" }, { state: "open", checks: "fail" }), "병합됨");
+  assert.equal(shown({ state: null, unread: true }, { state: "open", checks: "fail" }), "검사 실패 (이전)");
+  assert.equal(shown({ state: null, unread: true }), "");
 });
