@@ -41,7 +41,7 @@ const TIDY = new RegExp([
   /|(^|\s)이 작업(을|도|은)?\s?(보관|아카이브)(할까요|하려면|해도)/,
   /|\b((archive|close)( DET)+ (session|thread|chat)s?|(archive|delete|remove|clean up)( DET)+ (worktrees?|branch(es)?))(?=[?.,]| now|$)/,
 ].map((part) => part.source).join("").replaceAll("DET", "(this|that|the|these|old|finished|completed|merged|unused|[\\w-]*\\d[\\w-]*)"), "i");
-const WORK = /(병합|머지|merge|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
+const WORK = /(병합(?!된)|머지|merge(?!d)|푸시|push|커밋|commit|배포|deploy|\bPR)/i;
 
 // A box of side notes some replies end with. Its questions are not for the person.
 const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
