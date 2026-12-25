@@ -32,6 +32,8 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
+// "Tell me if anything goes wrong" asks for nothing now. "Decide whether to merge once it passes" does.
+const NOTICE = /((원하시|원치 않으시|원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기)면|려면(?!\s(말씀해|알려)))\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -61,7 +63,7 @@ export function findAsk(text) {
   for (const line of lines.reverse()) {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
     for (const sentence of sentences.reverse()) {
-      if (ASKS.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
+      if (ASKS.test(sentence.trim()) && !NOTICE.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
     }
   }
   return null;
@@ -105,12 +107,64 @@ export function readTail(file, bytes = TAIL_BYTES) {
   }
 }
 
+/** The JSON records in the first part of a JSONL file. A last line cut by the limit is dropped. */
+function readHead(file, bytes) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(bytes);
+    const read = fs.readSync(fd, buffer, 0, bytes, 0);
+    return buffer.toString("utf8", 0, read).split("\n").flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const time = (value) => {
   const ms = typeof value === "number" ? value : Date.parse(value ?? "");
   return Number.isFinite(ms) && ms > 1e12 ? ms : null;
 };
 
 const folderName = (cwd) => (cwd ? String(cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
+
+/** The name of a repository in the address of a remote, or null. */
+export const remoteName = (address) => /[/:]([^/:\s]+?)(\.git)?\/*$/.exec(address ?? "")?.[1] ?? null;
+
+/** The name of the repository that a folder is in, from its `origin`, or null. A worktree has it in the main folder. */
+export function repoOf(dir) {
+  try {
+    for (let at = path.resolve(dir), up; ; at = up) {
+      const git = path.join(at, ".git");
+      const stat = fs.statSync(git, { throwIfNoEntry: false });
+      if (stat) {
+        let home = git;
+        if (stat.isFile()) {
+          home = path.resolve(at, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(git, "utf8"))[1]);
+          const common = path.join(home, "commondir");
+          if (fs.existsSync(common)) home = path.resolve(home, fs.readFileSync(common, "utf8").trim());
+        }
+        const config = fs.readFileSync(path.join(home, "config"), "utf8");
+        return remoteName(/^\[remote "origin"\][^[]*?^\s*url\s*=\s*(.+?)\s*$/m.exec(config)?.[1]);
+      }
+      up = path.dirname(at);
+      if (up === at) return null;
+    }
+  } catch {
+    return null; // Gone, or not to be read.
+  }
+}
+
+/** `repoOf` for many tasks, which often share a folder. */
+const repoReader = (known = new Map()) => (dir) => {
+  if (!dir) return null;
+  if (!known.has(dir)) known.set(dir, repoOf(dir));
+  return known.get(dir);
+};
 
 /**
  * Gives `read` an app's database and leaves no file behind. A plain read-only connection is not enough for that: on a
@@ -234,6 +288,22 @@ export async function readPulls(pulls, ask = gh) {
   return failure;
 }
 
+/**
+ * The open pull requests of the person `gh` is signed in as, newest change first. The page shows those that no task
+ * here has: they were opened in the cloud, on another computer or long ago.
+ */
+export async function readOpenPulls(ask = gh) {
+  const { data, errors } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    nodes { url number title isDraft updatedAt mergeable repository { name owner { login } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }` }));
+  const nodes = data?.viewer?.pullRequests?.nodes;
+  if (!nodes) throw new Error(errors?.[0]?.message ?? "GitHub did not list the open pull requests");
+  return nodes.filter(Boolean).map((one) => {
+    const checks = CHECKS[one.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
+    return { url: one.url, owner: one.repository.owner.login, repo: one.repository.name, number: one.number, title: oneLine(one.title),
+      state: one.isDraft ? "draft" : "open", updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
+  });
+}
+
 // ---- Claude -----------------------------------------------------------------------------------
 
 const textOf = (content) =>
@@ -256,10 +326,32 @@ function fromPerson(record) {
   return Boolean(text.trim()) && !COMMAND_RECORD.test(text);
 }
 
+/**
+ * Keeps in `jobs` what a session runs in the background, by id with the time it started: commands, agents, monitors.
+ * An end is told in a notice, which is looked for only where the app writes one, since a tool may print the same tags.
+ */
+function followJobs(jobs, record) {
+  const result = record.type === "user" && !record.isSidechain && record.toolUseResult;
+  if (result && typeof result === "object") {
+    const started = result.backgroundTaskId ?? result.resumedAgentId ?? (result.isAsync ? result.agentId : null)
+      ?? (result.taskId && /^Monitor started/.test(textOf(record.message?.content?.[0]?.content ?? record.message?.content)) ? result.taskId : null);
+    if (started) jobs.set(started, time(record.timestamp));
+    else if (result.task_id && result.task_type) jobs.delete(result.task_id); // It was stopped.
+  }
+  const notice = record.type === "user" ? record.message?.content : record.type === "attachment" ? record.attachment?.prompt
+    : record.type === "queue-operation" && record.operation === "enqueue" ? record.content : null;
+  if (!notice) return;
+  for (const [, text] of (typeof notice === "string" ? notice : record.type === "user" ? "" : textOf(notice)).matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+    const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(text)?.[1];
+    if (id && (/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(text) || text.includes("[Monitor expired after"))) jobs.delete(id);
+  }
+}
+
 /** The last reply in a transcript that the person has not answered, when it was written, and the session's link id. */
 export function claudeTail(records) {
-  const tail = { reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null };
+  const tail = { reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
   for (const record of records) {
+    followJobs(tail.jobs, record);
     if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
     if (record.isSidechain || (record.type !== "assistant" && record.type !== "user")) continue;
     const text = textOf(record.message?.content);
@@ -280,7 +372,7 @@ export function claudeTail(records) {
  * State of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
  * `session` is what the desktop app keeps about it. Its summary of a reply counts only while it is about the last one.
  */
-export function claudeState(entry, { reply, replyId, repliedAt, command }, session) {
+export function claudeState(entry, { reply, replyId, repliedAt, command, jobs }, session) {
   // A background session reports `state`, an open one `status`.
   if (entry?.status === "waiting" || entry?.state === "blocked") {
     return { state: "needs", ask: findAsk(reply), reason: entry.waitingFor || "waiting" };
@@ -289,19 +381,26 @@ export function claudeState(entry, { reply, replyId, repliedAt, command }, sessi
   if (entry?.state === "failed") return { state: "check", reason: "failed" };
   if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { state: "check", reason: "unknown" };
   const ask = findAsk(reply);
-  // A session that a project chat started reports there, and the person reads it there.
-  const unread = repliedAt && session && !session.remoteControlSpawn && !(session.lastFocusedAt >= repliedAt);
+  // A session that a project chat or another session started reports there, and the person reads it there.
+  const unread = repliedAt && session && !session.remoteControlSpawn && !session.spawnedFrom && !(session.lastFocusedAt >= repliedAt);
+  // The app calls a session idle while it waits for what it runs in the background. That ends with the app that started it.
+  const waits = entry?.status === "idle" && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
+  const running = { state: "running", reason: "background" };
   const ended = unread ? { state: "check", reason: "unread" } : { state: "done" };
   const summary = session?.postTurnSummary;
   if (replyId && summary?.summarizes_uuid === replyId) {
     const action = oneLine(summary.needs_action, 160) || ask;
-    if (summary.status_category === "blocked") return summary.asks_user ? asked(action) : { state: "check", reason: "blocked", ask: action };
+    if (summary.status_category === "blocked" && summary.asks_user) return asked(action);
+    if (summary.goes_on && waits) return running;
+    if (summary.status_category === "blocked" && !session.remoteControlSpawn) return { state: "check", reason: "blocked", ask: action };
     if (summary.goes_on && !session.remoteControlSpawn) return { state: "check", reason: "unfinished" };
+    if (summary.status_category === "blocked") return ended;
+    // What still runs after work that does not go on is something like a development server.
     if (["completed", "review_ready"].includes(summary.status_category)) {
       return summary.asks_user && ask ? { state: "check", reason: isTidy(ask) ? "tidy" : "offer", ask } : ended;
     }
   }
-  if (!ask) return ended;
+  if (!ask) return waits ? running : ended;
   // Someone who runs only a command after a question has seen it and may be done with the task.
   return command && !isTidy(ask) ? { state: "check", reason: "command", ask } : asked(ask);
 }
@@ -375,13 +474,31 @@ function claudeBridge(file) {
   return null;
 }
 
-export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents }) {
+const HTML = { lt: "<", gt: ">", amp: "&", quot: '"', "#34": '"', "#39": "'" };
+
+/** What the person wrote to the project chat that started a session, from the session's first message, or "". */
+export function requestIn(records) {
+  const text = textOf(records.find((record) => record.type === "user")?.message?.content);
+  const said = /<message\b[^>]*\btrigger="true"[^>]*>([\s\S]*?)<\/message>/.exec(text)?.[1] ?? "";
+  return oneLine(said.replace(/&(lt|gt|amp|quot|#34|#39);/g, (_, name) => HTML[name]));
+}
+
+/** The names of the repositories a session worked in: those it wrote to, else those of its pull requests, else its folder's. */
+function claudeRepos(session, cwd, repoIn) {
+  const written = (Array.isArray(session?.writtenRepositories) ? session.writtenRepositories : []).map(repoIn);
+  const names = [...new Set([...written, ...claudePulls(session).map((pull) => pull.repo)].filter(Boolean))];
+  return names.length ? names : [repoIn(cwd)].filter(Boolean);
+}
+
+export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents, repoIn = repoReader() }) {
   const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
   const sessions = desktop ? desktopSessions(desktop, since) : new Map();
   const projects = path.join(home, "projects");
   const files = new Map(list(projects).flatMap((folder) =>
     list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
+  const bySession = new Map([...sessions].map(([id, session]) => [session.sessionId, id]));
   const items = [];
+  const started = new Map(); // The files of sessions that a project chat started.
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
     const session = sessions.get(id);
@@ -389,21 +506,44 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     if (session?.isArchived && !(entry?.status === "busy" || entry?.state === "working")) continue;
     const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
-    if (file && !tail.reply) tail = claudeTail(readTail(file));
+    // The start of what runs in the background may lie further back. It matters only while the session is open and idle.
+    const summary = session?.postTurnSummary;
+    const mayWait = entry?.status === "idle" && !(tail.replyId && summary?.summarizes_uuid === tail.replyId && !summary.goes_on);
+    if (file && (!tail.reply || mayWait)) tail = claudeTail(readTail(file));
     // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
+    const repos = claudeRepos(session, cwd, repoIn);
+    if (session?.remoteControlSpawn && file) started.set(`claude:${id}`, file);
     items.push({
       id: `claude:${id}`,
       tool: "claude",
       title: oneLine(entry?.name || session?.title || folderName(cwd) || id),
       folder: folderName(cwd),
+      ...(repos.length ? { repos } : {}),
+      ...(session?.remoteControlSpawn ? { spawned: true } : {}),
       lastAt: tail.lastAt ?? time(session?.lastActivityAt) ?? time(entry?.startedAt),
       app: session?.sessionId ? `claude://claude.ai/epitaxy/${session.sessionId}` : null,
       url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
       ...claudeState(entry, tail, session),
       ...(prs ? { prs: claudePulls(session) } : {}),
     });
+  }
+  const shown = new Set(items.map((item) => item.id));
+  for (const item of items) {
+    // The nearest session above it that is in the list.
+    const above = new Set([item.id.slice(7)]);
+    for (let id = bySession.get(sessions.get(item.id.slice(7))?.spawnedFrom?.sessionId); id && !above.has(id); id = bySession.get(sessions.get(id)?.spawnedFrom?.sessionId)) {
+      above.add(id);
+      if (shown.has(`claude:${id}`)) {
+        item.parent = `claude:${id}`;
+        break;
+      }
+    }
+  }
+  // The app gives all sessions of project chats one title. What the person asked for tells them apart.
+  for (const same of Map.groupBy(items.filter((item) => started.has(item.id)), (item) => item.title).values()) {
+    if (same.length > 1) for (const item of same) item.title = requestIn(readHead(started.get(item.id), TAIL_BYTES / 8)) || item.title;
   }
   return { items, ...(desktop && !sessions.size ? { warning: "desktop app session list not found" } : {}) };
 }
@@ -458,7 +598,7 @@ function codexTail(file, now) {
   }
 }
 
-export async function collectCodex({ home, now, since, prs }) {
+export async function collectCodex({ home, now, since, prs, repoIn = repoReader() }) {
   const file = path.join(home, "state_5.sqlite");
   if (!fs.existsSync(file)) throw new Error("state_5.sqlite not found");
   const pulls = new Map();
@@ -470,7 +610,8 @@ export async function collectCodex({ home, now, since, prs }) {
       for (const [id, found] of Map.groupBy(attached, (one) => one.thread_id)) pulls.set(id, pullsIn(...found.map((one) => one.payload)));
     }
     // All of them, however old: an agent that runs now may have been started by one that has been still for days.
-    return db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at, archived
+    const origin = db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "git_origin_url");
+    return db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at, archived${origin ? ", git_origin_url" : ""}
       FROM threads ORDER BY updated_at DESC`).all();
   });
   const parents = new Map(rows.map((row) => [row.id, codexParent(row.source)]));
@@ -494,12 +635,15 @@ export async function collectCodex({ home, now, since, prs }) {
     // Old records are compressed or removed. A task that has been still for a day is not running.
     if (state.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) state = { state: "done", lastAt: null };
     const running = children.get(row.id);
+    const repo = remoteName(row.git_origin_url) ?? repoIn(row.cwd);
     if (running) state = { ...(state.state === "needs" ? state : { state: "running" }), lastAt: Math.max(state.lastAt ?? 0, running.lastAt) };
     return {
       id: `codex:${row.id}`,
       tool: "codex",
       title: oneLine(row.name || row.title || row.id),
       folder: folderName(row.cwd),
+      ...(repo ? { repos: [repo] } : {}),
+      ...(row.thread_source === "agent_created_thread" ? { spawned: true } : {}),
       app: `codex://threads/${row.id}`,
       url: null,
       ...(running ? { children: running.count } : {}),
@@ -652,7 +796,7 @@ function mixdogLog(home, session) {
     .flatMap((name) => fs.readFileSync(path.join(dir, name), "utf8").split("\n"));
 }
 
-export async function collectMixdog({ home, now, since, prs }) {
+export async function collectMixdog({ home, now, since, prs, repoIn = repoReader() }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
   const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && !row.closed && !row.deleted
@@ -712,11 +856,13 @@ export async function collectMixdog({ home, now, since, prs }) {
         if (ask) state = asked(ask);
         else if (row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount) state = { state: "check", reason: "unread" };
       }
+      const repo = repoIn(row.cwd);
       return {
         id: `mixdog:${row.id}`,
         tool: "mixdog",
         title: oneLine(row.user_name || row.title || row.summary.title || row.id),
         folder: folderName(row.cwd),
+        ...(repo ? { repos: [repo] } : {}),
         lastAt: Math.max(row.lastAt ?? 0, ...running.map((agent) => agent.lastAt)) || null,
         app: `mixdog://session/${row.id}`,
         url: null,
@@ -733,11 +879,12 @@ export async function collectMixdog({ home, now, since, prs }) {
 /** One source that fails does not hide the others: its error is reported beside their items. */
 export async function snapshot({ now = Date.now(), days = 7, prs = false, askGitHub, env = process.env, homedir = os.homedir(), listAgents } = {}) {
   const since = now - days * 24 * 60 * MINUTE;
+  const repoIn = repoReader();
   const jobs = {
-    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, prs, listAgents,
+    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, prs, listAgents, repoIn,
       desktop: env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Claude-Data") : null }),
-    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs }),
-    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs }),
+    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs, repoIn }),
+    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs, repoIn }),
   };
   const items = [];
   const sources = await Promise.all(Object.entries(jobs).map(async ([id, job]) => {
@@ -753,14 +900,19 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   }));
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
   const pulls = items.flatMap((item) => item.prs ?? []);
-  const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
+  let openPulls;
+  const [prError = "", openPullsError] = prs ? await Promise.all([
+    pulls.length ? readPulls(pulls, askGitHub) : undefined,
+    readOpenPulls(askGitHub).then((found) => { openPulls = found; }, (error) => error.message),
+  ]) : [];
   for (const item of items) {
     // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
     if (item.prs) item.prs = item.prs.map((pull) => [opened(pull), pull]).filter(([how]) => how !== "no")
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
-  return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
+  return { version: 1, generatedAt: now, days, sources, items, ...(openPulls ? { openPulls } : {}),
+    ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };
 }
 
 export const toAscii = (value, indent) =>

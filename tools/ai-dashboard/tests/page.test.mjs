@@ -75,10 +75,40 @@ test("a pull request that only likely belongs to a task may add it to the list b
   assert.equal(settle("needs", { ...ended, unread, unlisted: true }).state, "needs", "there may be a new one");
 });
 
+test("a session started by another one is shown under it unless it needs the person", () => {
+  const families = fromPage("isAside", "families");
+  const item = (id, state, parent, more) => ({ id, state, title: id, lastAt: 1, ...(parent && { parent }), ...more });
+  const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
+  const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
+  assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
+  assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
+  assert.deepEqual(rows([item("b", "check", "gone", { reason: "failed" })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
+  const failed = item("b", "check", "a", { reason: "failed", lastAt: 9 });
+  assert.deepEqual(rows([item("a", "done"), failed]), [["a", "check", "child", undefined, ["b"]]]);
+  assert.equal(families([item("a", "done"), failed], () => false)[0].lastAt, 9);
+  assert.equal(rows([item("a", "running"), failed])[0][1], "running");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, reason: "pull" }])[0][1], "check");
+  assert.equal(rows([item("a", "done"), failed], (one) => one.id === "b")[0][1], "done", "it was put away");
+  for (const reason of ["unread", "tidy", "settled"]) assert.equal(rows([item("a", "done"), item("b", "check", "a", { reason })])[0][1], "done", reason);
+  assert.deepEqual(rows([item("a", "done", "b"), item("b", "done", "a")]), [plain("a"), plain("b")], "no task is lost in a circle");
+});
+
+test("open pull requests that no task shows are listed apart", () => {
+  const looseOf = fromPage("looseOf");
+  const pull = (number, title = "") => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title });
+  const open = [pull(1), pull(2, "Fix login")];
+  const numbers = (shown, more) => looseOf(open, shown, { tool: "", words: "", ...more }).map((one) => one.number);
+  assert.deepEqual(numbers([{ url: "https://github.com/Me/Shop/pull/1" }]), [2]);
+  assert.deepEqual(numbers([], { words: "login" }), [2]);
+  assert.deepEqual(numbers([], { words: "shop #1" }), [1]);
+  assert.deepEqual(numbers([], { tool: "codex" }), [], "they belong to no app");
+});
+
 test("when the collector fails, all pull requests are marked as not read again", async () => {
   const known = { url: "https://github.com/me/shop/pull/1", number: 1, state: "closed", endedAt: 2 };
   const names = ["pulls", "run", "collector", "kept", "data", "draw", "TOOLS", "PULLS_EVERY"];
-  const body = `let pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]}
+  const body = `let mine = [], mineNote = "", pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]}
     ${page.match(/^function mergePulls\([\s\S]*?^}/m)[0]} ${page.match(/^async function loadPulls\([\s\S]*?^}/m)[0]} return loadPulls().then(() => [pulls, pullsNote]);`;
   const load = (run) => new Function(...names, body)({ "codex:a": [known] }, run, async () => "", { days: 7 }, null, () => {}, {}, 1);
   const [pulls, note] = await load(async () => { throw new Error("timeout"); });

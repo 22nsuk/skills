@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readPulls, readTail, snapshot, toAscii,
+  claudeState, claudeTail, claudeUrl, codexParent, codexState, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
 } from "../collect.mjs";
 
 const NOW = Date.parse("2026-12-24T05:00:00Z");
@@ -61,7 +61,7 @@ test("claudeTail finds the reply the person has not answered", () => {
   const ask = say("assistant", "푸시할까요?", 3, { uuid: "r1" });
   const reply = (...records) => claudeTail([ask, ...records]).reply;
   assert.deepEqual(claudeTail([ask]), 
-    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null });
+    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map() });
   assert.equal(reply(say("user", "응", 2)), null);
   assert.equal(reply(say("user", "응", 2, { turnOrigin: { kind: "human" } })), null);
   assert.equal(reply(say("user", "<command-message>review</command-message>", 2)), null, "a skill command is a new task");
@@ -79,6 +79,68 @@ test("claudeTail finds the reply the person has not answered", () => {
   assert.equal(claudeTail([ask, others[1]]).lastAt, NOW - 180_000, "a command is not work on the task");
   assert.deepEqual(others.map((record) => claudeTail([ask, record]).command), [false, true, false, false, false, false, false]);
   assert.equal(claudeTail([others[1], ask]).command, false, "only a command after the reply counts");
+});
+
+test("findAsk leaves out advice for a case that may never come", () => {
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요."]) assert.equal(findAsk(text), null, text);
+  for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요."]) assert.equal(findAsk(text), text);
+  assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
+});
+
+test("a session that waits for what it runs in the background is running", () => {
+  const did = (minutes, toolUseResult, text = "ok") => ({ type: "user", timestamp: ago(minutes), toolUseResult, message: { content: [{ type: "tool_result", content: text }] } });
+  const notice = (id, body) => `<task-notification>\n<task-id>${id}</task-id>\n${body}\n</task-notification>`;
+  const ended = (id, status = "completed") => notice(id, `<status>${status}</status>`);
+  const jobs = (...records) => [...claudeTail(records).jobs.keys()];
+  const start = did(9, { backgroundTaskId: "b1" });
+  assert.deepEqual(jobs(start, did(8, { isAsync: true, agentId: "a1" }), did(7, { taskId: "m1" }, "Monitor started (task m1, expires in 5m)"), did(6, { taskId: "t1" }, "Updated task")), ["b1", "a1", "m1"]);
+  assert.deepEqual(jobs(start, { type: "user", timestamp: ago(5), message: { content: ended("b1") } }), []);
+  assert.deepEqual(jobs(start, { type: "attachment", attachment: { prompt: ended("b1", "failed") } }), []);
+  assert.deepEqual(jobs(start, { type: "queue-operation", operation: "enqueue", content: ended("b1", "killed") }), []);
+  assert.deepEqual(jobs(start, did(5, { task_id: "b1", task_type: "local_bash" })), [], "it was stopped");
+  assert.deepEqual(jobs(start, did(5, {}, ended("b1"))), ["b1"], "a tool printed it");
+  assert.deepEqual(jobs(start, { type: "user", message: { content: notice("b1", "<event>line</event>") } }), ["b1"]);
+  assert.deepEqual(jobs(start, { type: "user", message: { content: notice("b1", "<event>[Monitor expired after 5m]</event>") } }), []);
+  assert.deepEqual(jobs(did(9, { isAsync: true, agentId: "a1" }), { type: "user", message: { content: ended("a1") } }, did(3, { resumedAgentId: "a1" })), ["a1"]);
+
+  const open = { status: "idle", startedAt: NOW - 60 * 60_000 }, tail = { reply: "기다립니다.", replyId: "r", jobs: new Map([["b1", NOW - 9 * 60_000]]) };
+  const state = (summary, entry = open, more = {}) => claudeState(entry, { ...tail, ...more }, { ...(summary && { postTurnSummary: { summarizes_uuid: "r", ...summary } }) });
+  assert.deepEqual(state(null), { state: "running", reason: "background" });
+  assert.equal(state({ status_category: "review_ready", goes_on: true }).state, "running");
+  assert.equal(state({ status_category: "review_ready", goes_on: true }, open, { jobs: new Map() }).reason, "unfinished");
+  assert.equal(state({ status_category: "completed" }).state, "done", "a server that stays on");
+  assert.equal(state({ status_category: "blocked", needs_action: "승인", asks_user: true, goes_on: true }).state, "needs");
+  assert.equal(state(null, open, { reply: "어느 쪽으로 할까요?" }).state, "needs");
+  assert.equal(state(null, null).state, "done", "the session is closed");
+  assert.equal(state(null, { ...open, startedAt: NOW }).state, "done", "it ran before the app was started again");
+});
+
+test("repoOf reads the remote of a folder, also in a worktree", () => {
+  for (const address of ["https://github.com/me/shop.git", "https://github.com/me/shop", "git@github.com:me/shop.git", "ssh://git@host/me/shop/"]) assert.equal(remoteName(address), "shop", address);
+  assert.equal(remoteName(null), null);
+  const dir = tempDir(), main = path.join(dir, "folder"), tree = path.join(dir, "tree");
+  fs.mkdirSync(path.join(main, ".git", "worktrees", "tree"), { recursive: true });
+  fs.mkdirSync(path.join(main, "src"));
+  fs.mkdirSync(tree);
+  assert.equal(repoOf(main), null, "no config");
+  fs.writeFileSync(path.join(main, ".git", "config"), '[remote "fork"]\n\turl = https://github.com/me/other.git\n[remote "origin"]\n\tfetch = x\n\turl = https://github.com/me/shop.git\n');
+  fs.writeFileSync(path.join(main, ".git", "worktrees", "tree", "commondir"), "../..\n");
+  fs.writeFileSync(path.join(tree, ".git"), `gitdir: ${path.join(main, ".git", "worktrees", "tree")}\n`);
+  assert.deepEqual([main, path.join(main, "src"), tree, path.join(dir, "gone")].map(repoOf), ["shop", "shop", "shop", null]);
+});
+
+test("requestIn takes what the person asked for from the first message of a session", () => {
+  const first = '<wake><message from="agent" id="1">no</message><message trigger="true" from="human">링크 &amp; 버튼을\n고쳐줘</message></wake>';
+  assert.equal(requestIn([{ type: "mode" }, say("user", first), say("user", "later")]), "링크 & 버튼을 고쳐줘");
+  assert.equal(requestIn([say("user", "그냥 시작")]), "");
+  assert.equal(requestIn([]), "");
+});
+
+test("readOpenPulls lists the person's open pull requests", async () => {
+  const node = { url: url(1), number: 1, title: "a", isDraft: true, updatedAt: ago(5), mergeable: "CONFLICTING", repository: { name: "shop", owner: { login: "me" } }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } };
+  assert.deepEqual(await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node, null] } } } })),
+    [{ url: url(1), owner: "me", repo: "shop", number: 1, title: "a", state: "draft", updatedAt: NOW - 5 * 60_000, checks: "fail", conflict: true }]);
+  await assert.rejects(readOpenPulls(async () => ({ data: { viewer: null }, errors: [{ message: "Bad credentials" }] })), /Bad credentials/);
 });
 
 test("claudeState", () => {
@@ -504,6 +566,19 @@ test("Claude sessions that are not open come from the desktop app's list", async
   const closed = result.items.find((item) => item.id === "claude:closed");
   assert.deepEqual([closed.title, closed.folder, closed.url, closed.app],
     ["제목 closed", "Skills", "https://claude.ai/code/session_01New", "claude://claude.ai/epitaxy/local_closed"]);
+  add("child", { spawnedFrom: { sessionId: "local_filed" } });
+  add("grandchild", { spawnedFrom: { sessionId: "local_child" } });
+  add("filed", { isArchived: true, spawnedFrom: { sessionId: "local_closed" } });
+  add("loop", { spawnedFrom: { sessionId: "local_loop" } });
+  for (const [id, text] of [["job1", "링크를 고쳐줘"], ["job2", "PR을 보여줘"]]) {
+    add(id, { title: "자동 제목", remoteControlSpawn: {}, prs: [{ url: url(1), own: true }], postTurnSummary: { summarizes_uuid: `${id}-r`, status_category: "blocked" } });
+    jsonl(path.join(dir, ".claude", "projects", "p", `${id}.jsonl`), [say("user", `<message trigger="true">${text}</message>`, 9), say("assistant", "끝났습니다.", 5, { uuid: `${id}-r` })]);
+  }
+  const more = await run({ LOCALAPPDATA: local });
+  const one = (id) => more.items.find((item) => item.id === `claude:${id}`);
+  assert.deepEqual(["child", "grandchild", "loop", "closed"].map((id) => one(id).parent), ["claude:closed", "claude:child", undefined, undefined], "past one that is archived");
+  assert.deepEqual(["job1", "job2"].map((id) => [one(id).title, one(id).spawned, one(id).repos, one(id).state]),
+    [["링크를 고쳐줘", true, ["shop"], "done"], ["PR을 보여줘", true, ["shop"], "done"]], "the project chat has its result");
   const without = await run({ LOCALAPPDATA: dir });
   assert.deepEqual(states(without, "claude"), { open: "done" });
   assert.match(without.sources[0].warning, /not found/);
@@ -521,6 +596,7 @@ test("with prs each task has its pull requests, also when GitHub cannot be asked
   const prs = (result, id) => result.items.find((item) => item.id === id).prs?.map((pull) => [pull.number, pull.state]);
   const result = await take({ ...options, prs: true, askGitHub: async () => { throw new Error("gh is not on PATH"); } });
   assert.equal(result.prError, "gh is not on PATH");
+  assert.equal(result.openPullsError, "gh is not on PATH");
   assert.deepEqual(prs(result, "claude:s"), [[6, "open"], [4, "merged"]]);
   assert.deepEqual(prs(result, "codex:run"), [[2, null], [1, null]]);
   assert.deepEqual(prs(result, "codex:parent"), []);
