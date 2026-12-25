@@ -6,17 +6,23 @@ const page = fs.readFileSync(new URL("../page/index.html", import.meta.url), "ut
 /** A function of the page that needs nothing else from it. */
 const fromPage = (name) => new Function(`${page.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]}; return ${name};`)();
 
-test("while GitHub cannot be asked, new pull requests are shown and the known ones keep their state", () => {
-  const keepStates = fromPage("keepStates");
+test("a pull request that GitHub did not answer for keeps its last state, and the others get their new one", () => {
+  const mergePulls = fromPage("mergePulls");
   const pull = (number, state = null, more = {}) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state, ...more });
-  const states = (now, before) => keepStates(now, before).map((one) => [one.number, one.state]);
+  const unread = (number, state, more) => pull(number, state, { unread: true, ...more });
+  const merge = (now, before, sources = [{ id: "codex", ok: true }]) => mergePulls({ sources, items: [{ id: "codex:a", prs: now }] }, { "codex:a": before })["codex:a"];
+  const states = (now, before) => merge(now, before).map((one) => [one.number, one.state, Boolean(one.unread)]);
   const known = pull(11, "open", { title: "a", checks: "pass" });
-  assert.deepEqual(keepStates([pull(12), pull(11)], [known]), [pull(12), known]);
-  assert.deepEqual(keepStates([pull(12), pull(11)], keepStates([pull(12), pull(11)], [known])), [pull(12), known], "a long outage");
-  assert.deepEqual(states([pull(11)], [known, pull(10, "merged")]), [[11, "open"], [10, "merged"]], "one that only GitHub could confirm");
-  assert.deepEqual(states([pull(11, "merged")], [known]), [[11, "merged"]], "the app knows that it has ended");
-  assert.deepEqual(states([pull(11, "open")], [pull(11, "draft")]), [[11, "draft"]]);
-  assert.deepEqual(states([pull(11, "open")], [pull(11, "merged")]), [[11, "merged"]], "the app's record is older");
-  assert.deepEqual(states([pull(11, "open")], [pull(11)]), [[11, "open"]]);
-  assert.deepEqual(states([], []), []);
+  const outage = [unread(12), unread(11)];
+  assert.deepEqual(merge(outage, [known]), [unread(12), { ...known, unread: true }], "a new link stays");
+  assert.deepEqual(merge(outage, merge(outage, [known])), merge(outage, [known]), "a long outage");
+  assert.deepEqual(states([pull(11, "open"), unread(51)], [pull(11, "draft"), pull(51, "open")]), [[11, "open", false], [51, "open", true]], "one of them failed");
+  assert.deepEqual(merge([known], [unread(11, "draft")]), [known], "answered again");
+  assert.deepEqual(states([unread(10, null, { unsure: true }), unread(13, null, { unsure: true })], [pull(10, "merged")]), [[10, "merged", true]], "one that only GitHub could confirm");
+  assert.deepEqual(states([unread(11, "merged")], [known]), [[11, "merged", true]], "the app knows that it has ended");
+  assert.deepEqual(states([unread(11, "open")], [pull(11, "draft")]), [[11, "draft", true]]);
+  assert.deepEqual(states([unread(11, "open")], [pull(11, "merged")]), [[11, "merged", true]], "the app's record is older");
+  assert.deepEqual(states([unread(11, "open")], [unread(11)]), [[11, "open", true]]);
+  assert.deepEqual(states([], [known]), [], "the app no longer has it");
+  assert.deepEqual(mergePulls({ sources: [{ id: "codex", ok: false }], items: [] }, { "codex:a": [known], "claude:b": [known] }), { "codex:a": [known] });
 });

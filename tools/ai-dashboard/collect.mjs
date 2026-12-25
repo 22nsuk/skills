@@ -175,8 +175,8 @@ function gh(input) {
       (error, stdout, stderr) => {
         // One pull request that cannot be read makes gh fail, but the others are in the output.
         try {
-          const { data } = JSON.parse(stdout);
-          if (data) return resolve(data);
+          const answer = JSON.parse(stdout);
+          if (answer.data) return resolve(answer);
         } catch {
           // Not an answer: report the error below.
         }
@@ -189,8 +189,12 @@ function gh(input) {
 
 const CHECKS = { SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending" };
 
-/** Fills in the state of pull requests from GitHub, in place. Those it cannot read keep what they had. */
+/**
+ * Fills in the state of pull requests from GitHub, in place, and returns what went wrong, if anything did. Those it
+ * could not read keep what they had and are marked `unread`. One that GitHub does not know or show is an answer too.
+ */
 export async function readPulls(pulls, ask = gh) {
+  let failure;
   const byUrl = Map.groupBy(pulls, (pull) => pull.url.toLowerCase());
   const groups = [...byUrl.values()];
   for (let start = 0; start < groups.length; start += 100) {
@@ -198,10 +202,22 @@ export async function readPulls(pulls, ask = gh) {
     const fields = part.map(([{ owner, repo, number }], i) => `p${i}: repository(owner: "${owner}", name: "${repo}") {
       pullRequest(number: ${number}) { state isDraft createdAt mergedAt closedAt title mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         timelineItems(first: 1, itemTypes: RENAMED_TITLE_EVENT) { nodes { ... on RenamedTitleEvent { previousTitle } } } } }`);
-    const data = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
+    let answer;
+    try {
+      answer = await ask(JSON.stringify({ query: `{ ${fields.join("\n")} }` }));
+    } catch (error) {
+      for (const pull of groups.slice(start).flat()) pull.unread = true;
+      return error.message;
+    }
     part.forEach((same, i) => {
-      const found = data[`p${i}`]?.pullRequest;
-      if (!found) return;
+      const found = answer.data[`p${i}`]?.pullRequest;
+      if (!found) {
+        const error = answer.errors?.find((one) => one.path?.[0] === `p${i}`);
+        if (error?.type === "NOT_FOUND") return;
+        failure ??= error?.message ?? answer.errors?.[0]?.message ?? "GitHub left it out of its answer";
+        for (const pull of same) pull.unread = true;
+        return;
+      }
       const open = found.state === "OPEN";
       const checks = CHECKS[found.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
       const state = { state: open && found.isDraft ? "draft" : found.state.toLowerCase(), title: oneLine(found.title),
@@ -210,6 +226,7 @@ export async function readPulls(pulls, ask = gh) {
       for (const pull of same) Object.assign(pull, state);
     });
   }
+  return failure;
 }
 
 // ---- Claude -----------------------------------------------------------------------------------
@@ -522,16 +539,53 @@ function createdIn(text) {
   return alone.filter((line) => !existing.has(line)).join("\n");
 }
 
+/** The parts of a command line: here-strings, a here-document, comments, quoted text, separators, spaces. */
+const PART = new RegExp([
+  /@'\n(?<raw>[\s\S]*?)\n'@/, /@"\n(?<here>[\s\S]*?)\n"@/, /<<-?\s*(?<q>['"]?)(?<end>\w+)\k<q>[^\n]*\n[\s\S]*?^\s*\k<end>$/,
+  /(?<=^|\s)#[^\n]*|<#[\s\S]*?#>|[`\\]\n|[\d*]?>&\d|[ \t]+/, /'(?<single>(?:[^']|'')*)'/, /"(?<double>(?:[^"\\`]|""|[\\`][\s\S])*)"/,
+  /(?<split>[;&|\n(){}])/, /[\\`](?<escaped>["'`$])/, /(?<other>[\s\S])/,
+].map((part) => part.source).join("|"), "gm");
+
 /**
- * Whether a command line is one command: outside quotation marks nothing joins another to it. A mark it reads wrongly
- * makes it look like more than one, which is the careful side.
+ * The commands in a command line, each as its words. PowerShell and sh differ, and either may have run it: where the
+ * two could read it differently, or something in it runs out of sight, it is not `clear`.
  */
-const isSingle = (command) => !/[;&|`\n]|\$\(/.test(command.trim()
-  .replace(/@(["'])\r?\n[\s\S]*?\n\1@/g, "").replace(/'[^']*'|"(?:[^"\\`$]|[\\`][\s\S]|\$(?!\())*"/g, ""));
+function commandsIn(line) {
+  const commands = [[]];
+  let word = null, clear = true;
+  const end = () => { if (word !== null) commands.at(-1).push(word); word = null; };
+  for (const { groups } of line.replaceAll("\r\n", "\n").matchAll(PART)) {
+    const { raw, here, end: mark, single, double, split, escaped, other } = groups;
+    const quoted = here ?? double;
+    if (quoted !== undefined && /\$\(|\\["`$]/.test(quoted)) clear = false;
+    if (split || mark) { end(); commands.push([]); if (mark) clear = false; }
+    else if (raw !== undefined) word = (word ?? "") + raw;
+    else if (single !== undefined) word = (word ?? "") + single.replaceAll("''", "'");
+    else if (quoted !== undefined) {
+      word = (word ?? "") + quoted.replace(/""|`([\s\S])|\\(["`$])/g, (_, tick, slash) => ({ n: "\n", r: "\r", t: "\t" })[tick] ?? tick ?? slash ?? '"');
+    } else if (escaped || other) {
+      if (escaped || /["'`]/.test(other)) clear = false;
+      word = (word ?? "") + (escaped ?? other);
+    } else end();
+  }
+  end();
+  return { commands: commands.filter((words) => words.length), clear };
+}
+
+/** The title that a command gives the pull request it creates, null if it gives none, undefined if it creates none. */
+function createdTitle(words) {
+  const own = words[1] === "=" && words[0].startsWith("$") ? words.slice(2) : words.slice(words.findIndex((word) => !/^(\w+=.*|then|else|do)$/s.test(word)));
+  if (!/^(.*[\\/])?gh(\.exe)?$/i.test(own[0])) return undefined;
+  const args = own.slice(1);
+  if (args[0] !== "pr" || args[1] !== "create" || args.includes("--dry-run")) return undefined;
+  const at = args.findLastIndex((word) => /^(-t|--title(=.*)?)$/s.test(word));
+  return at < 0 ? null : args[at].startsWith("--title=") ? args[at].slice(8) : args[at + 1] ?? null;
+}
 
 /**
  * The pull requests a Mixdog session may have opened, from what its `gh pr create` commands printed. The same command
- * line may have looked up others, so each carries in `made` the commands that printed it; `opened` decides with those.
+ * line may have looked up others, so each carries in `made` when each command line that printed it ran, the titles it
+ * gave and whether it did nothing else; `opened` decides with those.
  */
 export function mixdogPulls(lines) {
   const calls = new Map();
@@ -547,7 +601,9 @@ export function mixdogPulls(lines) {
     }
     for (const { id, name, arguments: args } of item?.toolCalls ?? []) {
       if (name === "shell" && /pr\W+create/.test(args?.command)) {
-        calls.set(id, { from: time(item.createdAt), command: args.command, single: isSingle(args.command) });
+        const { commands, clear } = commandsIn(args.command);
+        const titles = commands.map(createdTitle).filter((title) => title !== undefined);
+        if (titles.length) calls.set(id, { from: time(item.createdAt), titles, single: clear && commands.length === 1 });
       } else if (name === "task" && tasks.has(args?.task_id)) calls.set(id, tasks.get(args.task_id));
     }
     const call = calls.get(item?.toolCallId);
@@ -565,18 +621,17 @@ export function mixdogPulls(lines) {
   return [...pulls.values()].reverse();
 }
 
-const letters = (text) => String(text ?? "").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+const plain = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
 /**
  * Whether a session opened a pull request. What `gh pr create` alone printed is what it created. A longer command line
  * may have printed others, even ones another task created at that moment: there GitHub has to say that it was created
- * while the command ran, under a title the command gives.
+ * while the command ran, under the title that `gh pr create` was given.
  */
 export function opened({ made, createdAt, createdAs }) {
   if (!made) return true; // The app says so itself.
-  const title = letters(createdAs);
-  return made.some(({ from, to, command, single }) => single
-    || Boolean(createdAt && from && to && title && createdAt >= from - MINUTE && createdAt <= to + MINUTE && letters(command).includes(title)));
+  return made.some(({ from, to, titles, single }) => single
+    || Boolean(createdAt && from && to && createdAt >= from - MINUTE && createdAt <= to + MINUTE && titles.some((title) => title && plain(title) === plain(createdAs))));
 }
 
 function mixdogLog(home, session) {
@@ -685,11 +740,13 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     }
   }));
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
-  let prError;
   const pulls = items.flatMap((item) => item.prs ?? []);
-  if (pulls.length) await readPulls(pulls, askGitHub).catch((error) => { prError = oneLine(error.message, 200); });
+  const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
   for (const item of items) {
-    if (item.prs) item.prs = item.prs.filter(opened).map(({ made, createdAt, createdAs, ...pull }) => pull);
+    // One that only GitHub can confirm stays in as `unsure`: the page may have seen it confirmed before.
+    if (item.prs) item.prs = item.prs.filter((pull) => opened(pull) || pull.unread)
+      .map((pull) => (opened(pull) ? pull : { ...pull, unsure: true }))
+      .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
   return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
 }

@@ -176,8 +176,8 @@ function link(name, url, app) {
 function pullBox(item) {
   const all = pullsOf(item);
   if (!all.length) return null;
-  const chips = all.map((pull) => el(web(pull.url) ? "a" : "p", { className: pull.conflict || pull.checks === "fail" ? "bad" : "", title: pull.title ?? "",
-    ...(web(pull.url) ? { href: pull.url, target: "_blank", rel: "noopener" } : {}) }, pullName(pull), el("span", { textContent: pullState(pull) })));
+  const chips = all.map((pull) => el(web(pull.url) ? "a" : "p", { className: pull.conflict || pull.checks === "fail" ? "bad" : "", title: [pull.title, pull.unread && "깃허브에서 새로 읽지 못해 마지막으로 읽은 상태입니다."].filter(Boolean).join("\n"),
+    ...(web(pull.url) ? { href: pull.url, target: "_blank", rel: "noopener" } : {}) }, pullName(pull), el("span", { textContent: pullState(pull) + (pull.unread && pullState(pull) ? " (이전)" : "") })));
   const shown = all.length > 4 ? 3 : all.length;
   const box = el("div", { className: "prs" }, ...chips.slice(0, shown));
   box.setAttribute("role", "group"); box.setAttribute("aria-label", "연계된 PR");
@@ -276,17 +276,22 @@ async function load() {
   if (!failure) loadPulls();
 }
 
-/** The pull requests read while GitHub could not be asked, with what it said before about the ones known then. */
-function keepStates(now, before) {
-  const known = new Map(before.map((pull) => [pull.url.toLowerCase(), pull]));
-  const merged = now.map((pull) => {
-    const old = known.get(pull.url.toLowerCase());
-    known.delete(pull.url.toLowerCase());
-    // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
-    const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
-    return old?.state && !ended ? { ...pull, ...old } : pull;
-  });
-  return [...merged, ...known.values()]; // Some count only once GitHub has confirmed them.
+/** The pull requests of each task as just read. One that GitHub did not answer for keeps what it said before. */
+function mergePulls(next, before) {
+  const failed = new Set(next.sources.filter((source) => !source.ok).map((source) => source.id));
+  const merged = Object.fromEntries(Object.entries(before).filter(([id]) => failed.has(id.split(":")[0])));
+  for (const item of next.items) {
+    const known = new Map((before[item.id] ?? []).map((pull) => [pull.url.toLowerCase(), pull]));
+    merged[item.id] = (item.prs ?? []).flatMap((pull) => {
+      const old = known.get(pull.url.toLowerCase());
+      if (!pull.unread) return [pull];
+      if (pull.unsure && !old) return []; // Whether the task opened it is not known.
+      // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
+      const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
+      return [old?.state && !ended ? { ...pull, ...old, unread: true } : pull];
+    });
+  }
+  return merged;
 }
 
 /** Asks GitHub about the pull requests. It takes seconds, so it runs beside load() and less often. */
@@ -295,9 +300,9 @@ async function loadPulls() {
   pullsBusy = true; pullsAt = Date.now();
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"]));
-    const read = Object.fromEntries(next.items.map((item) => [item.id, item.prs ?? []]));
-    pulls = next.prError ? Object.fromEntries(Object.entries(read).map(([id, now]) => [id, keepStates(now, pulls[id] ?? [])])) : read;
-    pullsNote = next.prError ? `깃허브에서 PR 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
+    pulls = mergePulls(next, pulls);
+    const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread).map((pull) => pull.url.toLowerCase())).size;
+    pullsNote = next.prError ? `깃허브에서 ${unread ? `PR ${unread}개의` : "PR"} 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {
