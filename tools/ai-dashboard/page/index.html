@@ -65,7 +65,7 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
     <div>
       <section id="needs"><h2>내 답 대기 <small>답하지 않으면 멈춰 있는 작업</small></h2><div></div></section>
       <section id="check"><h2>확인 필요 <small>멈춘 것은 아니지만 한번 볼 작업</small></h2><div></div></section>
-      <section id="loose" class="loose" hidden><h2>다른 열린 PR <small>위 작업과 연결되지 않은 내 PR</small></h2><div></div></section>
+      <section id="loose" class="loose" hidden><h2>다른 열린 PR <small>위 작업과 연결되지 않은 내 PR</small></h2><details><summary></summary><div></div></details></section>
     </div>
     <div>
       <section id="running"><h2>진행 중</h2><div></div></section>
@@ -309,7 +309,10 @@ function drawLoose() {
   const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
   const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
   $("loose").hidden = !loose.length && !mineNote;
-  $("loose").lastElementChild.replaceChildren(...[mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
+  const box = $("loose").querySelector("details");
+  box.open = !kept.looseShut || Boolean($("find").value.trim());
+  box.firstElementChild.textContent = `${loose.length}개 ${box.open ? "접기" : "보기"}`;
+  box.lastElementChild.replaceChildren(...[mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
 }
 
@@ -451,6 +454,7 @@ async function start(was = {}) {
     $("linkname").value = $("linkurl").value = ""; $("path").value = kept.path; $("formnote").textContent = "저장했습니다.";
     save(); drawLinks(); pullsAt = 0; load();
   };
+  $("loose").querySelector("summary").onclick = (event) => { event.preventDefault(); kept.looseShut = !kept.looseShut; save(); draw(); };
   $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();
