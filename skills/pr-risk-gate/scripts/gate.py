@@ -137,9 +137,12 @@ DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 KST = timezone(timedelta(hours=9))
 # 막는 독립 리뷰. 리뷰 봇이 PR 작성자와 같은 계정을 쓰면 GitHub의 "변경 요청"을 낼 수 없어, 의견(COMMENTED) 리뷰의 글에서 읽는다.
 # <!-- gate:review block --> 표식이 있거나, 자동 리뷰의 표식(dot-automatic-review)이 있고 [P0]~[P2] 지적이 있으면 막는다. [P3]은 막지 않는다.
-# 표식은 줄 처음부터 따로 적은 것만 읽는다. 인용(>)이나 글 속의 예문은 아니다.
-BLOCK_MARK = re.compile(r"^<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->", re.MULTILINE)
-AUTO_REVIEW_MARK = re.compile(r"^<!--[ \t]*dot-automatic-review:[^\n]*?-->", re.MULTILINE)
+# 표식은 코드 블록 밖에 한 줄로 따로 적은 것만 읽는다. 인용(>)이나 글 속의 예문은 아니다.
+BLOCK_MARK = re.compile(r"^<!--[ \t]*gate:review[ \t]+block\b[^\n]*?-->[ \t\r]*$", re.MULTILINE)
+AUTO_REVIEW_MARK = re.compile(r"^<!--[ \t]*dot-automatic-review:[^\n]*?-->[ \t\r]*$", re.MULTILINE)
+# 줄 처음에서 열고 닫힌 코드 블록. 목록이나 인용 안의 코드 블록은 줄이 들여 쓰이거나 >로 시작해서 표식으로 읽힐 일이 없다.
+# 닫히지 않은 것은 코드로 보지 않는다. 뒤에 온 진짜 표식을 놓치는 것보다 막는 편이 낫다.
+CODE_BLOCK = re.compile(r"^(`{3,}(?=[^`\n]*$)|~{3,}(?!~))[^\n]*\n(?:[^\n]*\n)*? {0,3}\1[`~]*[ \t\r]*$", re.MULTILINE)
 BLOCKING_FINDING = re.compile(r"\[(P[0-2])\b[^\]\n]*\]")
 # 잠시 뒤 다시 하면 되는 실패. 읽기만 다시 한다(쓰기는 이미 됐을 수 있다). 4xx는 다시 해도 같아서 넣지 않는다.
 TRANSIENT = re.compile(r"HTTP 5\d\d|unexpected end of JSON input|unexpected EOF|connection reset|i/o timeout"
@@ -571,8 +574,25 @@ def run(args, *, data=None, cwd=None):
         if args[0] == "gh" and len(lines) > 1:
             # GitHub이 여러 줄로 답하면 gh의 마지막 줄에는 "(HTTP 405)"만 남는다. 이유가 적힌 앞줄부터 싣는다.
             lines = [" ".join(lines)]
-        raise GateError(f"{args[0]} 실패 (exit {done.returncode}): {lines[-1] if lines else '출력 없음'}")
+        said = lines[-1] if lines else "출력 없음"
+        more = [text for text in error_details(done.stdout) if text not in said] if args[0] == "gh" else []
+        raise GateError(f"{args[0]} 실패 (exit {done.returncode}): {said}" + (f" ({'; '.join(more)})" if more else ""))
     return done.stdout
+
+
+def error_details(body):
+    """GitHub의 오류 응답(JSON)에 적힌 이유. gh는 errors의 항목에 message가 없으면(resource·field·code만 있으면) stderr에 적지 않는다."""
+    try:
+        errors = json.loads(body)["errors"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    details = []
+    for error in errors if isinstance(errors, list) else [errors]:
+        if isinstance(error, dict):
+            error = error.get("message") or " ".join(str(error[key]) for key in ("resource", "field", "code") if error.get(key))
+        if error:
+            details.append(" ".join(str(error).split()))
+    return details
 
 
 def git(repo, *args):
@@ -724,7 +744,8 @@ def review_finding(review, trusted):
     if review.get("author_association") not in trusted or review.get("state") in ("DISMISSED", "PENDING"):
         return None
     found = ", ".join(sorted(set(BLOCKING_FINDING.findall(body))))
-    return found if BLOCK_MARK.search(body) or (found and AUTO_REVIEW_MARK.search(body)) else None
+    text = CODE_BLOCK.sub("", body)
+    return found if BLOCK_MARK.search(text) or (found and AUTO_REVIEW_MARK.search(text)) else None
 
 
 def moved_on(repo, base, old, new):

@@ -1159,8 +1159,39 @@ class GitHubSide(unittest.TestCase):
         # 사람의 의견, 빈 답글, 자동 리뷰나 표식을 인용한 글은 막지 않는다.
         for text in ("", "[P1] 이런 뜻인가요?", f"문서의 `{mark}` 설명", f"> {mark}", "> [P2] 문제\n> <!-- dot-automatic-review: x -->\n\n고쳤습니다"):
             self.assertIsNone(finding(text, auto=False), text)
+        # 코드 블록 안의 예문이나 다른 글과 한 줄에 있는 표식은 아니다. 코드 블록이 끝난 뒤의 표식은 읽는다.
+        auto = "<!-- dot-automatic-review: repo=o/r pr=1 head=a -->"
+        for fence in ("```", "~~~", "````"):
+            example = f"예:\n{fence}html\n{mark}\n{fence}\n"
+            self.assertIsNone(finding(example, auto=False), fence)
+            self.assertIsNone(finding(f"[P1] 인용\n{fence}\n{auto}\n{fence}", auto=False), fence)
+            self.assertIsNone(finding(example.replace("\n", "\r\n"), auto=False), fence)
+            self.assertEqual(finding(f"{example}\n{mark}\n\n{example}", auto=False), "", fence)
+        self.assertIsNone(finding(f"````\n```\n{mark}\n```\n````", auto=False))  # 긴 울타리 안의 짧은 울타리는 닫지 않는다
+        self.assertIsNone(finding(f"{mark} 이렇게 적어요", auto=False))
+        # 닫히지 않았거나 목록·인용 안에 있는 코드 블록은 뒤의 표식을 가리지 않는다.
+        for text in (f"```\n코드\n{mark}", f"- ```sh\n  x\n  ```\n{mark}\n\n```\ny\n```", f"> ```\n> x\n\n{mark}\n\n> ```\n> y\n> ```"):
+            self.assertEqual(finding(text, auto=False), "", text)
         self.assertIsNone(finding("[P1] x", author_association="NONE"))
         self.assertIsNone(finding("[P1] x", state="DISMISSED"))
+
+    def test_github_error_details_left_out_of_stderr_are_kept(self):
+        def failure(body, stderr="gh: Validation Failed (HTTP 422)"):
+            done = subprocess.CompletedProcess([], 1, body if isinstance(body, bytes) else json.dumps(body).encode(), stderr.encode())
+            with mock.patch.object(gate.subprocess, "run", return_value=done), self.assertRaises(gate.GateError) as caught:
+                gate.run(["gh", "api", "x"])
+            return str(caught.exception).removeprefix("gh 실패 (exit 1): gh: ")
+        # 실제 응답의 모양이다(gh 2.89.0). stderr에는 앞의 한 줄만 나온다.
+        self.assertEqual(failure({"message": "Validation Failed", "errors": [{"resource": "Search", "field": "q", "code": "missing"}]}),
+                         "Validation Failed (HTTP 422) (Search q missing)")
+        self.assertEqual(failure({"message": "Validation Failed", "errors": [{"code": "custom", "message": "첫째\n줄"}, "둘째"]}),
+                         "Validation Failed (HTTP 422) (첫째 줄; 둘째)")
+        self.assertEqual(failure({"errors": "Not allowed"}), "Validation Failed (HTTP 422) (Not allowed)")
+        # gh가 이미 적은 이유는 되풀이하지 않는다.
+        self.assertEqual(failure({"errors": [{"message": "규칙 위반"}]}, "gh: Validation Failed\n규칙 위반 (HTTP 422)"),
+                         "Validation Failed 규칙 위반 (HTTP 422)")
+        for body in (b"", b"<html>", {"message": "Not Found"}, ["x"], {"errors": None}, {"errors": [None, {}]}):
+            self.assertEqual(failure(body), "Validation Failed (HTTP 422)", body)
 
     def test_a_long_refusal_keeps_its_reason(self):
         fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
