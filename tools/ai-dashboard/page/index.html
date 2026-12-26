@@ -45,7 +45,7 @@ li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);fo
 .prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
 details{margin-top:12px}section>details{margin:0}section>details>summary h2{margin:0}h2 b{font-weight:400;color:var(--soft);font-variant-numeric:tabular-nums}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
 .kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}.kids .prs{width:auto;display:flex;flex-wrap:wrap;margin:4px 0}
-.loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}
+.loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}.loose .meta{display:block}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
 form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
 @media(max-width:820px){.cols{grid-template-columns:minmax(0,1fr)}}
@@ -65,7 +65,7 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
     <div>
       <section id="needs"><details><summary><h2>내 답 대기 <b></b> <small>내 답이 필요한 질문이 있는 작업</small></h2></summary><div></div></details></section>
       <section id="check"><details><summary><h2>확인 필요 <b></b> <small>멈춘 것은 아니지만 한번 볼 작업</small></h2></summary><div></div></details></section>
-      <section id="loose" class="loose" hidden><details><summary><h2>다른 열린 PR <b></b> <small>위 작업과 연결되지 않은 내 PR</small></h2></summary><div></div></details></section>
+      <section id="loose" class="loose" hidden><details><summary><h2>열린 PR <b></b> <small>내가 연 PR 전체</small></h2></summary><div></div></details></section>
     </div>
     <div>
       <section id="running"><details><summary><h2>진행 중 <b></b></h2></summary><div></div></details></section>
@@ -225,10 +225,16 @@ function found() {
   return families((data?.items ?? []).map(settle), isAway).filter((item) => [item, ...(item.kids ?? [])].some(matches));
 }
 
-/** The open pull requests of the person that no task in the list shows. */
-function looseOf(open, shown, { tool, words }) {
-  const known = new Set(shown.map((pull) => pull.url?.toLowerCase()));
-  return tool ? [] : open.filter((pull) => !known.has(pull.url.toLowerCase()) && `${pull.title} ${pull.repo} #${pull.number}`.toLowerCase().includes(words));
+/** The open pull requests of the person that match the filter and the search, each with the tasks it belongs to. */
+function openOf(open, items, { tool, words }) {
+  const owners = new Map();
+  for (const item of items) for (const pull of pullsOf(item)) {
+    const url = pull.url?.toLowerCase(), all = owners.get(url) ?? [];
+    owners.set(url, pull.likely ? [...all, { item, likely: true }] : [{ item }, ...all]); // What an app says comes first.
+  }
+  return open.map((pull) => ({ ...pull, owners: owners.get(pull.url.toLowerCase()) ?? [] }))
+    .filter((pull) => (!tool || pull.owners.some(({ item }) => item.tool === tool))
+      && [pull.title, pullName(pull), ...pull.owners.map(({ item }) => item.title)].join(" ").toLowerCase().includes(words));
 }
 
 /** Rows behind a line that says how many there are. It stays open when the list is drawn again, and a search opens it. */
@@ -320,7 +326,7 @@ function draw() {
     if (id === "check" && past.length) parts.push(fold("past", `하루 넘게 지난 질문 ${past.length}개`, "fold", list(past)));
     fill(id, data ? countOf(found.length, id === "check" && past.length, "지난 질문") : "", parts);
   }
-  drawLoose();
+  drawOpen();
   $("started").hidden = !started.length;
   fill("started", started.length, rowsOf("started", started));
   $("away").hidden = !away.length;
@@ -336,12 +342,19 @@ function byAge(all, since) {
   return { old, rest };
 }
 
-function drawLoose() {
-  const loose = looseOf(mine, (data?.items ?? []).flatMap(pullsOf), { tool, words: $("find").value.trim().toLowerCase() });
-  const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", textContent: `${pullName(pull)} · ${age(pull.updatedAt)}` })),
+/** Which task a pull request belongs to, as a link to it. */
+function ownerOf({ owners: [first, ...others] }) {
+  if (!first) return ["연결된 작업 없음"];
+  const { item, likely } = first;
+  return ["작업: ", link(item.title, item.url, item.app), `${others.length ? ` 외 ${others.length}개` : ""}${likely ? " (추정)" : ""}`];
+}
+
+function drawOpen() {
+  const open = openOf(mine, data?.items ?? [], { tool, words: $("find").value.trim().toLowerCase() });
+  const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", title: pull.owners.map(({ item, likely }) => item.title + (likely ? " (추정)" : "")).join("\n") }, `${pullName(pull)} · ${age(pull.updatedAt)} · `, ...ownerOf(pull))),
     el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }));
-  const { old, rest } = byAge(loose, Date.now() - kept.days * DAY);
-  $("loose").hidden = !loose.length && !mineNote;
+  const { old, rest } = byAge(open, Date.now() - kept.days * DAY);
+  $("loose").hidden = !open.length && !mineNote;
   fill("loose", countOf(rest.length, old.length, "오래된 것"), [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
 }

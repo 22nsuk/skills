@@ -124,16 +124,21 @@ test("each open pull request is either old or not, also at the very edge", () =>
   assert.deepEqual(byAge([], 100), { old: [], rest: [] });
 });
 
-test("open pull requests that no task shows are listed apart", () => {
-  const looseOf = fromPage("looseOf");
-  const pull = (number, title = "") => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title });
-  const open = [pull(1), pull(2, "Fix login")];
-  const numbers = (shown, more) => looseOf(open, shown, { tool: "", words: "", ...more }).map((one) => one.number);
-  assert.deepEqual(numbers([{ url: "https://github.com/Me/Shop/pull/1" }]), [2]);
-  assert.deepEqual(numbers([{ repo: "shop", number: 42 }]), [1, 2], "one of the example has no address");
-  assert.deepEqual(numbers([], { words: "login" }), [2]);
-  assert.deepEqual(numbers([], { words: "shop #1" }), [1]);
-  assert.deepEqual(numbers([], { tool: "codex" }), [], "they belong to no app");
+test("all open pull requests are listed with the task each belongs to", () => {
+  const openOf = new Function(`const pulls = {}; ${["isOpen", "pullsOf", "pullName"].map((name) => page.match(new RegExp(`^const ${name} = .*$`, "m"))[0]).join("\n")}
+    ${page.match(/^function openOf\([\s\S]*?^}/m)[0]} return openOf;`)();
+  const pull = (number, more) => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title: "", state: "open", ...more });
+  const open = [pull(1), pull(2, { title: "Fix login" }), pull(3)];
+  const items = [
+    { title: "확인", tool: "codex", prs: [{ ...pull(1), likely: true }] },
+    { title: "장바구니", tool: "claude", parent: "x", prs: [{ ...pull(1), url: "https://github.com/Me/Shop/pull/1" }, { repo: "shop", number: 42 }] },
+    { title: "모름", tool: "mixdog", prs: [{ ...pull(3), unsure: true }] }];
+  const found = (more) => openOf(open, items, { tool: "", words: "", ...more }).map((one) => [one.number, ...one.owners.map(({ item, likely }) => item.title + (likely ? "?" : ""))]);
+  assert.deepEqual(found(), [[1, "장바구니", "확인?"], [2], [3]], "also of a session under another one");
+  assert.deepEqual(found({ words: "login" }), [[2]]);
+  assert.deepEqual(found({ words: "shop #1" }), [[1, "장바구니", "확인?"]]);
+  assert.deepEqual(found({ words: "장바" }), [[1, "장바구니", "확인?"]], "by the name of its task");
+  assert.deepEqual([found({ tool: "codex" }).length, found({ tool: "mixdog" }).length], [1, 0]);
 });
 
 test("open pull requests that GitHub left out of its answer stay as they were", () => {
