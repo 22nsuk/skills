@@ -131,30 +131,31 @@ const parseLines = (lines) => lines.flatMap((line) => {
   }
 });
 
-/** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
-export function readTail(file, bytes = TAIL_BYTES) {
+/** The last part of a file, from the start of a line. */
+function lastOf(file, bytes) {
   const fd = fs.openSync(file, "r");
   try {
     const { size } = fs.fstatSync(fd);
     const magic = Buffer.alloc(4);
     fs.readSync(fd, magic, 0, 4, 0);
     // Codex compresses old records, with or without a new name.
-    if (magic.equals(ZSTD)) return parseLines(zstdDecompressSync(fs.readFileSync(file)).subarray(-bytes).toString("utf8").split("\n"));
-    const start = Math.max(0, size - bytes);
-    const buffer = Buffer.alloc(size - start);
-    let read = 0;
+    const all = magic.equals(ZSTD) ? zstdDecompressSync(fs.readFileSync(file)) : null;
+    const start = Math.max(0, (all?.length ?? size) - bytes);
+    const buffer = all ? all.subarray(start) : Buffer.alloc(size - start);
+    let read = all ? buffer.length : 0;
     while (read < buffer.length) {
       const n = fs.readSync(fd, buffer, read, buffer.length - read, start + read);
       if (!n) break;
       read += n;
     }
-    const lines = buffer.toString("utf8", 0, read).split("\n");
-    if (start > 0) lines.shift();
-    return parseLines(lines);
+    return buffer.subarray(start > 0 ? buffer.indexOf(10) + 1 || read : 0, read);
   } finally {
     fs.closeSync(fd);
   }
 }
+
+/** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
+export const readTail = (file, bytes = TAIL_BYTES) => parseLines(lastOf(file, bytes).toString("utf8").split("\n"));
 
 /** The JSON records in the first part of a JSONL file. A last line cut by the limit is dropped. */
 function readHead(file, bytes) {
@@ -632,22 +633,29 @@ const parsed = (text) => {
   }
 };
 
+/** What the person wrote in a record, or null. The app also adds messages of its own as the user's, such as AGENTS.md, and says so. */
+function codexSaid({ type, payload = {} }) {
+  if (type !== "response_item" || payload.type !== "message" || payload.role !== "user") return null;
+  const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return !Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")) ? textOf(payload.content) : null;
+}
+
 /**
- * The facts of a Codex thread from the tail of its rollout file, and when it last did something. `heard` tells whether
- * the person wrote anything in these records. A task may ask with a tool and go on: the question stays open until the
- * person answers it or writes something else.
+ * What a task asked with a tool and nobody has answered, by the id of the call. It may go on meanwhile, so a question
+ * stays open until the answer to it comes or the person writes something else. `isWhole` tells that one asked before
+ * these records cannot be open any more.
  */
-export function codexFacts(records, now) {
-  if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
-  let mark = null;
-  let reply = null;
-  let repliedAt = null;
-  let heard = false;
-  let lastAt = null;
+export function codexQuestions(records) {
   const open = new Map();
-  for (const { type, payload = {}, timestamp } of records) {
-    lastAt = time(timestamp) ?? lastAt;
-    if (type === "event_msg" && ["task_started", "task_complete", "turn_aborted"].includes(payload.type)) mark = payload.type;
+  let isWhole = false;
+  for (const record of records) {
+    const { type, payload = {} } = record, text = codexSaid(record);
+    if (text !== null) {
+      const answers = /<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/.exec(text);
+      if (answers) for (const one of [parsed(answers[1])].flat()) open.delete(parsed(one?.questionItemId)?.[1]);
+      else open.clear();
+      isWhole ||= !answers;
+    }
     if (type !== "response_item") continue;
     if (payload.type === "function_call" && /^request_user_input(_async)?$/.test(payload.name)) {
       const question = parsed(payload.arguments)?.questions?.[0];
@@ -655,32 +663,38 @@ export function codexFacts(records, now) {
     }
     // This says that the app took the question. Any other output is the answer, or says that nobody was asked.
     if (payload.type === "function_call_output" && parsed(payload.output)?.accepted !== true) open.delete(payload.call_id);
-    if (payload.type !== "message") continue;
+  }
+  return { open, isWhole };
+}
+
+/** The facts of a Codex thread from the tail of its rollout file, and when it last did something. */
+export function codexFacts(records, now, { open } = codexQuestions(records)) {
+  if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
+  let mark = null;
+  let reply = null;
+  let repliedAt = null;
+  let lastAt = null;
+  for (const record of records) {
+    const { type, payload = {}, timestamp } = record;
+    lastAt = time(timestamp) ?? lastAt;
+    if (type === "event_msg" && ["task_started", "task_complete", "turn_aborted"].includes(payload.type)) mark = payload.type;
+    if (codexSaid(record) !== null) reply = null;
+    if (type !== "response_item" || payload.type !== "message" || payload.role !== "assistant") continue;
     const text = textOf(payload.content);
-    if (payload.role === "assistant" && text.trim()) {
+    if (text.trim()) {
       reply = text;
       repliedAt = lastAt;
-    }
-    // The app also adds messages of its own as the user's, such as AGENTS.md, and says so.
-    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
-    if (payload.role === "user" && (!Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")))) {
-      reply = null;
-      heard = true;
-      const answers = parsed(/<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/.exec(text)?.[1] ?? "");
-      const ids = Array.isArray(answers) ? answers.map((one) => parsed(one?.questionItemId)?.[1]).filter((id) => open.has(id)) : [];
-      if (ids.length) ids.forEach((id) => open.delete(id));
-      else open.clear();
     }
   }
   const waiting = open.size > 0 && { waiting: { ask: short([...open.values()].at(-1) ?? findAsk(reply)), reason: "question" } };
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    return { lastAt, heard, facts: waiting || (ask ? asking(ask, repliedAt) : {}) };
+    return { lastAt, facts: waiting || (ask ? asking(ask, repliedAt) : {}) };
   }
-  if (mark === "turn_aborted") return { lastAt, heard, facts: { stopped: { reason: "interrupted" } } };
+  if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
-  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, heard, facts: { ...waiting, busy: {} } };
-  return { lastAt, heard, facts: { ...waiting, stuck: { reason: "silent" } } };
+  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, facts: { ...waiting, busy: {} } };
+  return { lastAt, facts: { ...waiting, stuck: { reason: "silent" } } };
 }
 
 /** Thread id of the parent, from the `source` a spawned thread carries. */
@@ -694,11 +708,33 @@ export function codexParent(source) {
 
 const rolloutOf = (file) => (fs.existsSync(file) ? file : `${file}.zst`);
 
-/** With `isOwn` it looks further back for a question while the person has not written since. */
+/** The records of a rollout file that tell of questions and of what the person wrote. The others are not even parsed. */
+function askedIn(bytes) {
+  const lines = new Map();
+  for (const mark of ['"request_user_input', '"role":"user"', '"function_call_output"']) {
+    for (let at = bytes.indexOf(mark); at >= 0;) {
+      const end = bytes.indexOf(10, at), to = end < 0 ? bytes.length : end, from = bytes.lastIndexOf(10, at) + 1;
+      lines.set(from, to);
+      at = bytes.indexOf(mark, to);
+    }
+  }
+  return parseLines([...lines].sort(([a], [b]) => a - b).map(([from, to]) => bytes.toString("utf8", from, to)));
+}
+
+/** With `isOwn` it looks for open questions as far back as the person last wrote something else than an answer. */
 function codexTail(file, now, isOwn = false) {
   try {
-    const found = codexFacts(readTail(rolloutOf(file)), now);
-    return isOwn && !found.heard && !found.facts.waiting ? codexFacts(readTail(rolloutOf(file), 8 * TAIL_BYTES), now) : found;
+    const at = rolloutOf(file), records = readTail(at);
+    let questions = codexQuestions(records);
+    if (isOwn && !questions.isWhole) {
+      const { size } = fs.statSync(at);
+      for (let bytes = 8 * TAIL_BYTES, more = true; more; bytes *= 8) {
+        more = bytes < size;
+        questions = codexQuestions(askedIn(lastOf(at, bytes)));
+        if (questions.isWhole) break;
+      }
+    }
+    return codexFacts(records, now, questions);
   } catch {
     return codexFacts([], now);
   }
@@ -1121,9 +1157,8 @@ export async function findMakers({ pulls, limit = 8000, env = process.env, homed
       try {
         const bytes = fs.readFileSync(log.file);
         for (const [url, { at, by }] of namedIn(bytes.subarray(0, 4).equals(ZSTD) ? zstdDecompressSync(bytes) : bytes, asked)) {
-          // A session that was split off from another one has the records of that one too, with their times.
-          const isCopy = Boolean(by) && log.ids[0] !== `claude:${by}`, best = makers[url];
-          if (!best || at < best.at || (at === best.at && best.isCopy && !isCopy)) makers[url] = { at, isCopy, ids: log.ids };
+          // A session that was split off from another one has the records of that one too, and they say whose they are.
+          if (!makers[url] || at < makers[url].at) makers[url] = { at, ids: by ? [`claude:${by}`] : log.ids };
         }
       } catch {
         // Gone, or too long to read at once.
@@ -1167,8 +1202,8 @@ async function addMade({ items, open, file, now, places }) {
     const item = byId.get(maker?.ids.find((id) => byId.has(id)));
     if (!item || linked.has(url.toLowerCase())) continue;
     const { createdAt, updatedAt, ...shown } = byUrl.get(url) ?? pull;
-    // Whether one is still as it was is known only of those that GitHub listed now.
-    item.prs = [{ ...shown, likely: true, ...(!byUrl.has(url) && !["merged", "closed"].includes(pull.state) && { unread: true }) }, ...(item.prs ?? []).filter((one) => one.url.toLowerCase() !== url.toLowerCase())];
+    // One that GitHub did not list now may have changed, unless it was merged.
+    item.prs = [{ ...shown, likely: true, ...(!byUrl.has(url) && pull.state !== "merged" && { unread: true }) }, ...(item.prs ?? []).filter((one) => one.url.toLowerCase() !== url.toLowerCase())];
   }
   writeOwn(file, kept);
 }
@@ -1202,8 +1237,15 @@ const runWsl = (args, input) => new Promise((resolve, reject) => {
   child.stdin.end(input);
 });
 
-/** The distributions that run. It fails when WSL is not installed or none runs, and then may say so where the names would be. */
-const runningIn = async (wsl) => (await wsl(["--list", "--running", "--quiet"]).catch(() => "")).split(/\s*\n\s*/)
+/**
+ * The distributions that run. When none does, `wsl.exe` ends with a code of its own and may say so where the names would
+ * be. Without WSL there is no such program, or it says how to install it. Anything else, such as no answer in time, says
+ * nothing about them.
+ */
+const runningIn = async (wsl) => (await wsl(["--list", "--running", "--quiet"]).catch((error) => {
+  if (error.code === "ENOENT" || (Number.isInteger(error.code) && !/Wsl\/Service/i.test(error.message))) return "";
+  throw error;
+})).split(/\s*\n\s*/)
   .filter((name) => /^[\w.-]+$/.test(name) && !/^docker-desktop/.test(name));
 
 /**
@@ -1231,8 +1273,9 @@ export async function readWsl({ wsl, file, now, days, shown }) {
     // The first time, or being written.
   }
   if (!(kept.at <= now && now - kept.at < WSL_EVERY && kept.days >= days)) {
-    const running = await runningIn(wsl);
-    const distros = Object.fromEntries(Object.entries(kept.distros ?? {}).map(([name, one]) => [name, { ...one, runs: false, error: undefined }]));
+    let failure;
+    const running = await runningIn(wsl).catch((error) => { failure = error.message; return []; });
+    const distros = Object.fromEntries(Object.entries(kept.distros ?? {}).map(([name, one]) => [name, { ...one, runs: Boolean(failure) && one.runs, error: undefined }]));
     await Promise.all(running.map(async (name) => {
       const before = distros[name]?.items ?? [];
       try {
@@ -1245,7 +1288,7 @@ export async function readWsl({ wsl, file, now, days, shown }) {
         distros[name] = { runs: true, items: before, error: error.message };
       }
     }));
-    kept = { at: now, days, distros };
+    kept = { at: now, days, distros, failure };
     if (Object.keys(distros).length) writeOwn(file, kept);
   }
   const items = Object.entries(kept.distros).flatMap(([wslName, { runs, items: found }]) => found.map(({ facts: { busy, background, ...facts }, ...item }) => ({
@@ -1253,6 +1296,7 @@ export async function readWsl({ wsl, file, now, days, shown }) {
     facts: runs || !(busy || background) ? { ...facts, ...(busy && { busy }), ...(background && { background }) } : { ...facts, stuck: { reason: "asleep" } },
   })).filter((item) => item.lastAt >= now - days * 24 * 60 * MINUTE && !shown.has(item.id)));
   const errors = Object.entries(kept.distros).filter(([, one]) => one.error).map(([name, one]) => `${name}: ${one.error}`);
+  if (kept.failure) errors.push(kept.failure);
   return { items, places: Object.keys(kept.distros), source: (items.length || errors.length) && { id: "wsl", ok: !errors.length, count: items.length, ms: Math.round(performance.now() - started), ...(errors.length ? { error: oneLine(errors.join(" / "), 200) } : {}) } };
 }
 

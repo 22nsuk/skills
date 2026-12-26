@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import {
-  claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
+  claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, codexQuestions, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
 } from "../collect.mjs";
 import { fromPage } from "./from-page.mjs";
 
@@ -291,6 +291,7 @@ test("codexState", () => {
   const answer = (id) => message("user", `<send_user_message_question_reply>${JSON.stringify([{ questionItemId: JSON.stringify(["request_user_input_async", id, 0]), answer: "A" }])}</send_user_message_question_reply>`, 3);
   const asked = [event("task_started", 6), ask("q1", "A와 B 중 어느 쪽?"), output("q1", true), message("assistant", "이어서 합니다.", 4)];
   const waits = { state: "needs", reason: "question", ask: "A와 B 중 어느 쪽?" };
+  assert.equal(codexQuestions([ask("q2", "이름은?"), answer("q1")]).open.size, 1, "an answer to one asked before these records");
   const verdictOf = (...records) => { const { lastAt, ...rest } = codexState(records, NOW); return rest; };
   assert.deepEqual(verdictOf(...asked), waits);
   assert.ok(codexFacts(asked, NOW).facts.busy, "and that it goes on is still told");
@@ -312,6 +313,25 @@ test("codexState takes only what the person wrote for an answer", () => {
   assert.equal(state(user("environments.context", "user.text")), "done");
   assert.equal(state(message("user", "응", 2)), "done", "a record that does not say");
   assert.equal(codexFacts([message("assistant", "적용할까요?", 3), event("task_complete", 1)], NOW).facts.question.at, NOW - 3 * 60_000);
+});
+
+test("a question of a long Codex task stays open whatever else was answered since", async () => {
+  const dir = tempDir();
+  codexHome(dir);
+  const file = path.join(dir, ".codex", "rollout-run.jsonl");
+  const ask = (id) => ({ type: "response_item", timestamp: ago(9), payload: { type: "function_call", name: "request_user_input_async", call_id: id, arguments: JSON.stringify({ questions: [{ title: `${id}?` }] }) } });
+  const answer = (id) => message("user", `<send_user_message_question_reply>${JSON.stringify([{ questionItemId: JSON.stringify(["request_user_input_async", id, 0]) }])}</send_user_message_question_reply>`, 3);
+  const work = (mb) => Array.from({ length: mb }, () => ({ type: "response_item", timestamp: ago(5), payload: { type: "custom_tool_call_output", output: "가".repeat(340_000) } }));
+  const state = async (...records) => {
+    jsonl(file, [message("user", "시작", 20), ...records, event("task_complete", 1)]);
+    const { state: at, ask: text } = (await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run");
+    return [at, text];
+  };
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B")), ["needs", "A?"]);
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("A")), ["needs", "B?"]);
+  assert.deepEqual(await state(ask("A"), ...work(18), ask("B"), answer("B")), ["needs", "A?"], "however long it is");
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B"), answer("A")), ["done", undefined]);
+  assert.deepEqual(await state(ask("A"), ...work(3), message("user", "다른 일부터 해 줘", 2)), ["done", undefined]);
 });
 
 test("codexParent reads a spawned thread's source", () => {
@@ -586,7 +606,9 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   let running = "Ubuntu\r\ndocker-desktop\r\nEmpty\r\n", broken = false, reads = 0;
   const wsl = async (args, input) => {
     if (args[0] === "--list") {
-      if (running === null) throw new Error("not installed");
+      if (running === null) throw Object.assign(new Error("not found"), { code: "ENOENT" });
+      if (running === "none") throw Object.assign(new Error("실행 중인 배포가 없습니다."), { code: 1 });
+      if (running === "late") throw Object.assign(new Error("timed out"), { code: null, killed: true });
       return running;
     }
     const [, name, exec, sh, flag, line, ...rest] = args;
@@ -625,20 +647,24 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   const failed = await run({ now: NOW + 130_000 });
   assert.ok(one(failed, "codex:run"), "what was read last stays");
   assert.match(failed.sources.at(-1).error, /Ubuntu: node: not found/);
-  for (const off of ["실행 중인 배포가 없습니다.\r\n", null]) {
+  running = "late";
+  const late = await run({ now: NOW + 190_000 });
+  assert.match(late.sources.at(-1).error, /timed out/);
+  assert.equal(one(late, "codex:run").state, "running", "that it sleeps is not known");
+  for (const [i, off] of ["실행 중인 배포가 없습니다.\r\n", "none", null].entries()) {
     running = off;
-    const asleep = await run({ now: NOW + (off ? 200_000 : 300_000) });
+    const asleep = await run({ now: NOW + 250_000 + i * 60_000 });
     assert.equal(asleep.sources.at(-1).ok, true);
     assert.deepEqual([one(asleep, "codex:run").reason, one(asleep, "codex:packed").state, one(asleep, "codex:follow").state], ["asleep", "needs", "done"]);
   }
   // The same task on Windows is the one to show, and work of long ago goes.
   codexHome(home);
-  const both = await run({ now: NOW + 310_000 });
+  const both = await run({ now: NOW + 430_000 });
   assert.equal(both.items.filter((item) => item.id === "codex:run").length, 1);
   assert.equal(one(both, "codex:run").wsl, undefined);
   assert.ok(!(await run({ now: NOW + 40 * 24 * 60 * 60_000 })).items.some((item) => item.wsl));
   const none = tempDir();
-  assert.equal((await take({ homedir: none, listAgents: async () => [], wsl: async () => { throw new Error("no WSL"); } })).sources.length, 3);
+  assert.equal((await take({ homedir: none, listAgents: async () => [], wsl: async () => { throw Object.assign(new Error("no WSL"), { code: 1 }); } })).sources.length, 3);
   assert.deepEqual(fs.readdirSync(none), [], "nothing to keep");
 });
 
@@ -852,10 +878,13 @@ test("a pull request goes to the task in whose tools it was first named", async 
   assert.ok(read.openPulls.every((pull) => !("createdAt" in pull)));
 
   // Each is looked for once: the logs may go.
-  for (const name of ["maker", "watcher"]) fs.rmSync(path.join(projects, `${name}.jsonl`));
+  for (const name of ["afork", "maker", "watcher", "zfork"]) fs.rmSync(path.join(projects, `${name}.jsonl`));
   assert.deepEqual((await run()).found, found);
   isUp = false;
   assert.deepEqual((await run()).found, found.map(([number, id, state]) => [number, id, state, state === "open" || undefined]), "what is known stays when GitHub does not answer");
+  const cache = path.join(dir, ".ai-dashboard", "makers.json");
+  fs.writeFileSync(cache, fs.readFileSync(cache, "utf8").replace('"state":"merged"', '"state":"closed"'));
+  assert.deepEqual((await run()).found.find(([number]) => number === 25), [25, "mixdog:lead", "closed", true], "it may have been opened again");
   const kept = JSON.parse(fs.readFileSync(path.join(dir, ".ai-dashboard", "makers.json"), "utf8"));
   assert.deepEqual([kept[url(23)].maker, kept[url(23)].seen], [undefined, ["here"]]);
   assert.equal(looks, 2);
