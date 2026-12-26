@@ -1926,6 +1926,7 @@ class GitHubSide(unittest.TestCase):
         template = (KIT / "assets" / "pull_request_template.md").read_text(encoding="utf-8")
         self.assertIn("#12", template)
         self.assertEqual(learn.named_numbers("Fix the parser", template), set())
+        self.assertEqual(learn.named_numbers("Fix", "`<!--`\nFollow-up to the review of PR #7.\n" + template), {7})
         self.assertEqual(learn.bad_note([4, 9], [7]), "2건 (#4, #9), 어림 1건 (#7)")
 
     def test_audit_points_at_a_sensitive_file_that_routine_changes_keep_touching(self):
