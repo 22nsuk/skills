@@ -34,9 +34,12 @@ export function oneLine(text, max = 90) {
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
 // Requests that may need no answer: they hold only if the person wishes, if something comes up, or to undo what was done.
-// One that goes on to say what to answer otherwise ("if there is none, say so") needs an answer in any case.
 // They are shown as worth a look, never left out, since the wording cannot tell for sure.
-const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s((?!.*(없으|않으|아니|아니라)면).*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
+const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
+// Any condition, but not a noun that ends the same way (화면). A request with a second one says what to answer in more
+// than one case ("the name if there is one, and none if not", in either order), so it needs an answer.
+const CONDITION = /(?<![화측표장반정전후방국단서])면(?=[\s,])|경우|\s때|[어아여]도(?=[\s,])/g;
+const mayNeedNone = (ask) => OPTIONAL.test(ask ?? "") && (ask.match(CONDITION) ?? []).length <= 1;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -67,7 +70,7 @@ export function findAsk(text) {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
     return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, 160));
   });
-  return asks.find((ask) => !OPTIONAL.test(ask)) ?? asks[0] ?? null;
+  return asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
 }
 
 /** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
@@ -88,7 +91,7 @@ export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim())
  * that it needs no answer, unless the app says that the work stands still without one (`isNeeded`).
  */
 const asking = (ask, at, aside, isNeeded = false) => {
-  const reason = isTidy(ask) ? "tidy" : aside || (!isNeeded && OPTIONAL.test(ask ?? "") ? "optional" : null);
+  const reason = isTidy(ask) ? "tidy" : aside || (!isNeeded && mayNeedNone(ask) ? "optional" : null);
   return reason ? { aside: { reason, ask, at } } : { question: { ask, at } };
 };
 const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
@@ -703,7 +706,10 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
 
 // ---- Mixdog -----------------------------------------------------------------------------------
 
-/** The last reply of a Mixdog session, or "" if the person wrote after it. The store has only its first 160 characters; the log has all of it. */
+/**
+ * The last reply of a Mixdog session and when it was written, or "" if the person wrote after it. The store has only its
+ * first 160 characters; the log has all of it. The session may have gone on after it without a word (see `activity`).
+ */
 function mixdogReply(db, home, session) {
   const rows = db.prepare(`SELECT file_no, frame_offset, frame_len FROM history
     WHERE session = ? AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 40`).all(session);
@@ -713,9 +719,10 @@ function mixdogReply(db, home, session) {
       const frame = Buffer.alloc(row.frame_len);
       const text = frame.toString("utf8", 0, fs.readSync(fd, frame, 0, frame.length, row.frame_offset));
       const record = JSON.parse(text.slice(text.indexOf("{")));
-      if (record.role === "user" && record.prompt) return ""; // The app's own messages have none.
-      const content = record.role === "assistant" ? textOf(record.body?.inline?.content) : "";
-      if (content.trim()) return content;
+      if (record.role === "user" && record.prompt) return { text: "" }; // The app's own messages have none.
+      const item = record.role === "assistant" ? record.body?.inline : null;
+      const content = textOf(item?.content);
+      if (content.trim()) return { text: content, at: time(item.meta?.transcript?.at) }; // Only calls of tools have `createdAt`.
     } finally {
       fs.closeSync(fd);
     }
@@ -893,11 +900,11 @@ export async function collectMixdog({ home, now, since, prs, repoIn = repoReader
     .filter(({ row, agents, running }) => row.updated_at >= since || running.length || [row, ...agents].some((one) => waiting.has(one.id)))
     .map(({ row, agents, running }) => {
       const isStarted = row.phase === "started", isFailed = row.phase === "failed", isStopped = row.phase === "interrupted";
-      const ask = isStarted || isFailed || isStopped ? null : findAsk(row.reply ?? row.summary.lastMessagePreview);
+      const ask = isStarted || isFailed || isStopped ? null : findAsk(row.reply?.text ?? row.summary.lastMessagePreview);
       const facts = known({
         waiting: [row, ...agents].some((one) => waiting.has(one.id)) && { ask: null, reason: "approval" },
         busy: isStarted && row.fresh && {},
-        ...(ask && asking(ask, row.lastAt)),
+        ...(ask && asking(ask, row.reply?.at ?? row.lastAt)),
         background: running.length > 0 && {},
         stuck: isFailed ? { reason: "failed" } : isStarted && !row.fresh && { reason: "silent" },
         unread: row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount && { reason: "unread" },

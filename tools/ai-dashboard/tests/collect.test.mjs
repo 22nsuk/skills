@@ -108,11 +108,12 @@ test("a question stays open while only notices make the session go on", () => {
 
 test("a request that may need no answer is worth a look, any other waits for one", () => {
   const state = (reply) => claudeState({ status: "idle" }, { reply });
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요.", "말씀이 없으면 이대로 두니, 문제가 있으면 알려 주세요."]) assert.deepEqual(state(text), { state: "check", reason: "optional", ask: text });
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요.", "이 화면 아래에 다른 문제가 있으면 바로 알려 주세요."]) assert.deepEqual(state(text), { state: "check", reason: "optional", ask: text });
   for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요.",
     "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요.",
     "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요.",
-    "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
+    "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요.", "브랜치가 없으면 없다고, 있으면 이름을 알려 주세요.",
+    "브랜치가 있으면 이름을, 없다면 없다고 알려 주세요.", "브랜치가 있으면 이름을, 없는 경우 없다고 알려 주세요.", "브랜치가 있으면 이름을 적고 없어도 알려 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -454,8 +455,8 @@ function mixdogHome(dir, version) {
       const file = path.join(dir, ".mixdog", "data", "sessions", id, "log.000000");
       fs.mkdirSync(path.dirname(file), { recursive: true });
       let offset = 0;
-      log.forEach(([role, content, prompt], i) => {
-        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, prompt, body: { inline: { content } } })}\n`);
+      log.forEach(([role, content, prompt, at], i) => {
+        const frame = Buffer.from(`0001 0002 0000abcd 0000abcd ${JSON.stringify({ k: "item", role, prompt, body: { inline: { content, ...(at && { meta: { transcript: { at } } }) } } })}\n`);
         fs.appendFileSync(file, frame);
         db.prepare("INSERT INTO history VALUES (?,?,?,?,?,?)").run(id, i, null, 0, offset, frame.length);
         offset += frame.length;
@@ -486,7 +487,7 @@ function mixdogHome(dir, version) {
   add("asksLate", ["completed"], { summary: preview, log: [["user", "해 줘"], ["assistant", "긴 답변.\n진행할까요?"], ["assistant", ""]] });
   add("answered", ["completed"], { summary: { lastMessagePreview: "할까요?" }, log: [["assistant", "할까요?"], ["user", "응"], ["assistant", "끝."]] });
   add("wordless", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "응", {}], ["assistant", ""]] });
-  add("noticed", ["completed"], { summary: preview, log: [["assistant", "할까요?"], ["user", "에이전트가 끝났습니다."], ["assistant", ""]] });
+  add("noticed", ["completed"], { activity: NOW - 5 * 60_000, summary: preview, log: [["assistant", "할까요?", undefined, NOW - 26 * 3_600_000], ["user", "에이전트가 끝났습니다."], ["assistant", ""]] });
   add("approve", ["started"]);
   add("filed", ["completed"], { archived: 1 });
   db.prepare("INSERT INTO approvals VALUES ('approve', 'a1')").run();
@@ -522,6 +523,8 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
   });
   assert.equal(result.items.find((item) => item.id === "mixdog:lead").children, 2);
   assert.equal(result.items.find((item) => item.id === "mixdog:read").lastAt, NOW - 9 * 60_000, "updated_at moves on after a turn");
+  const noticed = result.items.find((item) => item.id === "mixdog:noticed");
+  assert.deepEqual([noticed.facts.question.at, noticed.lastAt], [NOW - 26 * 3_600_000, NOW - 5 * 60_000], "a turn without a word does not ask again");
   assert.deepEqual(["claude:s1", "codex:run", "mixdog:lead"].map((id) => result.items.find((item) => item.id === id).app),
     [null, "codex://threads/run", "mixdog://session/lead"], "a Claude session the desktop app does not know has only its web link");
 });

@@ -214,7 +214,7 @@ function families(items, isAway) {
     if (!own) return item;
     const isLoud = own.some((kid) => !isAway(kid) && (kid.facts.pull || (kid.lastAt > item.lastAt && (kid.facts.stuck || kid.facts.left))));
     return judge({ ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)), facts: { ...item.facts, child: isLoud && { reason: "child" } } });
-  });
+  }).sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)); // A session below may have moved its row up.
 }
 
 /** The rows that match the filter and the search. One whose session below matches is among them. */

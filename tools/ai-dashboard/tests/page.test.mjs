@@ -99,6 +99,7 @@ test("a session started by another one is shown under it unless it needs the per
   const failed = item("b", "check", "a", { facts: { stuck: { reason: "failed" } }, lastAt: 9 });
   assert.deepEqual(rows([item("a", "done"), failed]), [["a", "check", "child", undefined, ["b"]]]);
   assert.equal(families([item("a", "done"), failed], () => false)[0].lastAt, 9);
+  assert.deepEqual(families([item("b", "done", { lastAt: 7 }), item("a", "done"), failed], () => false).map((row) => row.id), ["a", "b"], "by the latest of its sessions");
   assert.equal(rows([item("a", "running"), failed])[0][1], "running");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, facts: { ...failed.facts, pull: { reason: "pull" } } }])[0][1], "check", "its pull request is still open");
