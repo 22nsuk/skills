@@ -1246,7 +1246,7 @@ export async function readWsl({ wsl, file, now, days, shown }) {
       }
     }));
     kept = { at: now, days, distros };
-    writeOwn(file, kept);
+    if (Object.keys(distros).length) writeOwn(file, kept);
   }
   const items = Object.entries(kept.distros).flatMap(([wslName, { runs, items: found }]) => found.map(({ facts: { busy, background, ...facts }, ...item }) => ({
     ...item, wsl: wslName, ...(item.tool === "mixdog" && { app: null }), // Its app looks for the session on Windows.

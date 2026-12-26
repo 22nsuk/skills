@@ -545,7 +545,7 @@ function mixdogHome(dir, version) {
 }
 
 const take = async (options) => {
-  const result = await snapshot({ now: NOW, env: {}, ...options });
+  const result = await snapshot({ now: NOW, env: {}, wsl: null, ...options });
   return { ...result, items: result.items.map(judge) };
 };
 const states = (result, tool) => Object.fromEntries(
@@ -637,7 +637,9 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   assert.equal(both.items.filter((item) => item.id === "codex:run").length, 1);
   assert.equal(one(both, "codex:run").wsl, undefined);
   assert.ok(!(await run({ now: NOW + 40 * 24 * 60 * 60_000 })).items.some((item) => item.wsl));
-  assert.equal((await take({ homedir: tempDir(), listAgents: async () => [], wsl: async () => { throw new Error("no WSL"); } })).sources.length, 3);
+  const none = tempDir();
+  assert.equal((await take({ homedir: none, listAgents: async () => [], wsl: async () => { throw new Error("no WSL"); } })).sources.length, 3);
+  assert.deepEqual(fs.readdirSync(none), [], "nothing to keep");
 });
 
 test("the period of the list does not cut the line from a running agent to its task", async () => {
@@ -952,8 +954,8 @@ test("the command prints one ASCII JSON line, also from a path that is not ASCII
   fs.mkdirSync(dir);
   const script = path.join(dir, "collect.mjs");
   fs.copyFileSync(fileURLToPath(new URL("../collect.mjs", import.meta.url)), script);
-  // PATH is empty, so this cannot reach the real `claude`; the homes do not exist.
-  const env = { ...process.env, PATH: "", Path: "", CLAUDE_CONFIG_DIR: dir, CODEX_HOME: dir, MIXDOG_DATA_DIR: dir };
+  // PATH is empty, so this cannot reach the real `claude` or WSL; the homes do not exist.
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, PATH: "", Path: "", CLAUDE_CONFIG_DIR: dir, CODEX_HOME: dir, MIXDOG_DATA_DIR: dir };
   const done = spawnSync(process.execPath, [script, "--days", "2"], { encoding: "utf8", env });
   assert.equal(done.status, 0, done.stderr);
   assert.match(done.stdout, /^[\x20-\x7e]+\n$/);
