@@ -1087,6 +1087,7 @@ class GitHubSide(unittest.TestCase):
             out(gate.run_merge, "o/r", sha(number), ENFORCE, post=True)
         self.assertEqual([number for number, *_ in fake.merged], [1, 3])
         self.assertIn("[독립 리뷰](https://github.com/o/r/pull/2#r1)가 막고 있어서 머지하지 않아요 (P2 지적)", fake.comment(2))
+        self.assertIn(gate.BY_HAND, fake.comment(2))
         self.assertIn("리뷰가 막음 |", out(gate.sweep, "o/r", CFG, merge=True)[1])
         self.assertEqual(len(fake.merged), 2)
         # CI가 아직 돌고 있어도 막는 리뷰를 먼저 알린다.
@@ -1921,6 +1922,11 @@ class GitHubSide(unittest.TestCase):
         self.assertEqual(report["tiers"]["review"], {"prs": 6, "reverted": 0, "named": 2, "fixed_soon": 0})
         self.assertEqual(report["fix_titles"], 1)
         self.assertEqual(learn.named_numbers("Fix #9", "See #8. Review of PR 7 found a gap; owner/repo#6 is unrelated."), {9, 7})
+        # 템플릿의 안내 주석에도 "후속"과 예시 번호가 있다. 칸을 비워 두면 아무 PR도 가리키지 않는다.
+        template = (KIT / "assets" / "pull_request_template.md").read_text(encoding="utf-8")
+        self.assertIn("#12", template)
+        self.assertEqual(learn.named_numbers("Fix the parser", template), set())
+        self.assertEqual(learn.named_numbers("Fix", "`<!--`\nFollow-up to the review of PR #7.\n" + template), {7})
         self.assertEqual(learn.bad_note([4, 9], [7]), "2건 (#4, #9), 어림 1건 (#7)")
 
     def test_audit_points_at_a_sensitive_file_that_routine_changes_keep_touching(self):
