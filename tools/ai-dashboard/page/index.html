@@ -186,12 +186,9 @@ function settle(item) {
 
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
-/** The tasks that were put away, also those that now stand under another one. */
-const awayIn = (rows, isAway) => rows.flatMap((item) => [item, ...(item.kids ?? []).map((kid) => ({ ...kid, under: item.title }))]).filter(isAway);
-
 /**
  * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
- * One that runs or waits for an answer keeps a row of its own. What else is worth a look moves the row it is under,
+ * One that runs, waits for an answer or was put away keeps a row of its own. What else is worth a look moves the row it is under,
  * unless the session above went on after it: that one has had its report. An open pull request always moves it.
  */
 function families(items, isAway) {
@@ -209,13 +206,13 @@ function families(items, isAway) {
   const rows = [], kids = new Map();
   for (const item of items) {
     const top = topOf(item);
-    if (top === item || item.state === "needs" || item.state === "running") rows.push(top === item ? item : { ...item, under: top.title });
+    if (top === item || item.state === "needs" || item.state === "running" || isAway(item)) rows.push(top === item ? item : { ...item, under: top.title });
     else kids.set(top.id, [...(kids.get(top.id) ?? []), item]);
   }
   return rows.map((item) => {
     const own = kids.get(item.id);
     if (!own) return item;
-    const isLoud = own.some((kid) => !isAway(kid) && (kid.facts.pull || (kid.lastAt > item.lastAt && (kid.facts.stuck || kid.facts.left))));
+    const isLoud = own.some((kid) => kid.facts.pull || (kid.lastAt > item.lastAt && (kid.facts.stuck || kid.facts.left)));
     return judge({ ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)), facts: { ...item.facts, child: isLoud && { reason: "child" } } });
   }).sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)); // A session below may have moved its row up.
 }
@@ -305,7 +302,7 @@ function rowsOf(id, items) {
 const list = (items) => el("ul", {}, ...items.map(row));
 
 function draw() {
-  const all = found(), away = awayIn(all, isAway), here = all.filter((item) => !isAway(item));
+  const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
   // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
   const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - (item.facts.aside.at ?? item.lastAt) > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
   const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);
@@ -492,7 +489,7 @@ async function start(was = {}) {
     save(); drawLinks(); pullsAt = 0; load();
   };
   for (const box of document.querySelectorAll("section > details")) box.firstElementChild.onclick = (event) => { event.preventDefault(); unfold(box.parentElement.id, !box.open); };
-  $("unhide").onclick = () => { for (const item of awayIn(found(), isAway)) delete kept.hidden[item.id]; save(); draw(); };
+  $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();
   desktop = await window.claude?.use?.("desktop").catch(() => null) ?? null;

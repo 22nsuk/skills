@@ -93,8 +93,6 @@ test("a session started by another one is shown under it unless it needs the per
   const item = (id, state, parent, { lastAt = 1, facts } = {}) => judge({ id, title: id, lastAt, ...(parent && { parent }), facts: facts ?? FACTS[state] });
   const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
   const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
-  const kid = families([item("a", "done"), item("b", "done", "a")], () => false);
-  assert.deepEqual(fromPage("awayIn")(kid, (one) => one.id === "b").map((one) => [one.id, one.under]), [["b", "a"]], "one put away before it stood under another");
   assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
   assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
   assert.deepEqual(rows([item("b", "check", "gone", { facts: { stuck: { reason: "failed" } } })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
@@ -105,7 +103,7 @@ test("a session started by another one is shown under it unless it needs the per
   assert.equal(rows([item("a", "running"), failed])[0][1], "running");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
   assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, facts: { ...failed.facts, pull: { reason: "pull" } } }])[0][1], "check", "its pull request is still open");
-  assert.equal(rows([item("a", "done"), failed], (one) => one.id === "b")[0][1], "done", "it was put away");
+  assert.deepEqual(rows([item("a", "done"), failed], (one) => one.id === "b"), [["b", "check", "failed", "a", undefined], plain("a")], "it was put away");
   for (const fact of ["unread", "aside"]) {
     assert.equal(rows([item("a", "done"), item("b", "check", "a", { lastAt: 9, facts: { [fact]: {} } })])[0][1], "done", fact);
     assert.equal(rows([item("a", "done"), item("b", "check", "a", { facts: { [fact]: {}, pull: {} } })])[0][1], "check", fact);

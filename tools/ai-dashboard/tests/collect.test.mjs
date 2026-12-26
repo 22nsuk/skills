@@ -52,12 +52,12 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
   assert.equal(findAsk('"빠른 길"로 할까요?'), '"빠른 길"로 할까요?');
   assert.equal(findAsk("끝났습니다.\n`★ Insight ─────────`\n왜 그럴까요?\n`─────────`"), null, "a box of side notes");
   const both = "브랜치가 없으면 없다고, 있으면 이름을 알려 주세요.";
-  for (const wrapped of [both.replace(", ", ",\n"), both.replace("이름을 ", "이름을\n"), both.replace(", ", ",  \n"), both.replace(", ", ",\\\n"), `> ${both.replace(", ", ",\n> ")}`, `- ${both.replace(", ", ",\n  ")}`]) assert.equal(findAsk(wrapped), both, "a sentence over two lines");
-  for (const above of ["**결과**", "## 결과", "| a | b |", "- 결과", "결과:", "결과\n---"]) assert.equal(findAsk(`${above}\n${above === "- 결과" ? "- " : ""}세션을 보관할까요?`), "세션을 보관할까요?", above);
+  for (const wrapped of [both.replace(", ", ",\n"), both.replace(", ", ",  \n"), both.replace(", ", ",\\\n"), `> ${both.replace(", ", ",\n> ")}`, `- ${both.replace(", ", ",\n  ")}`]) assert.equal(findAsk(wrapped), both, "a sentence over two lines");
+  for (const above of ["**결과**", "## 결과", "| a | b |", "- 결과", "결과:", "결과  ", "결과"]) assert.equal(findAsk(`${above}\n${above === "- 결과" ? "- " : ""}세션을 보관할까요?`), "세션을 보관할까요?", above);
   for (const text of ["[결과](https://a.test/b?c=1)를 남겼습니다.", "결과는 https://a.test/b?c=1 에 있습니다.", "결과: https://a.test/?q"]) assert.equal(findAsk(text), null, "an address");
   assert.equal(findAsk("[PR 3](https://a.test/b?c=1)을 병합할까요?"), "PR 3을 병합할까요?");
   assert.equal(findAsk("https://a.test/b?c=1 을 열까요?"), "https://a.test/b?c=1 을 열까요?");
-  assert.equal(findAsk('이름은 "main"\n"dev" 중 무엇으로 할까요?'), '이름은 "main" "dev" 중 무엇으로 할까요?');
+  assert.equal(findAsk("바꾼 것: a,\n- 세션을 보관할까요?"), "세션을 보관할까요?");
   assert.equal(findAsk(""), null);
   assert.equal(findAsk(undefined), null);
 });
@@ -120,11 +120,15 @@ test("a request that may need no answer is worth a look, any other waits for one
     "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요.",
     "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요.",
     "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요.", "브랜치가 없으면 없다고, 있으면 이름을 알려 주세요.",
-    "브랜치가 있으면 이름을, 없다면 없다고 알려 주세요.", "브랜치가 있으면 이름을, 없는 경우 없다고 알려 주세요.", "브랜치가 있으면 이름을 적고 없어도 알려 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
+    "브랜치가 있으면 이름을, 없다면 없다고 알려 주세요.", "브랜치가 있으면 이름을, 없는 경우 없다고 알려 주세요.", "브랜치가 있으면 이름을 적고 없어도 알려 주세요.",
+    "브랜치가 있으면 이름을, 없을 땐 없다고 알려 주세요.", "브랜치가 있으면 이름을, 없을 시에는 없다고 알려 주세요.", "브랜치가 없을 땐 없다고 하고 있으면 알려 주세요.", "브랜치가 있으면 이름을 알려 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
   const tidy = "이 세션을 보관할까요?", extra = "문제가 있으면 말씀해 주세요.";
   assert.equal(findAsk(`어느 브랜치를 사용할까요?\n${tidy}\n${extra}`), "어느 브랜치를 사용할까요?");
   assert.equal(findAsk(`${tidy}\n${extra}`), tidy);
+  const long = `${"자세한 설명과 ".repeat(30)}다른 의견이 있으면 말씀해 주세요.`;
+  assert.deepEqual(state(long), { state: "check", reason: "optional", ask: oneLine(long, 160) }, "judged from all of it");
+  assert.equal(findAsk(`병합할까요?\n${long}`), "병합할까요?");
 });
 
 test("a session that waits for what it runs in the background is running", () => {

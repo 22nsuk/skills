@@ -33,13 +33,17 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
-// Requests that may need no answer: they hold only if the person wishes, if something comes up, or to undo what was done.
+// Requests that may need no answer, in the plain forms that say so: tell me if you wish, to undo it, or if something
+// comes up. After "if there is", one that names what to tell ("the name") wants an answer, and so does any with a comma
+// or a second condition, which says what to answer in more than one case. Whatever is not surely one of these waits.
 // They are shown as worth a look, never left out, since the wording cannot tell for sure.
-const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
-// Any condition, but not a noun that ends the same way (화면). A request with a second one says what to answer in more
-// than one case ("the name if there is one, and none if not", in either order), so it needs an answer.
-const CONDITION = /(?<![화측표장반정전후방국단서])면(?=[\s,])|경우|\s때|[어아여]도(?=[\s,])/g;
-const mayNeedNone = (ask) => OPTIONAL.test(ask ?? "") && (ask.match(CONDITION) ?? []).length <= 1;
+const TELL = String.raw`(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$`;
+const OPTIONAL = [
+  String.raw`((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?`,
+  String.raw`^(?!.*[다라]고\s).*(있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면\s((?!\S*[을를고]\s)\S+\s)*`,
+].map((form) => new RegExp(form + TELL));
+const CONDITION = /(?<![화측표장반정전후방국단서])면\s|경우/g; // Not a noun that ends the same way (화면).
+const mayNeedNone = (ask) => OPTIONAL.some((form) => form.test(ask ?? "")) && !/[,，]/.test(ask) && (ask.match(CONDITION) ?? []).length <= 1;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -58,32 +62,26 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
 const LINK = /\[([^\]\n]*)\]\((\w+:|[./#])[^)\n]*\)/g;
-const MARK = /^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/;
-/** The lines of a text as it is read: one that stops inside a sentence goes on in the next, however it was broken. */
-function linesOf(text) {
-  const lines = [];
-  let isOpen = false;
-  for (const line of text.split(/\r?\n/).map((one) => one.replace(/^\s*(>\s*)+|^[^\p{L}\p{N}]*$/u, ""))) { // Not the `>` of a quotation, nor a line drawn with signs.
-    if (isOpen && line.trim() && !MARK.test(line) && !/^\s*\|/.test(line)) lines.push(`${lines.pop().replace(/\\$/, "")} ${line.trim()}`);
-    else lines.push(line);
-    // A title and a row of a table stand alone.
-    isOpen = Boolean(line.trim()) && !/^\s*(#{1,6}\s|\||\*\*[^*]+\*\*\s*$)|[.?!？…:]["'”’)*_`]*\s*$/.test(line);
-  }
-  return lines;
-}
+// A line that stops after a comma goes on in the next, unless that begins something else.
+const WRAP = /,[ \t]*\\?\r?\n[ \t]*(>[ \t]*)*(?!\s|[>|#]|[*+-]\s|\d+[.)]\s)/g;
 
 /**
  * The sentence near the end of a reply that asks for an answer, or null. One that the work surely waits for goes
  * first, then one about cleaning up, then one that may need no answer. A guess made from wording.
  */
 export function findAsk(text) {
-  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n").replace(LINK, "$1"))
-    .map((line) => line.replace(MARK, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
+  const lines = String(text ?? "")
+    .replace(/```[\s\S]*?```/g, "\n")
+    .replace(NOTES, "\n")
+    .replace(LINK, "$1")
+    .replace(WRAP, ", ")
+    .split("\n")
+    .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
     .filter(Boolean)
     .slice(-3);
   const asks = lines.reverse().flatMap((line) => {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`, nor at the `?` of an address.
-    return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, 160));
+    return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, Infinity));
   });
   return asks.find((ask) => !mayNeedNone(ask) && !isTidy(ask)) ?? asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
 }
@@ -101,13 +99,16 @@ export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim())
 //   aside       it ended with a question that can wait          stopped  the person or the app interrupted it
 //   background  something it started still runs
 
+/** A question as it is shown. What it is has to be judged from all of it. */
+const short = (ask) => (ask ? oneLine(ask, 160) : null);
+
 /**
  * The fact that a question is. `aside` says why it can wait, if what else is known of it says so. The wording may say
  * that it needs no answer, unless the app says that the work stands still without one (`isNeeded`).
  */
 const asking = (ask, at, aside, isNeeded = false) => {
   const reason = isTidy(ask) ? "tidy" : aside || (!isNeeded && mayNeedNone(ask) ? "optional" : null);
-  return reason ? { aside: { reason, ask, at } } : { question: { ask, at } };
+  return reason ? { aside: { reason, ask: short(ask), at } } : { question: { ask: short(ask), at } };
 };
 const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
 
@@ -435,13 +436,13 @@ const mayWait = (entry, summary) => entry?.status === "idle" && !(isFinished(sum
 export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, earlier }, session) {
   const ask = findAsk(reply);
   // A background session reports `state`, an open one `status`.
-  if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask, reason: entry.waitingFor || "waiting" } };
+  if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask: short(ask), reason: entry.waitingFor || "waiting" } };
   if (entry?.status === "busy" || entry?.state === "working") return { busy: {} };
   if (entry?.state === "failed") return { stuck: { reason: "failed" } };
   if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { stuck: { reason: "unknown" } };
   const summary = summaryOf(session, replyId);
   const isBlocked = summary?.status_category === "blocked";
-  const action = isBlocked ? oneLine(summary.needs_action, 160) || ask : null;
+  const action = isBlocked ? oneLine(summary.needs_action, Infinity) || ask : null;
   // The app knows better than the wording whether a reply asks. Without its word the wording has to do. Someone who runs
   // only a command after a question has seen it and may be done with the task.
   const asks = isBlocked ? summary.asks_user && asking(action, repliedAt, null, true)
@@ -455,8 +456,8 @@ export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, e
   return known({
     // Nobody answered an earlier question, but the session may have found the answer itself: that is worth a look.
     ...(asks || (earlier && !isReported && asking(earlier.ask, earlier.at, "earlier"))),
-    background: waits && { reason: "background", ...(isBlocked && !summary.goes_on && action ? { ask: action } : {}) },
-    left: !session?.remoteControlSpawn && (isBlocked && !summary.asks_user ? { reason: "blocked", ask: action } : summary?.goes_on && { reason: "unfinished" }),
+    background: waits && { reason: "background", ...(isBlocked && !summary.goes_on && action ? { ask: short(action) } : {}) },
+    left: !session?.remoteControlSpawn && (isBlocked && !summary.asks_user ? { reason: "blocked", ask: short(action) } : summary?.goes_on && { reason: "unfinished" }),
     unread: !isRead && { reason: "unread" },
   });
 }
@@ -634,7 +635,7 @@ export function codexFacts(records, now) {
   }
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    return { lastAt, facts: question ? { waiting: { ask, reason: "question" } } : ask ? asking(ask, repliedAt) : {} };
+    return { lastAt, facts: question ? { waiting: { ask: short(ask), reason: "question" } } : ask ? asking(ask, repliedAt) : {} };
   }
   if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
