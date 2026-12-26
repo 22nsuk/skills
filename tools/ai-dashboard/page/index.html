@@ -102,7 +102,7 @@ const EMPTY = { needs: "지금 답할 일이 없습니다.", running: "돌고 �
 // What the facts of a task say about where it belongs, strongest first: the first one it has decides. The collector tells
 // what each means; `pull` and `child` are found here.
 const RULES = { waiting: "needs", busy: "running", question: "needs", background: "running", stuck: "check", left: "check", child: "check", aside: "check", pull: "check", unread: "check", stopped: "done" };
-const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다.",
+const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", asleep: "하던 중에 WSL이 꺼졌습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다.",
   unread: "끝났지만 아직 열어 보지 않았습니다.", unfinished: "남은 일이 있다고 하고 멈췄습니다.", blocked: "답을 묻지는 않았지만 무언가를 기다립니다.", pull: "끝났지만 열린 PR이 남아 있습니다.",
   background: "배경에서 돌리는 일이 끝나기를 기다립니다.", child: "이 작업이 시작한 하위 세션에 확인할 것이 있습니다.",
   likely: "끝났지만 이 작업이 만든 것으로 보이는 PR이 열려 있습니다." };
@@ -279,7 +279,8 @@ function kidBox(item) {
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
-  const meta = [TOOLS[item.tool] ?? item.tool, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
+  const goesOn = item.state === "needs" && item.facts.background && !item.children;
+  const meta = [`${TOOLS[item.tool] ?? item.tool}${item.wsl ? " (WSL)" : ""}`, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", goesOn ? "시작한 일은 계속 도는 중" : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
   const away = isAway(item), act = away ? "되돌리기" : "치우기";
   const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: act, title: away ? "" : "아래 치운 작업으로 옮깁니다",
     onclick: () => { if (away) delete kept.hidden[item.id]; else kept.hidden[item.id] = item.lastAt; save(); draw(); } });
@@ -359,7 +360,8 @@ function drawNotes() {
   if (failure) notes.push(note(failure, "다시 시도", load));
   for (const source of data?.sources ?? []) {
     const name = TOOLS[source.id] ?? source.id;
-    if (!source.ok) notes.push(note(`${name} 작업을 읽지 못해 목록에 빠져 있습니다. (${source.error})`));
+    if (source.id === "wsl") { if (!source.ok) notes.push(note(`WSL에서 한 작업을 새로 읽지 못했습니다. 전에 읽은 것이 있으면 그대로 보여 줍니다. (${source.error})`)); }
+    else if (!source.ok) notes.push(note(`${name} 작업을 읽지 못해 목록에 빠져 있습니다. (${source.error})`));
     else if (source.warning) notes.push(note(`${name}의 저장 형식이 바뀌어 빠지거나 틀린 상태가 있을 수 있습니다. (${source.warning})`));
   }
   if (pullsNote && !failure) notes.push(note(pullsNote));
@@ -445,7 +447,7 @@ async function loadPulls() {
     const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread || pull.missing).map((pull) => pull.url.toLowerCase())).size;
     pullsNote = next.prError ? `깃허브에서 ${unread ? `PR ${unread}개의` : "PR"} 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
-    if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
+    if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? "WSL").join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {
     pulls = asUnread(Object.entries(pulls));
     mine = mergeMine({}, mine);
