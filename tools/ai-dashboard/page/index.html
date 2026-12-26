@@ -45,7 +45,7 @@ li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);fo
 .prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
 details{margin-top:12px}section>details{margin:0}section>details>summary h2{margin:0}h2 b{font-weight:400;color:var(--soft);font-variant-numeric:tabular-nums}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
 .kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}.kids .prs{width:auto;display:flex;flex-wrap:wrap;margin:4px 0}
-.loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}.loose .meta{display:block}
+.loose li{grid-template-columns:minmax(0,1fr) auto minmax(60px,auto);grid-template-rows:auto}.loose li>.meta{grid-column:2}.loose li button{grid-row:1}.loose .meta{display:block}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
 form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
 @media(max-width:820px){.cols{grid-template-columns:minmax(0,1fr)}}
@@ -71,7 +71,7 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
       <section id="running"><details><summary><h2>진행 중 <b></b></h2></summary><div></div></details></section>
       <section id="started" hidden><details><summary><h2>다른 대화가 시작한 세션 <b></b> <small>끝난 것만</small></h2></summary><div></div></details></section>
       <section id="done"><details><summary><h2>최근 끝남 <b></b></h2></summary><div></div></details></section>
-      <section id="away" hidden><details><summary><h2>치운 작업 <b></b> <small>새 활동이 생기면 저절로 돌아옵니다</small></h2></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
+      <section id="away" hidden><details><summary><h2>치운 항목 <b></b> <small>새 활동이 생기면 저절로 돌아옵니다</small></h2></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
     </div>
   </div>
   <section id="go"><details><summary><h2>바로 가기</h2></summary>
@@ -184,6 +184,7 @@ function settle(item) {
   return judge({ ...item, facts });
 }
 
+const isPullAway = (pull) => pull.updatedAt <= kept.hidden[pull.url.toLowerCase()];
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
 /**
@@ -237,6 +238,8 @@ function openOf(open, items, { tool, words }) {
       && [pull.title, pullName(pull), ...pull.owners.map(({ item }) => item.title)].join(" ").toLowerCase().includes(words));
 }
 
+const openPulls = () => openOf(mine, data?.items ?? [], { tool, words: $("find").value.trim().toLowerCase() });
+
 /** Rows behind a line that says how many there are. It stays open when the list is drawn again, and a search opens it. */
 function fold(key, text, className, ...content) {
   const summary = el("summary", { textContent: text });
@@ -282,15 +285,21 @@ function kidBox(item) {
   return fold(`kids ${item.id}`, `하위 세션 ${item.kids.length}개`, "kids", el("ul", {}, ...item.kids.map(line)));
 }
 
+/** The button that puts something away as it is now, or back. It comes back by itself when it changes after `at`. */
+function hideButton(key, at, name, away) {
+  const act = away ? "되돌리기" : "치우기";
+  const button = el("button", { type: "button", textContent: act, title: away ? "" : "치운 항목으로 옮깁니다",
+    onclick: () => { if (away) delete kept.hidden[key]; else kept.hidden[key] = at; save(); draw(); } });
+  button.setAttribute("aria-label", `${name} ${act}`);
+  return button;
+}
+
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
   const goesOn = item.state === "needs" && (item.facts.busy || item.facts.background) && !item.children;
   const meta = [`${TOOLS[item.tool] ?? item.tool}${item.wsl ? " (WSL)" : ""}`, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", goesOn ? "계속 도는 중" : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
-  const away = isAway(item), act = away ? "되돌리기" : "치우기";
-  const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: act, title: away ? "" : "아래 치운 작업으로 옮깁니다",
-    onclick: () => { if (away) delete kept.hidden[item.id]; else kept.hidden[item.id] = item.lastAt; save(); draw(); } });
-  hide?.setAttribute("aria-label", `${item.title} ${act}`);
+  const hide = item.state === "running" || sample ? null : hideButton(item.id, item.lastAt, item.title, isAway(item));
   return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta, title: item.repos ? `폴더: ${item.folder}` : "" }), kidBox(item));
 }
 
@@ -326,11 +335,11 @@ function draw() {
     if (id === "check" && past.length) parts.push(fold("past", `하루 넘게 지난 질문 ${past.length}개`, "fold", list(past)));
     fill(id, data ? countOf(found.length, id === "check" && past.length, "지난 질문") : "", parts);
   }
-  drawOpen();
+  const awayPulls = drawOpen();
   $("started").hidden = !started.length;
   fill("started", started.length, rowsOf("started", started));
-  $("away").hidden = !away.length;
-  fill("away", away.length, [list(away)]);
+  $("away").hidden = !away.length && !awayPulls.length;
+  fill("away", away.length + awayPulls.length, [away.length ? list(away) : null, awayPulls.length ? el("ul", { className: "loose" }, ...awayPulls) : null].filter(Boolean));
   for (const box of document.querySelectorAll("section > details")) box.open = isUnfolded(box.parentElement.id);
   for (const button of $("tools").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === tool));
   drawNotes();
@@ -349,14 +358,16 @@ function ownerOf({ owners: [first, ...others] }) {
   return ["작업: ", link(item.title, item.url, item.app), `${others.length ? ` 외 ${others.length}개` : ""}${likely ? " (추정)" : ""}`];
 }
 
+/** Draws the open pull requests and returns the rows of those that were put away. */
 function drawOpen() {
-  const open = openOf(mine, data?.items ?? [], { tool, words: $("find").value.trim().toLowerCase() });
+  const { away = [], open = [] } = Object.groupBy(openPulls(), (pull) => isPullAway(pull) ? "away" : "open");
   const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", title: pull.owners.map(({ item, likely }) => item.title + (likely ? " (추정)" : "")).join("\n") }, `${pullName(pull)} · ${age(pull.updatedAt)} · `, ...ownerOf(pull))),
-    el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }));
+    el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }), hideButton(pull.url.toLowerCase(), pull.updatedAt, pull.title || pullName(pull), isPullAway(pull)));
   const { old, rest } = byAge(open, Date.now() - kept.days * DAY);
   $("loose").hidden = !open.length && !mineNote;
   fill("loose", countOf(rest.length, old.length, "오래된 것"), [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
+  return away.map(line);
 }
 
 function note(text, label, act) {
@@ -513,7 +524,7 @@ async function start(was = {}) {
     save(); drawLinks(); pullsAt = 0; load();
   };
   for (const box of document.querySelectorAll("section > details")) box.firstElementChild.onclick = (event) => { event.preventDefault(); unfold(box.parentElement.id, !box.open); };
-  $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
+  $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; for (const pull of openPulls().filter(isPullAway)) delete kept.hidden[pull.url.toLowerCase()]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();
   desktop = await window.claude?.use?.("desktop").catch(() => null) ?? null;
