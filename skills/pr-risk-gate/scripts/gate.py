@@ -850,26 +850,31 @@ def refusal(repo, pr, answer):
 
 
 def merge_now(repo, pr, cfg):
-    """분류한 그 커밋을 머지한다. head SHA를 실어 보내서, 그 사이 새 커밋이 오면 GitHub이 거절한다. (머지함, 짧은 말, 메모)
+    """분류한 그 커밋을 머지한다. (다시 읽은 PR, 머지함, sweep 표에 적을 짧은 말, 코멘트에 적을 메모). PR이 바뀌어 그만두면 PR 자리는 None.
 
-    CI를 보는 사이 막는 리뷰가 올라왔을 수 있어, 요청 바로 앞에서 리뷰를 한 번 더 본다.
-    커밋을 비교하는 사이에도 올라올 수 있어, 비교를 했으면 목록을 다시 읽는다. 마지막에 읽은 목록과 머지 요청 사이에는 다른 요청이 없다.
-    merge_ready가 비교한 답은 쓰지 않는다. 그 사이 기본 브랜치가 움직였으면 답이 달라진다.
+    CI와 커밋을 보는 사이 라벨, 본문, 리뷰가 바뀌었을 수 있어 요청 바로 앞에서 PR과 리뷰를 차례로 다시 읽는다. 막음이 풀렸는지 커밋을 비교했으면
+    그사이에도 바뀔 수 있어 처음부터 다시 읽는다. 그래서 마지막에는 PR 읽기, 리뷰 읽기, 머지 요청만 이어진다.
+    merge_ready가 비교한 답은 쓰지 않는다. 그사이 기본 브랜치가 움직였으면 답이 달라진다.
     """
-    moved, compared = {}, None
+    moved, compared, changed = {}, None, "머지 직전에 바뀌어 건너뜀"
     while compared != len(moved):
         compared = len(moved)
-        stop = review_stop(repo, pr, cfg, moved)
+        fresh = refreshed(repo, pr)
+        if not fresh or fresh["state"] != "open" or fresh["draft"] or fresh["base_ref"] != fresh.get("default_branch"):
+            return None, False, changed, None
+        if classify(fresh, cfg)["tier"] != "auto":
+            return fresh, False, changed, None  # 부른 쪽이 새 등급과 그 이유를 적는다
+        stop = review_stop(repo, fresh, cfg, moved)
         if stop:
-            return False, *stop
-    try:
+            return fresh, False, *stop
+    try:  # head SHA를 실어 보내서, 그사이 새 커밋이 오면 GitHub이 거절한다
         done = gh(pull_endpoint(repo, pr["number"]) + "/merge", method="PUT",
                   data={"sha": pr["head"], "merge_method": cfg.method})
     except GateError as error:
-        return False, *refusal(repo, pr, error)
+        return fresh, False, *refusal(repo, fresh, error)
     if not (done or {}).get("merged"):
-        return False, *refusal(repo, pr, (done or {}).get("message") or "응답 없음")
-    return True, "머지함", f"CI가 모두 통과해서 머지했어요 (`{cfg.method}`)."
+        return fresh, False, *refusal(repo, fresh, (done or {}).get("message") or "응답 없음")
+    return fresh, True, "머지함", f"CI가 모두 통과해서 머지했어요 (`{cfg.method}`)."
 
 
 # 1.6까지 enforce가 켜던 GitHub 자동 머지를 끄는 데만 쓴다. 켜 둔 채로는 새 커밋이 다시 분류되기 전에 머지될 수 있다.
@@ -1112,19 +1117,14 @@ def merge_pr(repo, number, head, cfg, *, post):
             notes.append(f"예전 판이 켠 GitHub 자동 머지를 끄지 못했어요. 직접 꺼 주세요. ({error})")
     if cfg.mode == "enforce" and result["tier"] == "auto":
         ready, _, note = merge_ready(repo, pr, cfg)
-        if ready:
-            # 머지 직전에 라벨과 본문을 다시 보고 다시 분류한다. 그 사이 붙은 보류 라벨이나 민감 표시를 놓치지 않게.
-            fresh = refreshed(repo, pr)
-            if not fresh or skip_reason(fresh, head):
+        if ready and post:
+            pr, merged, _, note = merge_now(repo, pr, cfg)
+            if not pr:
                 print(f"PR #{number}: 머지 직전에 PR이 바뀌어 건너뜀")
                 return None
-            pr, result = fresh, classify(fresh, cfg)
-            if result["tier"] != "auto":
-                note = None  # 등급이 올라갔다. 아래 코멘트가 새 등급과 그 이유를 적는다
-            elif post:
-                merged, _, note = merge_now(repo, pr, cfg)
-            else:
-                note = "CI가 모두 통과했어요. --post로 돌면 이 커밋을 머지해요."
+            result = classify(pr, cfg)
+        elif ready:
+            note = "CI가 모두 통과했어요. --post로 돌면 이 커밋을 머지해요."
         if note:
             notes.append(note)
     merge_note = " ".join(notes) or None
@@ -1428,13 +1428,8 @@ def sweep(repo, cfg, *, merge):
             action = "기본 브랜치로 가는 PR이 아님"  # 설정은 기본 브랜치의 규칙이다
         elif result["tier"] == "auto":
             ready, action, _ = merge_ready(repo, pr, cfg, ci)
-            fresh = refreshed(repo, pr) if merge and ready else None
-            if not ready or not merge:
-                pass  # action에 이미 "머지 가능"이나 머지하지 않는 이유가 있다
-            elif not fresh or fresh["state"] != "open" or fresh["draft"] or classify(fresh, cfg)["tier"] != "auto":
-                action = "머지 직전에 바뀌어 건너뜀"
-            else:
-                action = merge_now(repo, fresh, cfg)[1]
+            if ready and merge:
+                action = merge_now(repo, pr, cfg)[2]
         why = (result["reasons"] + result["blockers"])[0]
         rows.append((result["tier"], pr["number"], pr["title"], ci, why, action))
     order = {"critical": 0, "review": 1, "auto": 2}

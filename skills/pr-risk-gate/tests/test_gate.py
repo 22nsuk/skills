@@ -1146,9 +1146,25 @@ class GitHubSide(unittest.TestCase):
                         fake.reviews[1] = [old, late]
                 for result, calls in self.merges_while([old], "/compare/", post):
                     self.assertEqual(result, merged, number)
-                    if merged:  # 마지막에 읽은 리뷰 목록과 머지 요청 사이에 다른 요청이 없다
+                    if merged:  # 마지막에는 PR 읽기, 리뷰 읽기, 머지 요청만 이어진다
                         put = next(n for n, (method, _) in enumerate(calls) if method == "PUT")
-                        self.assertIn("/reviews", calls[put - 1][1])
+                        self.assertEqual([endpoint.split("?")[0] for _, endpoint in calls[put - 2:put]],
+                                         ["repos/o/r/pulls/1", "repos/o/r/pulls/1/reviews"])
+
+    def test_a_hold_put_on_while_commits_are_compared_stops_the_merge(self):
+        # 비교하는 사이 사람이 보류 라벨을 붙이거나, 작성자가 본문에 민감하다고 표시하거나, draft로 되돌렸다.
+        changes = (("gate:critical", lambda pull: pull["labels"].append({"name": "gate:hold"})),
+                   ("gate:review", lambda pull: pull.update(body="- [x] 비밀값을 다룬다 <!-- gate:sensitive -->")),
+                   (None, lambda pull: pull.update(draft=True)))
+        for number in (1, 2, 3, 4):
+            for label, change in changes:
+                def hold(fake, count, number=number, change=change):
+                    if count == number:
+                        change(fake.pulls[1])
+                for n, (result, calls) in enumerate(self.merges_while([review("[P2] 앞선 문제", "a")], "/compare/", hold)):
+                    self.assertEqual(result, 0, (label, number))
+                    if label and n == 0:  # 병합 워크플로는 새 등급도 적는다
+                        self.assertIn(("POST", "repos/o/r/issues/1/labels"), calls)
 
     def test_a_block_is_judged_again_with_the_base_right_before_the_merge(self):
         # 막음을 푼 커밋이 처음 확인한 뒤 기본 브랜치에 들어갔다. PR이 더한 커밋이 없어졌으니 막음이 남는다.
