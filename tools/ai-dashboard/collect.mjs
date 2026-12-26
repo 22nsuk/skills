@@ -1084,17 +1084,25 @@ function outputAt(record) {
 export function namedIn(bytes, pulls) {
   const found = new Map();
   for (const { url, createdAt } of pulls) {
-    for (let at = bytes.indexOf(url); at >= 0;) {
-      const from = bytes.lastIndexOf(10, at) + 1, end = bytes.indexOf(10, at), to = end < 0 ? bytes.length : end;
-      const line = bytes.toString("utf8", from, to);
-      const record = new RegExp(`${url.replaceAll(".", "\\.")}(?!\\d)`).test(line) && parsed(line.slice(line.indexOf("{")));
+    // A tool may print the names of the owner and the repository in other letters, large or small, than GitHub.
+    const address = url.toLowerCase(), end = address.slice(address.lastIndexOf("/pull/"));
+    const next = (from) => {
+      for (let at = bytes.indexOf(end, from); at >= 0; at = bytes.indexOf(end, at + 1)) {
+        const start = at + end.length - address.length;
+        if (start >= 0 && bytes.toString("latin1", start, at + end.length).toLowerCase() === address && !/\d/.test(bytes.toString("latin1", at + end.length, at + end.length + 1))) return at;
+      }
+      return -1;
+    };
+    for (let at = next(0); at >= 0;) {
+      const stop = bytes.indexOf(10, at), to = stop < 0 ? bytes.length : stop, line = bytes.toString("utf8", bytes.lastIndexOf(10, at) + 1, to);
+      const record = parsed(line.slice(line.indexOf("{")));
       const when = record ? outputAt(record) : null;
       if (when > createdAt + PRINTED_WITHIN) break;
       if (when >= createdAt - MINUTE) {
         found.set(url, { at: when, by: record.sessionId });
         break;
       }
-      at = bytes.indexOf(url, to);
+      at = next(to);
     }
   }
   return found;
@@ -1231,7 +1239,7 @@ const runWsl = (args, input) => new Promise((resolve, reject) => {
   const child = execFile("wsl.exe", args, { timeout: 12_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: "buffer", env: { ...process.env, WSL_UTF8: "1" } },
     (error, ...outputs) => {
       const [out, err] = outputs.map((output) => output.toString(output.includes(0) ? "utf16le" : "utf8"));
-      if (error) reject(Object.assign(error, { message: oneLine(err || out || error.message, 200) }));
+      if (error) reject(Object.assign(error, { message: (err || out || error.message).trim() }));
       else resolve(out);
     });
   child.stdin.on("error", () => {}); // It ended before it read all of it; the callback reports why.

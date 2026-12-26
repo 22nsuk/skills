@@ -617,7 +617,7 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
     if (args[0] === "--list") {
       if (running === null) throw Object.assign(new Error("not found"), { code: "ENOENT" });
       if (running === "none") throw Object.assign(new Error("실행 중인 배포가 없습니다."), { code: 1 });
-      if (running === "broken") throw Object.assign(new Error("Error code: Wsl/EnumerateDistros/Service/0x8000ffff"), { code: 4294967295 });
+      if (running === "broken") throw Object.assign(new Error(`${"긴 설명 ".repeat(60)}Error code: Wsl/EnumerateDistros/Service/0x8000ffff`), { code: 4294967295 });
       if (running === "late") throw Object.assign(new Error("timed out"), { code: null, killed: true });
       return running;
     }
@@ -657,7 +657,7 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   const failed = await run({ now: NOW + 130_000 });
   assert.ok(one(failed, "codex:run"), "what was read last stays");
   assert.match(failed.sources.at(-1).error, /Ubuntu: node: not found/);
-  for (const [i, [how, error]] of [["late", /timed out/], ["broken", /0x8000ffff/]].entries()) {
+  for (const [i, [how, error]] of [["late", /timed out/], ["broken", /긴 설명/]].entries()) {
     running = how;
     const unknown = await run({ now: NOW + 190_000 + i * 60_000 });
     assert.match(unknown.sources.at(-1).error, error);
@@ -867,7 +867,7 @@ test("a pull request goes to the task in whose tools it was first named", async 
   for (const name of ["afork", "zfork"]) fs.writeFileSync(path.join(projects, `${name}.jsonl`), fs.readFileSync(path.join(projects, "maker.jsonl"))); // Read before it and after it.
   jsonl(path.join(projects, "maker", "subagents", "agent-a.jsonl"), [say("user", "해 줘", 40), result(url(24), created - 0.1)]);
   jsonl(path.join(projects, "later.jsonl"), [say("user", "해 줘", 5), result(url(21), 4)]);
-  jsonl(path.join(dir, ".codex", "rollout-deep.jsonl"), [event("task_started", 40), output(url(22), created - 0.2)]);
+  jsonl(path.join(dir, ".codex", "rollout-deep.jsonl"), [event("task_started", 40), output(url(22).replace("me/shop", "Me/Shop"), created - 0.2)]);
   const log = path.join(dir, ".mixdog", "data", "sessions", "grandchild", "log.000000");
   fs.mkdirSync(path.dirname(log), { recursive: true });
   fs.writeFileSync(log, `#group\n0001 0002 ${JSON.stringify({ k: "item", role: "tool", body: { inline: { content: url(25), toolTiming: { resultCompletedAt: NOW - created * 60_000 + 9000 } } } })}\n`);
