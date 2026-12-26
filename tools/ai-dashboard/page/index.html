@@ -186,6 +186,9 @@ function settle(item) {
 
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
+/** The tasks in the rows that were put away, also those that now stand under another one. */
+const awayIn = (rows, isAway) => rows.flatMap((item) => [item, ...(item.kids ?? [])]).filter(isAway);
+
 /**
  * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
  * One that runs or waits for an answer keeps a row of its own. What else is worth a look moves the row it is under,
@@ -489,7 +492,7 @@ async function start(was = {}) {
     save(); drawLinks(); pullsAt = 0; load();
   };
   for (const box of document.querySelectorAll("section > details")) box.firstElementChild.onclick = (event) => { event.preventDefault(); unfold(box.parentElement.id, !box.open); };
-  $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
+  $("unhide").onclick = () => { for (const item of awayIn(found(), isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();
   desktop = await window.claude?.use?.("desktop").catch(() => null) ?? null;

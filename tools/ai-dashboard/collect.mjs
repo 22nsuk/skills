@@ -8,7 +8,7 @@
 // seconds, so the page does it less often.
 //
 // The output is ASCII (other characters as \uXXXX), so a reader that splits it into chunks cannot
-// break a character. Needs Node 22.15 or newer, whose node:sqlite takes file: addresses.
+// break a character. Needs Node 22.15 or 23.8 or newer: node:sqlite takes file: addresses and zlib reads zstd.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -57,13 +57,24 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 /** Whether a sentence stops inside a quotation: `"할까요?` of `"할까요?"라고 묻습니다`. */
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
+const MARK = /^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/;
+/** The lines of a text as it is read: one that stops inside a sentence goes on in the next, as in Markdown. */
+function linesOf(text) {
+  const lines = [];
+  let isOpen = false;
+  for (const line of text.split(/\r?\n/).map((one) => one.replace(/^\s*(>\s*)+|^[^\p{L}\p{N}]*$/u, ""))) { // Not the `>` of a quotation, nor a line drawn with signs.
+    if (isOpen && line.trim() && !MARK.test(line) && !/^\s*\|/.test(line)) lines.push(`${lines.pop()} ${line.trim()}`);
+    else lines.push(line);
+    // A title, a row of a table and a line with a break after it stand alone.
+    isOpen = Boolean(line.trim()) && !/^\s*(#{1,6}\s|\||\*\*[^*]+\*\*\s*$)|[.?!？…:]["'”’)*_`]*\s*$|( {2}|\\)$/.test(line);
+  }
+  return lines;
+}
+
 /** The sentence near the end of a reply that asks for an answer, or null. One that surely does goes first. A guess made from wording. */
 export function findAsk(text) {
-  const lines = String(text ?? "")
-    .replace(/```[\s\S]*?```/g, "\n")
-    .replace(NOTES, "\n")
-    .split("\n")
-    .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
+  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n"))
+    .map((line) => line.replace(MARK, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
     .filter(Boolean)
     .slice(-3);
   const asks = lines.reverse().flatMap((line) => {
