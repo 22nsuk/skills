@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import {
-  claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
+  claudeFacts, claudeTail, claudeUrl, codexFacts, codexParent, codexQuestions, findAsk, isTidy, mixdogPulls, oneLine, opened, pullsIn, readDb, readOpenPulls, readPulls, readTail, remoteName, repoOf, requestIn, snapshot, toAscii,
 } from "../collect.mjs";
 import { fromPage } from "./from-page.mjs";
 
@@ -78,7 +78,7 @@ test("claudeTail finds the reply the person has not answered", () => {
   const ask = say("assistant", "푸시할까요?", 3, { uuid: "r1" });
   const reply = (...records) => claudeTail([ask, ...records]).reply;
   assert.deepEqual(claudeTail([ask]), 
-    { reply: "푸시할까요?", replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map(), earlier: null, heard: false });
+    { reply: "푸시할까요?", over: false, replyId: "r1", repliedAt: NOW - 180_000, command: false, lastAt: NOW - 180_000, bridge: null, jobs: new Map(), earlier: null, heard: false });
   assert.equal(reply(say("user", "응", 2)), null);
   assert.equal(reply(say("user", "응", 2, { turnOrigin: { kind: "human" } })), null);
   assert.equal(reply(say("user", "<command-message>review</command-message>", 2)), null, "a skill command is a new task");
@@ -189,12 +189,15 @@ test("requestIn takes what the person asked for from the first message of a sess
 
 test("readOpenPulls lists the person's open pull requests", async () => {
   const node = { url: url(1), number: 1, title: "a", isDraft: true, updatedAt: ago(5), mergeable: "CONFLICTING", repository: { name: "shop", owner: { login: "me" } }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } };
-  assert.deepEqual(await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node] } } } })), { lost: 0, error: undefined, pulls:
-    [{ url: url(1), owner: "me", repo: "shop", number: 1, title: "a", state: "draft", updatedAt: NOW - 5 * 60_000, checks: "fail", conflict: true }] });
+  assert.deepEqual(await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node] } } } })), { lost: 0, error: undefined, ended: [], pulls:
+    [{ url: url(1), owner: "me", repo: "shop", number: 1, title: "a", state: "draft", createdAt: null, updatedAt: NOW - 5 * 60_000, checks: "fail", conflict: true }] });
   // GitHub answers with what it could read and says what it could not.
   const errors = [{ message: "timeout", path: ["viewer", "pullRequests", "nodes", 0, "commits", "nodes", 0] }, { message: "no access", path: ["viewer", "pullRequests", "nodes", 1] }];
   const { pulls: [part, ...others], lost, error } = await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [{ ...node, commits: null }, null, { ...node, repository: null }] } } }, errors }));
   assert.deepEqual([part.checks, part.conflict, part.missing, others, lost, error], [undefined, true, ["checks"], [], 2, "timeout"]);
+  const ended = { url: url(2), number: 2, title: "b", state: "MERGED", createdAt: ago(9), mergedAt: ago(3), closedAt: ago(3), repository: node.repository };
+  const both = await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node] }, ended: { nodes: [ended, null] } } }, errors: [{ message: "timeout", path: ["viewer", "ended", "nodes", 1] }] }));
+  assert.deepEqual([both.error, both.ended], [undefined, [{ url: url(2), owner: "me", repo: "shop", number: 2, title: "b", state: "merged", createdAt: NOW - 9 * 60_000, endedAt: NOW - 3 * 60_000 }]]);
   await assert.rejects(readOpenPulls(async () => ({ data: { viewer: null }, errors: [{ message: "Bad credentials" }] })), /Bad credentials/);
 });
 
@@ -214,6 +217,19 @@ test("claudeState", () => {
   assert.equal(claudeState({ state: "blocked" }, ends(null)).state, "needs");
   assert.equal(claudeState({ state: "failed" }, ends(null)).state, "check");
   assert.equal(claudeState({ status: "something new" }, ends(null)).state, "check");
+});
+
+test("a question asked before the agents it started are done is not hidden under them", () => {
+  const ends = (stop_reason, text = "병합할까요?") => { const record = say("assistant", text, 9, { uuid: "r1" }); record.message.stop_reason = stop_reason; return record; };
+  const state = (records, entry = { status: "busy" }, session = undefined) => claudeState(entry, claudeTail(records), session);
+  for (const entry of [{ status: "busy" }, { state: "working" }]) assert.deepEqual(state([ends("end_turn")], entry), { state: "needs", ask: "병합할까요?" });
+  assert.ok(claudeFacts({ status: "busy" }, claudeTail([ends("end_turn")])).background, "and that they go on is still told");
+  assert.deepEqual(state([ends("end_turn", "끝나면 알리겠습니다.")]), { state: "running", reason: "background" });
+  for (const stop of ["tool_use", null, undefined]) assert.equal(state([ends(stop)]).state, "running", "in the middle of a turn");
+  const next = [say("user", "응"), say("user", "<command-name>/compact</command-name>"), say("user", "<task-notification>끝</task-notification>"), say("user", "보고", 1, { origin: { kind: "peer" } })];
+  for (const record of next) assert.deepEqual(state([ends("end_turn"), record]), { state: "running" }, "something began another turn");
+  const summary = { postTurnSummary: { summarizes_uuid: "r1", status_category: "completed", asks_user: true } };
+  assert.equal(state([ends("end_turn")], undefined, summary).state, "running", "an offer after finished work can wait");
 });
 
 test("claudeState trusts the desktop app's summary only while it is about the last reply", () => {
@@ -269,6 +285,25 @@ test("codexState", () => {
   const question = { type: "response_item", timestamp: ago(5), payload: { type: "function_call", name: "request_user_input_async" } };
   assert.equal(codexState([question, event("task_complete", 4)], NOW).reason, "question");
   assert.equal(codexState([question, message("user", "A안", 3), event("task_complete", 2)], NOW).state, "done");
+  // It may go on while its question waits.
+  const ask = (id, title) => ({ type: "response_item", timestamp: ago(5), payload: { type: "function_call", name: "request_user_input_async", call_id: id, arguments: JSON.stringify({ questions: [{ title }] }) } });
+  const output = (id, accepted) => ({ type: "response_item", timestamp: ago(5), payload: { type: "function_call_output", call_id: id, output: JSON.stringify({ accepted }) } });
+  const answer = (id) => message("user", `<send_user_message_question_reply>${JSON.stringify([{ questionItemId: JSON.stringify(["request_user_input_async", id, 0]), answer: "A" }])}</send_user_message_question_reply>`, 3);
+  const asked = [event("task_started", 6), ask("q1", "A와 B 중 어느 쪽?"), output("q1", true), message("assistant", "이어서 합니다.", 4)];
+  const waits = { state: "needs", reason: "question", ask: "A와 B 중 어느 쪽?" };
+  assert.equal(codexQuestions([ask("q2", "이름은?"), answer("q1")]).open.size, 1, "an answer to one asked before these records");
+  const verdictOf = (...records) => { const { lastAt, ...rest } = codexState(records, NOW); return rest; };
+  assert.deepEqual(verdictOf(...asked), waits);
+  assert.ok(codexFacts(asked, NOW).facts.busy, "and that it goes on is still told");
+  assert.deepEqual(verdictOf(...asked, event("task_complete", 2)), waits);
+  assert.deepEqual(verdictOf(...asked, ask("q2", "이름은?"), answer("q2")), waits, "the other one was answered");
+  for (const said of [answer("q1"), message("user", "A로 해 줘", 3)]) assert.deepEqual(verdictOf(...asked, said), { state: "running" });
+  assert.deepEqual(verdictOf(event("task_started", 6), ask("q1", "?"), output("q1", false)), { state: "running" }, "the app did not take it");
+  assert.deepEqual(verdictOf(event("task_started", 6), ask("q1", "?"), { type: "response_item", timestamp: ago(5), payload: { type: "function_call_output", call_id: "q1", output: "aborted before it ran" } }), { state: "running" });
+  const older = ask("q3", "이름은?");
+  older.payload.name = "request_user_input"; // The turn stands still until it is answered.
+  assert.equal(verdictOf(event("task_started", 40), older).state, "needs");
+  assert.equal(verdictOf(event("task_started", 6), older, { type: "response_item", timestamp: ago(3), payload: { type: "function_call_output", call_id: "q3", output: '{"answers":{}}' } }).state, "running");
 });
 
 test("codexState takes only what the person wrote for an answer", () => {
@@ -278,6 +313,34 @@ test("codexState takes only what the person wrote for an answer", () => {
   assert.equal(state(user("environments.context", "user.text")), "done");
   assert.equal(state(message("user", "응", 2)), "done", "a record that does not say");
   assert.equal(codexFacts([message("assistant", "적용할까요?", 3), event("task_complete", 1)], NOW).facts.question.at, NOW - 3 * 60_000);
+});
+
+test("a question of a long Codex task stays open whatever else was answered since", async () => {
+  const dir = tempDir();
+  codexHome(dir);
+  const file = path.join(dir, ".codex", "rollout-run.jsonl");
+  const ask = (id) => ({ type: "response_item", timestamp: ago(9), payload: { type: "function_call", name: "request_user_input_async", call_id: id, arguments: JSON.stringify({ questions: [{ title: `${id}?` }] }) } });
+  const answer = (id) => message("user", `<send_user_message_question_reply>${JSON.stringify([{ questionItemId: JSON.stringify(["request_user_input_async", id, 0]) }])}</send_user_message_question_reply>`, 3);
+  const work = (mb) => Array.from({ length: mb }, () => ({ type: "response_item", timestamp: ago(5), payload: { type: "custom_tool_call_output", output: "가".repeat(340_000) } }));
+  const state = async (...records) => {
+    jsonl(file, [message("user", "시작", 20), ...records, event("task_complete", 1)]);
+    const { state: at, ask: text } = (await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run");
+    return [at, text];
+  };
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B")), ["needs", "A?"]);
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("A")), ["needs", "B?"]);
+  assert.deepEqual(await state(ask("A"), ...work(18), ask("B"), answer("B")), ["needs", "A?"], "however long it is");
+  const long = [message("user", "시작", 20), ask("A"), ...work(18), ask("B"), answer("B"), event("task_complete", 1)];
+  jsonl(file, long);
+  fs.writeFileSync(`${file}.zst`, zstdCompressSync(fs.readFileSync(file)));
+  fs.rmSync(file);
+  assert.equal((await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run").ask, "A?", "and when it is compressed");
+  fs.rmSync(`${file}.zst`);
+  jsonl(file, [message("user", "시작", 20), ask("A"), { type: "response_item", timestamp: ago(1), payload: { type: "custom_tool_call_output", output: "x".repeat(2_400_000) } }]);
+  const one = (await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run");
+  assert.deepEqual([one.ask, Boolean(one.facts.busy)], ["A?", true], "below one output longer than what is read first");
+  assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B"), answer("A")), ["done", undefined]);
+  assert.deepEqual(await state(ask("A"), ...work(3), message("user", "다른 일부터 해 줘", 2)), ["done", undefined]);
 });
 
 test("codexParent reads a spawned thread's source", () => {
@@ -511,7 +574,7 @@ function mixdogHome(dir, version) {
 }
 
 const take = async (options) => {
-  const result = await snapshot({ now: NOW, env: {}, ...options });
+  const result = await snapshot({ now: NOW, env: {}, wsl: null, ...options });
   return { ...result, items: result.items.map(judge) };
 };
 const states = (result, tool) => Object.fromEntries(
@@ -543,6 +606,78 @@ test("snapshot joins the three apps and leaves out agents, archived and old work
   assert.deepEqual([noticed.facts.question.at, noticed.lastAt], [NOW - 26 * 3_600_000, NOW - 5 * 60_000], "a turn without a word does not ask again");
   assert.deepEqual(["claude:s1", "codex:run", "mixdog:lead"].map((id) => result.items.find((item) => item.id === id).app),
     [null, "codex://threads/run", "mixdog://session/lead"], "a Claude session the desktop app does not know has only its web link");
+});
+
+test("work in WSL is read inside it, and only while it runs", { skip: process.platform === "win32" && "sh and node stand in for the distribution" }, async () => {
+  const dir = tempDir(), inside = path.join(dir, "inside"), home = path.join(dir, "home");
+  codexHome(inside);
+  mixdogHome(inside, 22);
+  let running = "Ubuntu\r\ndocker-desktop\r\nEmpty\r\n", broken = false, reads = 0;
+  const wsl = async (args, input) => {
+    if (args[0] === "--list") {
+      if (running === null) throw Object.assign(new Error("not found"), { code: "ENOENT" });
+      if (running === "none") throw Object.assign(new Error("실행 중인 배포가 없습니다."), { code: 1 });
+      if (running === "broken") throw Object.assign(new Error(`${"긴 설명 ".repeat(60)}Error code: Wsl/EnumerateDistros/Service/0x8000ffff`), { code: 4294967295 });
+      if (running === "late") throw Object.assign(new Error("timed out"), { code: null, killed: true });
+      return running;
+    }
+    const [, name, exec, sh, flag, line, ...rest] = args;
+    assert.deepEqual([exec, sh, flag, rest], ["--exec", "sh", "-c", []]);
+    assert.ok(["Ubuntu", "Empty"].includes(name), name);
+    if (broken) throw new Error("node: not found");
+    if (name === "Ubuntu") reads++;
+    const cwd = name === "Ubuntu" ? inside : path.join(dir, name);
+    fs.mkdirSync(cwd, { recursive: true });
+    const done = spawnSync("sh", ["-c", line.replace("/usr/local/bin:", `${path.dirname(process.execPath)}:`)], { input, encoding: "utf8", env: { HOME: cwd } });
+    assert.equal(done.status, 0, done.stderr);
+    assert.match(done.stdout, /^[\x20-\x7e]*$/);
+    return done.stdout;
+  };
+  const run = (more) => take({ homedir: home, listAgents: async () => [], wsl, ...more });
+  const one = (result, id) => result.items.find((item) => item.id === id);
+  const result = await run();
+  assert.deepEqual(states(result, "codex"), { run: "running", parent: "running", top: "running", ancient: "running", follow: "done", gone: "done", packed: "needs" });
+  assert.deepEqual([one(result, "codex:run").wsl, one(result, "codex:run").prs, one(result, "mixdog:lead").app], ["Ubuntu", undefined, null]);
+  assert.deepEqual(result.sources.at(-1), { ...result.sources.at(-1), id: "wsl", ok: true, count: result.items.length });
+  assert.deepEqual(fs.readdirSync(path.join(home, ".ai-dashboard")), ["wsl.json"]);
+
+  // Asking it more often would keep it awake.
+  assert.equal((await run({ now: NOW + 30_000 })).items.length, result.items.length);
+  assert.equal(reads, 1);
+  const pulls = await run({ now: NOW + 30_000, prs: true, askGitHub: async () => { throw new Error("offline"); } });
+  assert.deepEqual(one(pulls, "codex:run").prs.map((pull) => pull.number), [2, 1]);
+  jsonl(path.join(inside, ".codex", "rollout-deep.jsonl"), [event("task_started", 40), { type: "response_item", timestamp: ago(29), payload: { type: "function_call_output", output: url(31) } }]);
+  const listed = await run({ now: NOW + 30_000, prs: true, askGitHub: async () => ({ data: { viewer: { pullRequests: { nodes: [{ url: url(31), number: 31, createdAt: ago(30), repository: { name: "shop", owner: { login: "me" } } }] } } } }) });
+  assert.deepEqual(one(listed, "codex:top").prs.map((pull) => [pull.number, pull.likely]), [[31, true]], "opened there");
+  await run({ now: NOW + 60_000 });
+  await run({ now: NOW + 70_000, days: 14 });
+  assert.equal(reads, 4, "once to look for the pull request, after a minute, and for a longer period");
+
+  broken = true;
+  const failed = await run({ now: NOW + 130_000 });
+  assert.ok(one(failed, "codex:run"), "what was read last stays");
+  assert.match(failed.sources.at(-1).error, /Ubuntu: node: not found/);
+  for (const [i, [how, error]] of [["late", /timed out/], ["broken", /긴 설명/]].entries()) {
+    running = how;
+    const unknown = await run({ now: NOW + 190_000 + i * 60_000 });
+    assert.match(unknown.sources.at(-1).error, error);
+    assert.equal(one(unknown, "codex:run").state, "running", "that it sleeps is not known");
+  }
+  for (const [i, off] of ["실행 중인 배포가 없습니다.\r\n", "none", null].entries()) {
+    running = off;
+    const asleep = await run({ now: NOW + 310_000 + i * 60_000 });
+    assert.equal(asleep.sources.at(-1).ok, true);
+    assert.deepEqual([one(asleep, "codex:run").reason, one(asleep, "codex:packed").state, one(asleep, "codex:follow").state], ["asleep", "needs", "done"]);
+  }
+  // The same task on Windows is the one to show, and work of long ago goes.
+  codexHome(home);
+  const both = await run({ now: NOW + 490_000 });
+  assert.equal(both.items.filter((item) => item.id === "codex:run").length, 1);
+  assert.equal(one(both, "codex:run").wsl, undefined);
+  assert.ok(!(await run({ now: NOW + 40 * 24 * 60 * 60_000 })).items.some((item) => item.wsl));
+  const none = tempDir();
+  assert.equal((await take({ homedir: none, listAgents: async () => [], wsl: async () => { throw Object.assign(new Error("no WSL"), { code: 1 }); } })).sources.length, 3);
+  assert.deepEqual(fs.readdirSync(none), [], "nothing to keep");
 });
 
 test("the period of the list does not cut the line from a running agent to its task", async () => {
@@ -719,6 +854,54 @@ test("with prs each task has its pull requests, also when GitHub cannot be asked
   assert.equal(prs(without, "codex:run"), undefined);
 });
 
+test("a pull request goes to the task in whose tools it was first named", async () => {
+  const dir = tempDir();
+  codexHome(dir);
+  mixdogHome(dir, 22);
+  const projects = path.join(dir, ".claude", "projects", "p");
+  const result = (text, minutes) => ({ type: "user", timestamp: ago(minutes), message: { content: [{ type: "tool_result", content: text }] } });
+  const output = (text, minutes) => ({ type: "response_item", timestamp: ago(minutes), payload: { type: "custom_tool_call_output", output: text } });
+  const created = 30; // Minutes ago.
+  jsonl(path.join(projects, "maker.jsonl"), [say("user", "PR을 열어 줘", 40), say("assistant", `곧 ${url(21)}이 생깁니다.`, 31), { ...result(`done ${url(21)}\n`, created - 0.5), sessionId: "maker" }, { ...result(url(210), created - 0.4), sessionId: "maker" }]);
+  jsonl(path.join(projects, "watcher.jsonl"), [say("user", "봐 줘", 40), result(`${url(21)}\n${url(22)}`, created - 1.5), result(url(23), created - 20)]);
+  for (const name of ["afork", "zfork"]) fs.writeFileSync(path.join(projects, `${name}.jsonl`), fs.readFileSync(path.join(projects, "maker.jsonl"))); // Read before it and after it.
+  jsonl(path.join(projects, "maker", "subagents", "agent-a.jsonl"), [say("user", "해 줘", 40), result(url(24), created - 0.1)]);
+  jsonl(path.join(projects, "later.jsonl"), [say("user", "해 줘", 5), result(url(21), 4)]);
+  jsonl(path.join(dir, ".codex", "rollout-deep.jsonl"), [event("task_started", 40), output(url(22).replace("me/shop", "Me/Shop"), created - 0.2)]);
+  const log = path.join(dir, ".mixdog", "data", "sessions", "grandchild", "log.000000");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, `#group\n0001 0002 ${JSON.stringify({ k: "item", role: "tool", body: { inline: { content: url(25), toolTiming: { resultCompletedAt: NOW - created * 60_000 + 9000 } } } })}\n`);
+  let looks = 0, isUp = true;
+  const node = (number, minutes = created) => ({ url: url(number), number, title: `t${number}`, createdAt: ago(minutes), updatedAt: ago(minutes), repository: { name: "shop", owner: { login: "me" } } });
+  const askGitHub = async (input) => {
+    if (!isUp || !input.includes("viewer")) throw new Error("offline");
+    looks++;
+    return { data: { viewer: { pullRequests: { nodes: [21, 22, 23, 24, 210].map((number) => node(number)) }, ended: { nodes: [{ ...node(25), state: "MERGED", mergedAt: ago(9) }] } } } };
+  };
+  const listAgents = async () => ["afork", "maker", "watcher", "later", "zfork"].map((sessionId) => ({ sessionId, status: "idle", startedAt: NOW }));
+  const run = async (more) => {
+    const read = await take({ homedir: dir, prs: true, listAgents, askGitHub, ...more });
+    const found = read.items.flatMap((item) => item.prs.filter((pull) => pull.likely).map((pull) => [pull.number, item.id, pull.state, pull.unread]));
+    return { read, found: found.sort((a, b) => a[0] - b[0]) };
+  };
+  const { read, found } = await run();
+  assert.deepEqual(found, [[21, "claude:maker", "open", undefined], [22, "codex:top", "open", undefined], [24, "claude:maker", "open", undefined], [25, "mixdog:lead", "merged", undefined], [210, "claude:maker", "open", undefined]]);
+  for (const pull of read.items.flatMap((item) => item.prs)) assert.ok(!("createdAt" in pull) && !("updatedAt" in pull));
+  assert.ok(read.openPulls.every((pull) => !("createdAt" in pull)));
+
+  // Each is looked for once: the logs may go.
+  for (const name of ["afork", "maker", "watcher", "zfork"]) fs.rmSync(path.join(projects, `${name}.jsonl`));
+  assert.deepEqual((await run()).found, found);
+  isUp = false;
+  assert.deepEqual((await run()).found, found.map(([number, id, state]) => [number, id, state, state === "open" || undefined]), "what is known stays when GitHub does not answer");
+  const cache = path.join(dir, ".ai-dashboard", "makers.json");
+  fs.writeFileSync(cache, fs.readFileSync(cache, "utf8").replace('"state":"merged"', '"state":"closed"'));
+  assert.deepEqual((await run()).found.find(([number]) => number === 25), [25, "mixdog:lead", "closed", true], "it may have been opened again");
+  const kept = JSON.parse(fs.readFileSync(path.join(dir, ".ai-dashboard", "makers.json"), "utf8"));
+  assert.deepEqual([kept[url(23)].maker, kept[url(23)].seen], [undefined, ["here"]]);
+  assert.equal(looks, 2);
+});
+
 test("an app that cannot be read is reported and the others stay", async () => {
   const dir = tempDir();
   mixdogHome(dir, 23);
@@ -812,8 +995,8 @@ test("the command prints one ASCII JSON line, also from a path that is not ASCII
   fs.mkdirSync(dir);
   const script = path.join(dir, "collect.mjs");
   fs.copyFileSync(fileURLToPath(new URL("../collect.mjs", import.meta.url)), script);
-  // PATH is empty, so this cannot reach the real `claude`; the homes do not exist.
-  const env = { ...process.env, PATH: "", Path: "", CLAUDE_CONFIG_DIR: dir, CODEX_HOME: dir, MIXDOG_DATA_DIR: dir };
+  // PATH is empty, so this cannot reach the real `claude` or WSL; the homes do not exist.
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, PATH: "", Path: "", CLAUDE_CONFIG_DIR: dir, CODEX_HOME: dir, MIXDOG_DATA_DIR: dir };
   const done = spawnSync(process.execPath, [script, "--days", "2"], { encoding: "utf8", env });
   assert.equal(done.status, 0, done.stderr);
   assert.match(done.stdout, /^[\x20-\x7e]+\n$/);

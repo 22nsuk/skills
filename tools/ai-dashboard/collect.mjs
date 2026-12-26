@@ -13,7 +13,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 const MINUTE = 60_000;
@@ -131,29 +131,34 @@ const parseLines = (lines) => lines.flatMap((line) => {
   }
 });
 
-/** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
-export function readTail(file, bytes = TAIL_BYTES) {
+/** The last part of a file, from the start of a line, and whether that is all of it. `bytes` counts what is in a compressed one. */
+function lastOf(file, bytes) {
   const fd = fs.openSync(file, "r");
   try {
     const { size } = fs.fstatSync(fd);
     const magic = Buffer.alloc(4);
     fs.readSync(fd, magic, 0, 4, 0);
     // Codex compresses old records, with or without a new name.
-    if (magic.equals(ZSTD)) return parseLines(zstdDecompressSync(fs.readFileSync(file)).subarray(-bytes).toString("utf8").split("\n"));
-    const start = Math.max(0, size - bytes);
-    const buffer = Buffer.alloc(size - start);
-    let read = 0;
+    const all = magic.equals(ZSTD) ? zstdDecompressSync(fs.readFileSync(file)) : null;
+    const start = Math.max(0, (all?.length ?? size) - bytes);
+    const buffer = all ? all.subarray(start) : Buffer.alloc(size - start);
+    let read = all ? buffer.length : 0;
     while (read < buffer.length) {
       const n = fs.readSync(fd, buffer, read, buffer.length - read, start + read);
       if (!n) break;
       read += n;
     }
-    const lines = buffer.toString("utf8", 0, read).split("\n");
-    if (start > 0) lines.shift();
-    return parseLines(lines);
+    return { last: buffer.subarray(start > 0 ? buffer.indexOf(10) + 1 || read : 0, read), isAll: start === 0 };
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** The JSON records in the last part of a JSONL file: more of it if one line, such as a long output, fills that part. */
+export function readTail(file, bytes = TAIL_BYTES) {
+  const { last, isAll } = lastOf(file, bytes);
+  const records = parseLines(last.toString("utf8").split("\n"));
+  return records.length || isAll ? records : readTail(file, 8 * bytes);
 }
 
 /** The JSON records in the first part of a JSONL file. A last line cut by the limit is dropped. */
@@ -336,11 +341,15 @@ export async function readPulls(pulls, ask = gh) {
 /**
  * The open pull requests of the person `gh` is signed in as, newest change first. The page shows those that no task
  * here has: they were opened in the cloud, on another computer or long ago. GitHub may answer in part: `missing` names
- * what it did not say of one, `lost` counts those it left out, and `error` says why.
+ * what it did not say of one, `lost` counts those it left out, and `error` says why. `ended` has the last ones that are
+ * no longer open.
  */
 export async function readOpenPulls(ask = gh) {
-  const { data, errors = [] } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
-    nodes { url number title isDraft updatedAt mergeable repository { name owner { login } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }` }));
+  const { data, errors } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    nodes { url number title isDraft createdAt updatedAt mergeable repository { name owner { login } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
+    ended: pullRequests(states: [MERGED, CLOSED], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    nodes { url number title state createdAt mergedAt closedAt repository { name owner { login } } } } } }` })).then(({ data, errors = [] }) =>
+    ({ data, errors: errors.filter(({ path }) => path?.[1] !== "ended") })); // Those only name what a task has done.
   const nodes = data?.viewer?.pullRequests?.nodes;
   if (!nodes) throw new Error(errors[0]?.message ?? "GitHub did not list the open pull requests");
   const pulls = nodes.flatMap((one, i) => {
@@ -348,11 +357,13 @@ export async function readOpenPulls(ask = gh) {
     const missing = [...new Set(errors.filter(({ path }) => path?.[3] === i).map(({ path }) => LOST[path[4]]).filter(Boolean))];
     const checks = CHECKS[one.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
     return { url: one.url, owner: one.repository.owner.login, repo: one.repository.name, number: one.number, title: oneLine(one.title),
-      state: one.isDraft ? "draft" : "open", updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}),
+      state: one.isDraft ? "draft" : "open", createdAt: time(one.createdAt), updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}),
       ...(missing.length ? { missing } : {}) };
   });
   const lost = nodes.length - pulls.length;
-  return { pulls, lost, error: errors[0]?.message ?? (lost ? "GitHub left a pull request out of its answer" : undefined) };
+  const ended = (data.viewer.ended?.nodes ?? []).filter((one) => one?.url && one.repository?.owner).map((one) => ({ url: one.url, owner: one.repository.owner.login, repo: one.repository.name,
+    number: one.number, title: oneLine(one.title), state: one.state.toLowerCase(), createdAt: time(one.createdAt), endedAt: time(one.mergedAt ?? one.closedAt) }));
+  return { pulls, ended, lost, error: errors[0]?.message ?? (lost ? "GitHub left a pull request out of its answer" : undefined) };
 }
 
 // ---- Claude -----------------------------------------------------------------------------------
@@ -403,16 +414,19 @@ function followJobs(jobs, record) {
 /**
  * The last reply in a transcript that the person has not answered, when it was written, and the session's link id.
  * `earlier` is what a turn before it asked, if since then only the app or another session made the session go on.
- * `heard` tells whether the person wrote anything in these records.
+ * `heard` tells whether the person wrote anything in these records, `over` whether the last turn has ended and nothing
+ * has begun another.
  */
 export function claudeTail(records) {
   let isTurnOver = false;
-  const tail = { earlier: null, heard: false, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
+  const tail = { earlier: null, heard: false, over: false, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
   for (const record of records) {
     followJobs(tail.jobs, record);
     if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
     if (record.isSidechain || (record.type !== "assistant" && record.type !== "user")) continue;
     const text = textOf(record.message?.content);
+    if (record.type === "assistant") tail.over = record.message?.stop_reason === "end_turn";
+    else if (text.trim()) tail.over = false;
     if (record.type === "assistant") {
       if (text.trim()) Object.assign(tail, { reply: text, replyId: record.uuid ?? null, repliedAt: time(record.timestamp), command: false });
       isTurnOver = record.message?.stop_reason !== "tool_use";
@@ -439,13 +453,15 @@ const mayWait = (entry, summary) => entry?.status === "idle" && !(isFinished(sum
  * The facts of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
  * `session` is what the desktop app keeps about it.
  */
-export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, earlier }, session) {
+export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, earlier, over }, session) {
   const ask = findAsk(reply);
   // A background session reports `state`, an open one `status`.
   if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask: short(ask), reason: entry.waitingFor || "waiting" } };
-  if (entry?.status === "busy" || entry?.state === "working") return { busy: {} };
+  // The app also calls a session busy whose turn has ended while the agents it started go on. What it asked waits then.
+  const isBusy = entry?.status === "busy" || entry?.state === "working";
+  if (isBusy && !over) return { busy: {} };
   if (entry?.state === "failed") return { stuck: { reason: "failed" } };
-  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { stuck: { reason: "unknown" } };
+  if (entry && !isBusy && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { stuck: { reason: "unknown" } };
   const summary = summaryOf(session, replyId);
   const isBlocked = summary?.status_category === "blocked";
   const action = isBlocked ? oneLine(summary.needs_action, Infinity) || ask : null;
@@ -457,7 +473,7 @@ export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, e
   // A session that a project chat or another session started reports there, and the person reads and answers it there.
   const isReported = session?.remoteControlSpawn || session?.spawnedFrom;
   // The app calls a session idle while it waits for what it runs in the background. That ends with the app that started it.
-  const waits = mayWait(entry, summary) && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
+  const waits = isBusy || (mayWait(entry, summary) && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt));
   const isRead = !repliedAt || !session || isReported || session.lastFocusedAt >= repliedAt;
   return known({
     // Nobody answered an earlier question, but the session may have found the answer itself: that is worth a look.
@@ -613,40 +629,76 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
 
 // ---- Codex ------------------------------------------------------------------------------------
 
+const parsed = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+/** What the person wrote in a record, or null. The app also adds messages of its own as the user's, such as AGENTS.md, and says so. */
+function codexSaid({ type, payload = {} }) {
+  if (type !== "response_item" || payload.type !== "message" || payload.role !== "user") return null;
+  const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return !Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")) ? textOf(payload.content) : null;
+}
+
+/**
+ * What a task asked with a tool and nobody has answered, by the id of the call. It may go on meanwhile, so a question
+ * stays open until the answer to it comes or the person writes something else. `isWhole` tells that one asked before
+ * these records cannot be open any more.
+ */
+export function codexQuestions(records) {
+  const open = new Map();
+  let isWhole = false;
+  for (const record of records) {
+    const { type, payload = {} } = record, text = codexSaid(record);
+    if (text !== null) {
+      const answers = /<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/.exec(text);
+      if (answers) for (const one of [parsed(answers[1])].flat()) open.delete(parsed(one?.questionItemId)?.[1]);
+      else open.clear();
+      isWhole ||= !answers;
+    }
+    if (type !== "response_item") continue;
+    if (payload.type === "function_call" && /^request_user_input(_async)?$/.test(payload.name)) {
+      const question = parsed(payload.arguments)?.questions?.[0];
+      open.set(payload.call_id, question?.title ?? question?.question ?? null);
+    }
+    // This says that the app took the question. Any other output is the answer, or says that nobody was asked.
+    if (payload.type === "function_call_output" && parsed(payload.output)?.accepted !== true) open.delete(payload.call_id);
+  }
+  return { open, isWhole };
+}
+
 /** The facts of a Codex thread from the tail of its rollout file, and when it last did something. */
-export function codexFacts(records, now) {
+export function codexFacts(records, now, { open } = codexQuestions(records)) {
   if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
   let mark = null;
   let reply = null;
   let repliedAt = null;
-  let question = false;
   let lastAt = null;
-  for (const { type, payload = {}, timestamp } of records) {
+  for (const record of records) {
+    const { type, payload = {}, timestamp } = record;
     lastAt = time(timestamp) ?? lastAt;
     if (type === "event_msg" && ["task_started", "task_complete", "turn_aborted"].includes(payload.type)) mark = payload.type;
-    if (type !== "response_item") continue;
-    if (payload.type === "function_call" && payload.name === "request_user_input_async") question = true;
-    if (payload.type !== "message") continue;
+    if (codexSaid(record) !== null) reply = null;
+    if (type !== "response_item" || payload.type !== "message" || payload.role !== "assistant") continue;
     const text = textOf(payload.content);
-    if (payload.role === "assistant" && text.trim()) {
+    if (text.trim()) {
       reply = text;
       repliedAt = lastAt;
     }
-    // The app also adds messages of its own as the user's, such as AGENTS.md, and says so.
-    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
-    if (payload.role === "user" && (!Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")))) {
-      reply = null;
-      question = false;
-    }
   }
+  const waiting = open.size > 0 && { waiting: { ask: short([...open.values()].at(-1) ?? findAsk(reply)), reason: "question" } };
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    return { lastAt, facts: question ? { waiting: { ask: short(ask), reason: "question" } } : ask ? asking(ask, repliedAt) : {} };
+    return { lastAt, facts: waiting || (ask ? asking(ask, repliedAt) : {}) };
   }
   if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
-  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, facts: { busy: {} } };
-  return { lastAt, facts: { stuck: { reason: "silent" } } };
+  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, facts: { ...waiting, busy: {} } };
+  return { lastAt, facts: { ...waiting, stuck: { reason: "silent" } } };
 }
 
 /** Thread id of the parent, from the `source` a spawned thread carries. */
@@ -658,9 +710,32 @@ export function codexParent(source) {
   }
 }
 
-function codexTail(file, now) {
+const rolloutOf = (file) => (fs.existsSync(file) ? file : `${file}.zst`);
+
+/** The records of a rollout file that tell of questions and of what the person wrote. The others are not even parsed. */
+function askedIn(bytes) {
+  const lines = new Map();
+  for (const mark of ['"request_user_input', '"role":"user"', '"function_call_output"']) {
+    for (let at = bytes.indexOf(mark); at >= 0;) {
+      const end = bytes.indexOf(10, at), to = end < 0 ? bytes.length : end, from = bytes.lastIndexOf(10, at) + 1;
+      lines.set(from, to);
+      at = bytes.indexOf(mark, to);
+    }
+  }
+  return parseLines([...lines].sort(([a], [b]) => a - b).map(([from, to]) => bytes.toString("utf8", from, to)));
+}
+
+/** With `isOwn` it looks for open questions as far back as the person last wrote something else than an answer. */
+function codexTail(file, now, isOwn = false) {
   try {
-    return codexFacts(readTail(fs.existsSync(file) ? file : `${file}.zst`), now);
+    const at = rolloutOf(file), records = readTail(at);
+    let questions = codexQuestions(records);
+    for (let bytes = 8 * TAIL_BYTES, isAll = !isOwn; !isAll && !questions.isWhole; bytes *= 8) {
+      const part = lastOf(at, bytes);
+      questions = codexQuestions(askedIn(part.last));
+      isAll = part.isAll;
+    }
+    return codexFacts(records, now, questions);
   } catch {
     return codexFacts([], now);
   }
@@ -699,7 +774,7 @@ export async function collectCodex({ home, now, since, prs, repoIn = repoReader(
   const mine = rows.filter((row) => !row.archived && (row.updated_at * 1000 >= since || children.has(row.id))
     && (row.thread_source === "user" || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source))));
   const items = mine.map((row) => {
-    let { facts, lastAt } = codexTail(row.rollout_path, now);
+    let { facts, lastAt } = codexTail(row.rollout_path, now, true);
     // Old records are compressed or removed. A task that has been still for a day is not running.
     if (facts.stuck?.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) facts = {};
     const running = children.get(row.id);
@@ -950,10 +1025,13 @@ export async function collectMixdog({ home, now, since, prs, repoIn = repoReader
   return { items, ...(version === MIXDOG_SCHEMA ? {} : { warning: `store version ${version}, checked with ${MIXDOG_SCHEMA}` }) };
 }
 
-// ---- snapshot ---------------------------------------------------------------------------------
+// ---- the three apps ---------------------------------------------------------------------------
 
-/** One source that fails does not hide the others: its error is reported beside their items. */
-export async function snapshot({ now = Date.now(), days = 7, prs = false, askGitHub, env = process.env, homedir = os.homedir(), listAgents } = {}) {
+/**
+ * What the apps keep under one home. One that fails does not hide the others: its error is reported beside their items.
+ * With `isGuest` one that is not there is no error.
+ */
+export async function readApps({ now, days, prs = false, isGuest = false, env = process.env, homedir = os.homedir(), listAgents }) {
   const since = now - days * 24 * 60 * MINUTE;
   const repoIn = repoReader();
   const jobs = {
@@ -962,6 +1040,14 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs, repoIn }),
     mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs, repoIn }),
   };
+  if (isGuest) {
+    const isThere = (...parts) => fs.existsSync(path.join(homedir, ...parts));
+    const projects = path.join(homedir, ".claude", "projects");
+    const isRecent = (file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs >= since;
+    if (!list(projects).some((one) => list(path.join(projects, one)).some((name) => name.endsWith(".jsonl") && isRecent(path.join(projects, one, name))))) delete jobs.claude;
+    if (!isThere(".codex", "state_5.sqlite")) delete jobs.codex;
+    if (!isThere(".mixdog", "data", "index", "store.sqlite")) delete jobs.mixdog;
+  }
   const items = [];
   const sources = await Promise.all(Object.entries(jobs).map(async ([id, job]) => {
     const started = performance.now();
@@ -974,6 +1060,271 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
       return { id, ok: false, count: 0, ms: ms(), error: oneLine(error.message, 200) };
     }
   }));
+  return { items, sources };
+}
+
+// ---- which task opened a pull request ----------------------------------------------------------
+
+// The output of a command that opens one is written when the command ends, which may do more after that.
+const PRINTED_WITHIN = 2 * MINUTE;
+
+/** When a record of any of the apps with the output of a tool was written, or null for another record. */
+function outputAt(record) {
+  const inline = record.role === "tool" && record.body?.inline;
+  if (inline) return time(inline.toolTiming?.resultCompletedAt);
+  const isOutput = record.type === "user" ? record.message?.content?.some?.((block) => block?.type === "tool_result")
+    : record.type === "response_item" && /_output$/.test(record.payload?.type);
+  return isOutput ? time(record.timestamp) : null;
+}
+
+/**
+ * When the output of a tool first named each of some pull requests, by address, of those it did soon after they were
+ * opened, and the session that a Claude record says it is of.
+ */
+export function namedIn(bytes, pulls) {
+  const found = new Map();
+  for (const { url, createdAt } of pulls) {
+    // A tool may print the names of the owner and the repository in other letters, large or small, than GitHub.
+    const address = url.toLowerCase(), end = address.slice(address.lastIndexOf("/pull/"));
+    const next = (from) => {
+      for (let at = bytes.indexOf(end, from); at >= 0; at = bytes.indexOf(end, at + 1)) {
+        const start = at + end.length - address.length;
+        if (start >= 0 && bytes.toString("latin1", start, at + end.length).toLowerCase() === address && !/\d/.test(bytes.toString("latin1", at + end.length, at + end.length + 1))) return at;
+      }
+      return -1;
+    };
+    for (let at = next(0); at >= 0;) {
+      const stop = bytes.indexOf(10, at), to = stop < 0 ? bytes.length : stop, line = bytes.toString("utf8", bytes.lastIndexOf(10, at) + 1, to);
+      const record = parsed(line.slice(line.indexOf("{")));
+      const when = record ? outputAt(record) : null;
+      if (when > createdAt + PRINTED_WITHIN) break;
+      if (when >= createdAt - MINUTE) {
+        found.set(url, { at: when, by: record.sessionId });
+        break;
+      }
+      at = next(to);
+    }
+  }
+  return found;
+}
+
+/** A task and those above it, from a map of each one's parent. */
+function lineOf(id, parents) {
+  const line = new Set();
+  for (let one = id; one && !line.has(one); one = parents.get(one)) line.add(one);
+  return [...line];
+}
+
+/** The records of every task of the three apps: the file and the ids of the task and those above it, nearest first. */
+async function logsOf({ env, homedir }) {
+  const logs = [];
+  const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), "projects");
+  for (const name of fs.existsSync(projects) ? fs.readdirSync(projects, { recursive: true }) : []) {
+    const id = /^[^\\/]+[\\/]([^\\/]+?)(\.jsonl|[\\/]subagents[\\/].*\.jsonl)$/.exec(name)?.[1];
+    if (id) logs.push({ file: path.join(projects, name), ids: [`claude:${id}`] });
+  }
+  const codex = path.join(env.CODEX_HOME || path.join(homedir, ".codex"), "state_5.sqlite");
+  if (fs.existsSync(codex)) {
+    const rows = await readDb(codex, (db) => db.prepare("SELECT id, rollout_path, source, updated_at FROM threads").all());
+    const parents = new Map(rows.map((row) => [row.id, codexParent(row.source)]));
+    // Its id begins with the time it was made (UUID 7). A record that was compressed says neither that nor when it ended.
+    for (const row of rows) logs.push({ file: rolloutOf(row.rollout_path), until: row.updated_at * 1000, from: row.id[14] === "7" ? parseInt(row.id.slice(0, 8) + row.id.slice(9, 13), 16) : undefined, ids: lineOf(row.id, parents).map((id) => `codex:${id}`) });
+  }
+  const mixdog = env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data");
+  if (fs.existsSync(path.join(mixdog, "index", "store.sqlite"))) {
+    const rows = await readDb(path.join(mixdog, "index", "store.sqlite"), (db) => db.prepare("SELECT id, parent_session_id AS parent FROM sessions").all());
+    const parents = new Map(rows.map((row) => [row.id, row.parent]));
+    for (const { id } of rows) {
+      const dir = path.join(mixdog, "sessions", id);
+      for (const name of list(dir).filter((one) => /^log\.\d+$/.test(one))) logs.push({ file: path.join(dir, name), ids: lineOf(id, parents).map((one) => `mixdog:${one}`) });
+    }
+  }
+  return logs;
+}
+
+/**
+ * The tasks that opened some pull requests, by address: for each the one in whose tools it was first named, however it
+ * was opened. Its command may be inside a script, or have the title in a variable. Newest first, as far as `limit` ms
+ * allow; `null` tells that no task here did, and one that is left out was not looked for.
+ */
+export async function findMakers({ pulls, limit = 8000, env = process.env, homedir = os.homedir() }) {
+  const started = performance.now();
+  const makers = {};
+  const logs = (await logsOf({ env, homedir })).flatMap((log) => {
+    const stat = fs.statSync(log.file, { throwIfNoEntry: false });
+    return stat ? [{ ...log, until: /\.zst$/.test(log.file) ? log.until : stat.mtimeMs }] : [];
+  });
+  /** When its first record was written: a file that begins later cannot tell of what was opened before. */
+  const begins = (log) => log.from ??= (/\.jsonl$/.test(log.file) && time(readHead(log.file, 64 * 1024).find((record) => record.timestamp)?.timestamp)) || 0;
+  const queue = [...pulls].sort((a, b) => b.createdAt - a.createdAt);
+  while (queue.length && performance.now() - started < limit) {
+    const some = queue.splice(0, 10);
+    for (const { url } of some) makers[url] = null;
+    for (const log of logs) {
+      const asked = some.filter(({ createdAt }) => log.until >= createdAt - MINUTE && begins(log) <= createdAt + PRINTED_WITHIN);
+      if (!asked.length) continue;
+      try {
+        const bytes = fs.readFileSync(log.file);
+        for (const [url, { at, by }] of namedIn(bytes.subarray(0, 4).equals(ZSTD) ? zstdDecompressSync(bytes) : bytes, asked)) {
+          // A session that was split off from another one has the records of that one too, and they say whose they are.
+          if (!makers[url] || at < makers[url].at) makers[url] = { at, ids: by ? [`claude:${by}`] : log.ids };
+        }
+      } catch {
+        // Gone, or too long to read at once.
+      }
+    }
+  }
+  return makers;
+}
+
+/**
+ * Adds to the tasks the pull requests they opened that their apps did not tell of. The answers are kept in `file`: once
+ * a pull request is some minutes old, no new record can change who opened it, and all of a place has to be read for one.
+ * `places` are functions that look there.
+ */
+async function addMade({ items, open, file, now, places }) {
+  let kept = {};
+  try {
+    kept = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // The first time, or being written.
+  }
+  const linked = new Set(items.flatMap((item) => (item.prs ?? []).filter((pull) => ["yes", "likely"].includes(opened(pull))).map((pull) => pull.url.toLowerCase())));
+  const listed = [...(open?.pulls ?? []), ...(open?.ended ?? [])].filter((pull) => pull.createdAt);
+  for (const { url, owner, repo, number, title, state, createdAt, endedAt } of listed) {
+    kept[url] = { ...kept[url], seen: kept[url]?.seen ?? [], pull: { url, owner, repo, number, title, state, createdAt, ...(endedAt && { endedAt }) } };
+  }
+  for (const [place, look] of Object.entries(places)) {
+    const asked = listed.filter(({ url }) => !linked.has(url.toLowerCase()) && !kept[url].seen.includes(place)).map(({ url, createdAt }) => ({ url, createdAt }));
+    if (!asked.length) continue;
+    const makers = await look(asked).catch(() => ({}));
+    for (const [url, maker] of Object.entries(makers ?? {})) {
+      const one = kept[url];
+      if (maker && (!one.maker || maker.at <= one.maker.at)) one.maker = maker;
+      if (now - one.pull.createdAt > 5 * MINUTE) one.seen.push(place);
+    }
+  }
+  const byUrl = new Map(listed.map((pull) => [pull.url, pull]));
+  const byId = new Map(items.map((item) => [item.id, item]));
+  for (const [url, { maker, pull }] of Object.entries(kept)) {
+    if (!byUrl.has(url) && now - pull.createdAt > 90 * 24 * 60 * MINUTE) delete kept[url];
+    const item = byId.get(maker?.ids.find((id) => byId.has(id)));
+    if (!item || linked.has(url.toLowerCase())) continue;
+    const { createdAt, updatedAt, ...shown } = byUrl.get(url) ?? pull;
+    // One that GitHub did not list now may have changed, unless it was merged.
+    item.prs = [{ ...shown, likely: true, ...(!byUrl.has(url) && pull.state !== "merged" && { unread: true }) }, ...(item.prs ?? []).filter((one) => one.url.toLowerCase() !== url.toLowerCase())];
+  }
+  writeOwn(file, kept);
+}
+
+/** Keeps something for the next reading. If another one has the file open, the next reading finds it out again. */
+function writeOwn(file, value) {
+  const fresh = `${file}.${process.pid}`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(fresh, JSON.stringify(value));
+    fs.renameSync(fresh, file);
+  } catch {
+    fs.rmSync(fresh, { force: true });
+  }
+}
+
+// ---- WSL --------------------------------------------------------------------------------------
+
+// Apart enough for a distribution that nothing else uses to go to sleep between two readings (after 15 seconds).
+const WSL_EVERY = 55_000;
+
+/** Runs `wsl.exe`. Its own messages are UTF-16 in older versions. */
+const runWsl = (args, input) => new Promise((resolve, reject) => {
+  const child = execFile("wsl.exe", args, { timeout: 12_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: "buffer", env: { ...process.env, WSL_UTF8: "1" } },
+    (error, ...outputs) => {
+      const [out, err] = outputs.map((output) => output.toString(output.includes(0) ? "utf16le" : "utf8"));
+      if (error) reject(Object.assign(error, { message: (err || out || error.message).trim() }));
+      else resolve(out);
+    });
+  child.stdin.on("error", () => {}); // It ended before it read all of it; the callback reports why.
+  child.stdin.end(input);
+});
+
+/**
+ * The distributions that run. Without WSL there is no such program, or it ends saying how to install it. Any other error
+ * says nothing about them: no answer in time, or one that WSL gives as `Wsl/…/Service/…` or `Wsl/0x…`.
+ */
+const runningIn = async (wsl) => (await wsl(["--list", "--running", "--quiet"]).catch((error) => {
+  if (error.code === "ENOENT" || (Number.isInteger(error.code) && !/\bWsl\/(?!WSL_E_)/i.test(error.message))) return "";
+  throw error;
+})).split(/\s*\n\s*/)
+  .filter((name) => /^[\w.-]+$/.test(name) && !/^docker-desktop/.test(name));
+
+/**
+ * Calls a function of this file inside a distribution, where the apps' databases can be read while they are in use:
+ * SQLite cannot do that over \\wsl.localhost. Null if none of the apps has been there. The code goes in through stdin
+ * and nothing is written there. PATH leaves out the folders of Windows, whose `claude` would list the sessions here.
+ */
+async function askInside(wsl, distro, name, options) {
+  const code = `${fs.readFileSync(fileURLToPath(import.meta.url), "utf8")}\nprocess.stdout.write(toAscii(await ${name}(${toAscii(options)})));\n`;
+  const out = await wsl(["-d", distro, "--exec", "sh", "-c",
+    "cd; [ -e .codex/state_5.sqlite ] || [ -d .claude/projects ] || [ -e .mixdog/data/index/store.sqlite ] || exit 0; PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin exec node --input-type=module"], code);
+  return out.trim() ? JSON.parse(out) : null;
+}
+
+/**
+ * What the apps did in WSL. Only a distribution that runs is asked, since asking would start it. What was read last is
+ * kept in `file`, beside the collector: a task that waits for an answer still does when its distribution sleeps.
+ */
+export async function readWsl({ wsl, file, now, days, shown }) {
+  const started = performance.now();
+  let kept = {};
+  try {
+    kept = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // The first time, or being written.
+  }
+  if (!(kept.at <= now && now - kept.at < WSL_EVERY && kept.days >= days)) {
+    let failure;
+    const running = await runningIn(wsl).catch((error) => { failure = error.message; return []; });
+    const distros = Object.fromEntries(Object.entries(kept.distros ?? {}).map(([name, one]) => [name, { ...one, runs: Boolean(failure) && one.runs, error: undefined }]));
+    await Promise.all(running.map(async (name) => {
+      const before = distros[name]?.items ?? [];
+      try {
+        const read = await askInside(wsl, name, "readApps", { now, days, prs: true, isGuest: true });
+        const failed = (read?.sources ?? []).filter((source) => !source.ok || source.warning);
+        const lost = failed.filter((source) => !source.ok).map((source) => source.id);
+        distros[name] = { runs: true, items: [...(read?.items ?? []), ...before.filter((item) => lost.includes(item.tool))],
+          error: failed.map((source) => `${source.id}: ${source.error ?? source.warning}`).join(", ") || undefined };
+      } catch (error) {
+        distros[name] = { runs: true, items: before, error: error.message };
+      }
+    }));
+    kept = { at: now, days, distros, failure };
+    if (Object.keys(distros).length) writeOwn(file, kept);
+  }
+  const items = Object.entries(kept.distros).flatMap(([wslName, { runs, items: found }]) => found.map(({ facts: { busy, background, ...facts }, ...item }) => ({
+    ...item, wsl: wslName, ...(item.tool === "mixdog" && { app: null }), // Its app looks for the session on Windows.
+    facts: runs || !(busy || background) ? { ...facts, ...(busy && { busy }), ...(background && { background }) } : { ...facts, stuck: { reason: "asleep" } },
+  })).filter((item) => item.lastAt >= now - days * 24 * 60 * MINUTE && !shown.has(item.id)));
+  const errors = Object.entries(kept.distros).filter(([, one]) => one.error).map(([name, one]) => `${name}: ${one.error}`);
+  if (kept.failure) errors.push(kept.failure);
+  return { items, places: Object.keys(kept.distros), source: (items.length || errors.length) && { id: "wsl", ok: !errors.length, count: items.length, ms: Math.round(performance.now() - started), ...(errors.length ? { error: oneLine(errors.join(" / "), 200) } : {}) } };
+}
+
+/** `findMakers` in a distribution. One that went to sleep since it was read is not started: it is asked another time. */
+async function findInside(wsl, distro, pulls) {
+  if (!(await runningIn(wsl)).includes(distro)) return {};
+  return await askInside(wsl, distro, "findMakers", { pulls }) ?? Object.fromEntries(pulls.map(({ url }) => [url, null]));
+}
+
+// ---- snapshot ---------------------------------------------------------------------------------
+
+export async function snapshot({ now = Date.now(), days = 7, prs = false, askGitHub, env = process.env, homedir = os.homedir(), listAgents,
+  wsl = process.platform === "win32" ? runWsl : null } = {}) {
+  const { items, sources } = await readApps({ now, days, prs, env, homedir, listAgents });
+  const own = (name) => path.join(homedir, ".ai-dashboard", name);
+  const guests = wsl && await readWsl({ wsl, file: own("wsl.json"), now, days, shown: new Set(items.map((item) => item.id)) });
+  if (guests) {
+    items.push(...guests.items.map(({ prs: pulls, ...item }) => (prs ? { ...item, prs: pulls } : item)));
+    if (guests.source) sources.push(guests.source);
+  }
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
   const pulls = items.flatMap((item) => item.prs ?? []);
   let open;
@@ -981,12 +1332,14 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     pulls.length ? readPulls(pulls, askGitHub) : undefined,
     readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
   ]) : [];
+  if (prs) await addMade({ items, open, file: own("makers.json"), now, places: { here: (asked) => findMakers({ pulls: asked, env, homedir }),
+    ...Object.fromEntries((guests?.places ?? []).map((name) => [name, (asked) => findInside(wsl, name, asked)])) } });
   const listedAs = new Map(open?.pulls.map((pull) => [pull.url.toLowerCase(), pull]));
   /** What GitHub did not say of one by itself may be in its list of the open ones. */
   const orListed = (pull) => {
     const listed = listedAs.get(pull.url.toLowerCase());
     if (!listed || !(pull.unread || pull.missing)) return pull;
-    const { updatedAt, ...state } = listed, { unread, missing = [], ...own } = pull;
+    const { createdAt, updatedAt, ...state } = listed, { unread, missing = [], ...own } = pull;
     if (unread) return { ...own, endedAt: undefined, checks: undefined, conflict: undefined, ...state };
     const still = missing.filter((part) => listed.missing?.includes(part)), said = missing.filter((part) => !still.includes(part) && listed[part]);
     return { ...own, ...Object.fromEntries(said.map((part) => [part, listed[part]])), ...(still.length ? { missing: still } : {}) };
@@ -997,7 +1350,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => orListed(pull));
   }
-  return { version: 2, generatedAt: now, days, sources, items, ...(open ? { openPulls: open.pulls } : {}), ...(open?.lost ? { openPullsLost: open.lost } : {}),
+  return { version: 2, generatedAt: now, days, sources, items, ...(open ? { openPulls: open.pulls.map(({ createdAt, ...pull }) => pull) } : {}), ...(open?.lost ? { openPullsLost: open.lost } : {}),
     ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };
 }
 
