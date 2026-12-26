@@ -614,7 +614,7 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   assert.deepEqual(one(listed, "codex:top").prs.map((pull) => [pull.number, pull.likely]), [[31, true]], "opened there");
   await run({ now: NOW + 60_000 });
   await run({ now: NOW + 70_000, days: 14 });
-  assert.equal(reads, 3, "after a minute, and for a longer period");
+  assert.equal(reads, 4, "once to look for the pull request, after a minute, and for a longer period");
 
   broken = true;
   const failed = await run({ now: NOW + 130_000 });

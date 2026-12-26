@@ -1193,6 +1193,10 @@ const runWsl = (args, input) => new Promise((resolve, reject) => {
   child.stdin.end(input);
 });
 
+/** The distributions that run. It fails when WSL is not installed or none runs, and then may say so where the names would be. */
+const runningIn = async (wsl) => (await wsl(["--list", "--running", "--quiet"]).catch(() => "")).split(/\s*\n\s*/)
+  .filter((name) => /^[\w.-]+$/.test(name) && !/^docker-desktop/.test(name));
+
 /**
  * Calls a function of this file inside a distribution, where the apps' databases can be read while they are in use:
  * SQLite cannot do that over \\wsl.localhost. Null if none of the apps has been there. The code goes in through stdin
@@ -1218,8 +1222,7 @@ export async function readWsl({ wsl, file, now, days, shown }) {
     // The first time, or being written.
   }
   if (!(kept.at <= now && now - kept.at < WSL_EVERY && kept.days >= days)) {
-    // It fails when WSL is not installed or none runs, and then may say so where the names would be.
-    const running = (await wsl(["--list", "--running", "--quiet"]).catch(() => "")).split(/\s*\n\s*/).filter((name) => /^[\w.-]+$/.test(name) && !/^docker-desktop/.test(name));
+    const running = await runningIn(wsl);
     const distros = Object.fromEntries(Object.entries(kept.distros ?? {}).map(([name, one]) => [name, { ...one, runs: false, error: undefined }]));
     await Promise.all(running.map(async (name) => {
       const before = distros[name]?.items ?? [];
@@ -1241,9 +1244,13 @@ export async function readWsl({ wsl, file, now, days, shown }) {
     facts: runs || !(busy || background) ? { ...facts, ...(busy && { busy }), ...(background && { background }) } : { ...facts, stuck: { reason: "asleep" } },
   })).filter((item) => item.lastAt >= now - days * 24 * 60 * MINUTE && !shown.has(item.id)));
   const errors = Object.entries(kept.distros).filter(([, one]) => one.error).map(([name, one]) => `${name}: ${one.error}`);
-  const running = Object.entries(kept.distros).filter(([, one]) => one.runs).map(([name]) => name);
-  if (!items.length && !errors.length) return { items, running };
-  return { items, running, source: { id: "wsl", ok: !errors.length, count: items.length, ms: Math.round(performance.now() - started), ...(errors.length ? { error: oneLine(errors.join(" / "), 200) } : {}) } };
+  return { items, places: Object.keys(kept.distros), source: (items.length || errors.length) && { id: "wsl", ok: !errors.length, count: items.length, ms: Math.round(performance.now() - started), ...(errors.length ? { error: oneLine(errors.join(" / "), 200) } : {}) } };
+}
+
+/** `findMakers` in a distribution. One that went to sleep since it was read is not started: it is asked another time. */
+async function findInside(wsl, distro, pulls) {
+  if (!(await runningIn(wsl)).includes(distro)) return {};
+  return await askInside(wsl, distro, "findMakers", { pulls }) ?? Object.fromEntries(pulls.map(({ url }) => [url, null]));
 }
 
 // ---- snapshot ---------------------------------------------------------------------------------
@@ -1265,7 +1272,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
   ]) : [];
   if (prs) await addMade({ items, open, file: own("makers.json"), now, places: { here: (asked) => findMakers({ pulls: asked, env, homedir }),
-    ...Object.fromEntries((guests?.running ?? []).map((name) => [name, async (asked) => await askInside(wsl, name, "findMakers", { pulls: asked }) ?? Object.fromEntries(asked.map(({ url }) => [url, null]))])) } });
+    ...Object.fromEntries((guests?.places ?? []).map((name) => [name, (asked) => findInside(wsl, name, asked)])) } });
   const listedAs = new Map(open?.pulls.map((pull) => [pull.url.toLowerCase(), pull]));
   /** What GitHub did not say of one by itself may be in its list of the open ones. */
   const orListed = (pull) => {
