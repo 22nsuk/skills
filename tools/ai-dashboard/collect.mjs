@@ -34,8 +34,9 @@ export function oneLine(text, max = 90) {
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
 // Requests that may need no answer: they hold only if the person wishes, if something comes up, or to undo what was done.
+// One that goes on to say what to answer otherwise ("if there is none, say so") needs an answer in any case.
 // They are shown as worth a look, never left out, since the wording cannot tell for sure.
-const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
+const OPTIONAL = /((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하|있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s((?!.*(없으|않으|아니|아니라)면).*\s)?(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$/;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -344,7 +345,7 @@ const COMMAND_RECORD = /^\s*<(command-name|local-command-)/;
 /** Who a user record is from, as the app says: "human", "sdk", "task-notification", "peer" and others, or null in older records. */
 const originOf = (record) => record.origin?.kind ?? record.turnOrigin?.kind ?? record.turnOrigin ?? null;
 /** Whether a user record is from the app or another session: news of what it started, a report. The session goes on after it. */
-const isNotice = (record, text) => !["human", "sdk", null].includes(originOf(record)) || /^\s*<task-notification>/.test(text);
+const isNotice = (record, text) => originOf(record) === null ? /^\s*<task-notification>/.test(text) : !["human", "sdk"].includes(originOf(record));
 
 /** Whether a user record is something the person wrote, not a tool result, command output, notice or summary. */
 function fromPerson(record) {
@@ -367,7 +368,7 @@ function followJobs(jobs, record) {
   }
   const notice = record.type === "user" ? record.message?.content : record.type === "attachment" ? record.attachment?.prompt
     : record.type === "queue-operation" && record.operation === "enqueue" ? record.content : null;
-  if (!notice) return;
+  if (!notice || (record.type === "user" && !isNotice(record, textOf(notice)))) return; // The person may quote one.
   for (const [, text] of textOf(notice).matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
     const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(text)?.[1];
     if (id && (/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(text) || text.includes("[Monitor expired after"))) jobs.delete(id);

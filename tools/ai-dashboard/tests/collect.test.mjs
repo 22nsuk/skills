@@ -108,10 +108,11 @@ test("a question stays open while only notices make the session go on", () => {
 
 test("a request that may need no answer is worth a look, any other waits for one", () => {
   const state = (reply) => claudeState({ status: "idle" }, { reply });
-  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요.", "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요."]) assert.deepEqual(state(text), { state: "check", reason: "optional", ask: text });
+  for (const text of ["문제가 생기면 말씀해 주세요.", "원하시면 말씀해 주세요.", "더 필요하면 알려 주세요.", "다른 의견이 있으면 언제든 말씀해 주세요.", "되돌리려면 이 스레드에서 말씀해 주세요.", "오류가 보이면 바로 알려주세요.", "CI가 끝나면 말씀해 주세요.", "설정을 바꾸려면 언제든지 말씀해 주세요.", "취소하려면 '취소'라고 말씀해 주세요.", "되돌리려면 대상 커밋을 알려 주세요.", "언제든 말씀해 주세요.", "말씀이 없으면 이대로 두니, 문제가 있으면 알려 주세요."]) assert.deepEqual(state(text), { state: "check", reason: "optional", ask: text });
   for (const text of ["시험이 통과하면 병합할지 정해 주세요.", "로그인이 완료되면 알려 주세요.", "인증이 끝나면 알려 주세요.", "진행하려면 말씀해 주세요.", "문제가 없으면 승인해 주세요.", "문제가 있으면 되돌릴까요?", "어느 쪽이 좋은지 알려 주세요.",
     "작업을 계속하려면 대상 브랜치를 알려 주세요.", "계속하려면 여기에 말씀해 주세요.", "배포하려면 어느 환경인지 알려 주세요.", "적용하려면 대상 브랜치를 이 스레드에 알려 주세요.", "배포하려면 경로 알려 주세요.",
-    "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
+    "배포하려면 대상 브랜치가 main이 맞는지 확인해 주세요.", "이 기능을 지원하면 알려 주세요.", "진행하려면 '진행'이라고 말씀해 주세요.",
+    "브랜치가 있으면 이름을, 없으면 '없음'이라고 알려 주세요."]) assert.deepEqual(state(text), { state: "needs", ask: text });
   assert.equal(findAsk("병합할까요? 문제가 있으면 말씀해 주세요."), "병합할까요?");
 });
 
@@ -124,6 +125,7 @@ test("a session that waits for what it runs in the background is running", () =>
   assert.deepEqual(jobs(start, did(8, { isAsync: true, agentId: "a1" }), did(7, { taskId: "m1" }, "Monitor started (task m1, expires in 5m)"), did(6, { taskId: "t1" }, "Updated task")), ["b1", "a1", "m1"]);
   assert.deepEqual(jobs(start, { type: "user", timestamp: ago(5), message: { content: ended("b1") } }), []);
   assert.deepEqual(jobs(start, say("user", ended("b1"), 5, { origin: { kind: "task-notification" } })), [], "as a block of text");
+  for (const text of [ended("b1"), `예: ${ended("b1")}`]) assert.deepEqual(jobs(start, say("user", text, 5, { origin: { kind: "human" } })), ["b1"], "the person quotes one");
   assert.deepEqual(jobs(start, { type: "attachment", attachment: { prompt: ended("b1", "failed") } }), []);
   assert.deepEqual(jobs(start, { type: "queue-operation", operation: "enqueue", content: ended("b1", "killed") }), []);
   assert.deepEqual(jobs(start, did(5, { task_id: "b1", task_type: "local_bash" })), [], "it was stopped");
@@ -203,8 +205,8 @@ test("claudeState trusts the desktop app's summary only while it is about the la
   const blocked = { status_category: "blocked", needs_action: "병합 승인", asks_user: true };
   assert.deepEqual(state(blocked), { state: "needs", ask: "병합 승인" });
   assert.equal(state({ ...blocked, needs_action: "어느 워크트리에서 작업할까요?" }).state, "needs");
-  const either = "작업할 브랜치가 있으면 이름을, 없으면 '새로 생성'이라고 알려 주세요.";
-  assert.deepEqual(state({ ...blocked, needs_action: either }), { state: "needs", ask: either }, "the app says that it needs an answer");
+  const optional = "쓰고 싶은 이름이 있으면 알려 주세요.";
+  assert.deepEqual(state({ ...blocked, needs_action: optional }), { state: "needs", ask: optional }, "the app says that it needs an answer");
   assert.equal(state({ ...blocked, needs_action: "끝난 워크트리를 정리할까요?" }).reason, "tidy");
   for (const needs_action of [undefined, null, " "]) assert.deepEqual(state({ ...blocked, needs_action }), { state: "needs", ask: null });
   assert.deepEqual(state({ ...blocked, asks_user: undefined }), { state: "check", reason: "blocked", ask: "병합 승인" });
