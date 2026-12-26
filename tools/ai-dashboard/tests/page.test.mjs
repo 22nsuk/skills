@@ -94,7 +94,7 @@ test("a session started by another one is shown under it unless it needs the per
   const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
   const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
   const kid = families([item("a", "done"), item("b", "done", "a")], () => false);
-  assert.deepEqual(fromPage("awayIn")(kid, (one) => one.id === "b").map((one) => one.id), ["b"], "one put away before it stood under another");
+  assert.deepEqual(fromPage("awayIn")(kid, (one) => one.id === "b").map((one) => [one.id, one.under]), [["b", "a"]], "one put away before it stood under another");
   assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
   assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
   assert.deepEqual(rows([item("b", "check", "gone", { facts: { stuck: { reason: "failed" } } })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");

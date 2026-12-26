@@ -186,8 +186,8 @@ function settle(item) {
 
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
-/** The tasks in the rows that were put away, also those that now stand under another one. */
-const awayIn = (rows, isAway) => rows.flatMap((item) => [item, ...(item.kids ?? [])]).filter(isAway);
+/** The tasks that were put away, also those that now stand under another one. */
+const awayIn = (rows, isAway) => rows.flatMap((item) => [item, ...(item.kids ?? []).map((kid) => ({ ...kid, under: item.title }))]).filter(isAway);
 
 /**
  * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
@@ -305,7 +305,7 @@ function rowsOf(id, items) {
 const list = (items) => el("ul", {}, ...items.map(row));
 
 function draw() {
-  const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
+  const all = found(), away = awayIn(all, isAway), here = all.filter((item) => !isAway(item));
   // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
   const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - (item.facts.aside.at ?? item.lastAt) > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
   const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);

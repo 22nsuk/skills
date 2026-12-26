@@ -8,7 +8,7 @@
 // seconds, so the page does it less often.
 //
 // The output is ASCII (other characters as \uXXXX), so a reader that splits it into chunks cannot
-// break a character. Needs Node 22.15 or 23.8 or newer: node:sqlite takes file: addresses and zlib reads zstd.
+// break a character. Needs Node 22.15 or 23.10 or newer: node:sqlite takes file: addresses and zlib reads zstd.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -59,20 +59,23 @@ const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || se
 
 const LINK = /\[([^\]\n]*)\]\((\w+:|[./#])[^)\n]*\)/g;
 const MARK = /^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/;
-/** The lines of a text as it is read: one that stops inside a sentence goes on in the next, as in Markdown. */
+/** The lines of a text as it is read: one that stops inside a sentence goes on in the next, however it was broken. */
 function linesOf(text) {
   const lines = [];
   let isOpen = false;
   for (const line of text.split(/\r?\n/).map((one) => one.replace(/^\s*(>\s*)+|^[^\p{L}\p{N}]*$/u, ""))) { // Not the `>` of a quotation, nor a line drawn with signs.
-    if (isOpen && line.trim() && !MARK.test(line) && !/^\s*\|/.test(line)) lines.push(`${lines.pop()} ${line.trim()}`);
+    if (isOpen && line.trim() && !MARK.test(line) && !/^\s*\|/.test(line)) lines.push(`${lines.pop().replace(/\\$/, "")} ${line.trim()}`);
     else lines.push(line);
-    // A title, a row of a table and a line with a break after it stand alone.
-    isOpen = Boolean(line.trim()) && !/^\s*(#{1,6}\s|\||\*\*[^*]+\*\*\s*$)|[.?!？…:]["'”’)*_`]*\s*$|( {2}|\\)$/.test(line);
+    // A title and a row of a table stand alone.
+    isOpen = Boolean(line.trim()) && !/^\s*(#{1,6}\s|\||\*\*[^*]+\*\*\s*$)|[.?!？…:]["'”’)*_`]*\s*$/.test(line);
   }
   return lines;
 }
 
-/** The sentence near the end of a reply that asks for an answer, or null. One that surely does goes first. A guess made from wording. */
+/**
+ * The sentence near the end of a reply that asks for an answer, or null. One that the work surely waits for goes
+ * first, then one about cleaning up, then one that may need no answer. A guess made from wording.
+ */
 export function findAsk(text) {
   const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n").replace(LINK, "$1"))
     .map((line) => line.replace(MARK, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
@@ -82,7 +85,7 @@ export function findAsk(text) {
     const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`, nor at the `?` of an address.
     return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, 160));
   });
-  return asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
+  return asks.find((ask) => !mayNeedNone(ask) && !isTidy(ask)) ?? asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
 }
 
 /** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
