@@ -62,27 +62,33 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
 const LINK = /\[([^\]\n]*)\]\((\w+:|[./#])[^)\n]*\)/g;
-// A line that stops after a comma goes on in the next, unless that begins something else.
-const WRAP = /,[ \t]*\\?\r?\n[ \t]*(>[ \t]*)*(?!\s|[>|#]|[*+-]\s|\d+[.)]\s)/g;
+const bare = (line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim();
+/** The sentences of a line. They do not stop at the point of `0.5` or `a.md`, nor at the `?` of an address. */
+const sentencesOf = (line) => line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line];
+const STARTS = /^\s*([|#]|[*+-]\s|\d+[.)]\s)|^[^\p{L}\p{N}]*$/u;
+const ENDS = /[.?!？…:|]["'”’)*_`]*\s*$|^\s*#|^\s*\*\*[^*]+\*\*\s*$|^[^\p{L}\p{N}]*$/u; // A title is whole as well.
+
+/**
+ * The lines of a text. One that stops inside a sentence goes on in the next, however it was broken: what comes first
+ * may change what is asked. A question about cleaning up is whole by itself, and what is above it is then a title.
+ */
+function linesOf(text) {
+  const lines = [];
+  for (const line of text.split("\n").map((one) => one.replace(/^\s*(>\s*)+/, ""))) {
+    const goesOn = lines.length && !ENDS.test(lines.at(-1)) && !STARTS.test(line) && !isTidy(sentencesOf(bare(line))[0]);
+    lines.push(goesOn ? `${lines.pop().replace(/\\?\s*$/, "")} ${line.trim()}` : line);
+  }
+  return lines;
+}
 
 /**
  * The sentence near the end of a reply that asks for an answer, or null. One that the work surely waits for goes
  * first, then one about cleaning up, then one that may need no answer. A guess made from wording.
  */
 export function findAsk(text) {
-  const lines = String(text ?? "")
-    .replace(/```[\s\S]*?```/g, "\n")
-    .replace(NOTES, "\n")
-    .replace(LINK, "$1")
-    .replace(WRAP, ", ")
-    .split("\n")
-    .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
-    .filter(Boolean)
-    .slice(-3);
-  const asks = lines.reverse().flatMap((line) => {
-    const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`, nor at the `?` of an address.
-    return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, Infinity));
-  });
+  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n").replace(LINK, "$1")).map(bare).filter(Boolean).slice(-3);
+  const asks = lines.reverse().flatMap((line) =>
+    sentencesOf(line).reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, Infinity)));
   return asks.find((ask) => !mayNeedNone(ask) && !isTidy(ask)) ?? asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
 }
 
@@ -975,11 +981,19 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     pulls.length ? readPulls(pulls, askGitHub) : undefined,
     readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
   ]) : [];
+  const listedAs = new Map(open?.pulls.map((pull) => [pull.url.toLowerCase(), pull]));
+  /** One that GitHub did not answer for by itself may be in its list of the open ones. */
+  const orListed = (pull) => {
+    const listed = pull.unread && listedAs.get(pull.url.toLowerCase());
+    if (!listed) return pull;
+    const { unread, endedAt, checks, conflict, ...own } = pull, { updatedAt, ...state } = listed;
+    return { ...own, ...state };
+  };
   for (const item of items) {
     // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
     if (item.prs) item.prs = item.prs.map((pull) => [opened(pull), pull]).filter(([how]) => how !== "no")
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
-      .map(({ made, createdAt, createdAs, ...pull }) => pull);
+      .map(({ made, createdAt, createdAs, ...pull }) => orListed(pull));
   }
   return { version: 2, generatedAt: now, days, sources, items, ...(open ? { openPulls: open.pulls } : {}), ...(open?.lost ? { openPullsLost: open.lost } : {}),
     ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };

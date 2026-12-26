@@ -272,7 +272,7 @@ const placeOf = ({ repos, folder }) => !repos?.length ? folder : repos.length ==
 /** The sessions under a task, each on one line. */
 function kidBox(item) {
   if (!item.kids) return null;
-  const line = (kid) => el("li", {}, link(kid.title, kid.url, kid.app), ...pullsOf(kid).filter(isOpen).flatMap((pull) => [" ", link(pullName(pull), pull.url)]), el("p", { className: "meta", textContent: [kid.state === "check" ? kid.ask || WHY[kid.reason] || STATES.check : "끝남", age(kid.lastAt)].join(" · ") }));
+  const line = (kid) => el("li", {}, link(kid.title, kid.url, kid.app), ...pullsOf(kid).filter((pull) => !["merged", "closed"].includes(pull.state)).flatMap((pull) => [" ", link(pullName(pull), pull.url)]), el("p", { className: "meta", textContent: [kid.state === "check" ? kid.ask || WHY[kid.reason] || STATES.check : "끝남", age(kid.lastAt)].join(" · ") }));
   return fold(`kids ${item.id}`, `하위 세션 ${item.kids.length}개`, "kids", el("ul", {}, ...item.kids.map(line)));
 }
 

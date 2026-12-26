@@ -53,7 +53,9 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
   assert.equal(findAsk("끝났습니다.\n`★ Insight ─────────`\n왜 그럴까요?\n`─────────`"), null, "a box of side notes");
   const both = "브랜치가 없으면 없다고, 있으면 이름을 알려 주세요.";
   for (const wrapped of [both.replace(", ", ",\n"), both.replace(", ", ",  \n"), both.replace(", ", ",\\\n"), `> ${both.replace(", ", ",\n> ")}`, `- ${both.replace(", ", ",\n  ")}`]) assert.equal(findAsk(wrapped), both, "a sentence over two lines");
-  for (const above of ["**결과**", "## 결과", "| a | b |", "- 결과", "결과:", "결과  ", "결과"]) assert.equal(findAsk(`${above}\n${above === "- 결과" ? "- " : ""}세션을 보관할까요?`), "세션을 보관할까요?", above);
+  const other = "브랜치가 없으면 없다고 하고 있으면 알려 주세요.";
+  for (const end of ["\n", "  \n", "\\\n", "\r\n"]) assert.equal(findAsk(other.replace("하고 ", `하고${end}`)), other, "stopped anywhere");
+  for (const above of ["**결과**", "## 결과", "| a | b |", "- 결과", "결과:", "결과  ", "결과", "결과\n---"]) assert.equal(findAsk(`${above}\n${above === "- 결과" ? "- " : ""}세션을 보관할까요?`), "세션을 보관할까요?", above);
   for (const text of ["[결과](https://a.test/b?c=1)를 남겼습니다.", "결과는 https://a.test/b?c=1 에 있습니다.", "결과: https://a.test/?q"]) assert.equal(findAsk(text), null, "an address");
   assert.equal(findAsk("[PR 3](https://a.test/b?c=1)을 병합할까요?"), "PR 3을 병합할까요?");
   assert.equal(findAsk("https://a.test/b?c=1 을 열까요?"), "https://a.test/b?c=1 을 열까요?");
@@ -696,6 +698,15 @@ test("with prs each task has its pull requests, also when GitHub cannot be asked
   assert.deepEqual(prs(result, "claude:s"), [[6, "open"], [4, "merged"]]);
   assert.deepEqual(prs(result, "codex:run"), [[2, null], [1, null]]);
   assert.deepEqual(prs(result, "codex:parent"), []);
+  // GitHub answers for the list of the open ones alone: 2, whose state the app does not know, is in it.
+  const listed = await take({ ...options, prs: true, askGitHub: async (input) => {
+    if (!input.includes("viewer")) throw new Error("Something went wrong");
+    return { data: { viewer: { pullRequests: { nodes: [{ url: url(2), number: 2, title: "b", isDraft: false, mergeable: "MERGEABLE", updatedAt: new Date(NOW).toISOString(),
+      repository: { name: "shop", owner: { login: "me" } }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }] } } } };
+  } });
+  assert.deepEqual(prs(listed, "codex:run"), [[2, "open"], [1, null]]);
+  const [two, one] = listed.items.find((item) => item.id === "codex:run").prs;
+  assert.deepEqual([two.checks, two.unread, one.unread], ["fail", undefined, true]);
   const without = await take({ ...options, askGitHub: async () => assert.fail("GitHub is asked only with prs") });
   assert.equal(prs(without, "codex:run"), undefined);
 });
