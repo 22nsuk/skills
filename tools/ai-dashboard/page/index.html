@@ -44,7 +44,7 @@ li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);fo
 .prs a:hover{border-color:var(--ink)}.prs span{color:var(--soft)}.prs .bad{border-color:var(--hot)}.prs .bad span{color:var(--hotink);font-weight:500}
 .prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
 details{margin-top:12px}section>details{margin:0}section>details>summary h2{margin:0}h2 b{font-weight:400;color:var(--soft);font-variant-numeric:tabular-nums}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
-.kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}
+.kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}.kids .prs{width:auto;display:flex;flex-wrap:wrap;margin:4px 0}
 .loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
 form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
@@ -272,7 +272,7 @@ const placeOf = ({ repos, folder }) => !repos?.length ? folder : repos.length ==
 /** The sessions under a task, each on one line. */
 function kidBox(item) {
   if (!item.kids) return null;
-  const line = (kid) => el("li", {}, link(kid.title, kid.url, kid.app), ...pullsOf(kid).filter((pull) => !["merged", "closed"].includes(pull.state)).flatMap((pull) => [" ", link(pullName(pull), pull.url)]), el("p", { className: "meta", textContent: [kid.state === "check" ? kid.ask || WHY[kid.reason] || STATES.check : "끝남", age(kid.lastAt)].join(" · ") }));
+  const line = (kid) => el("li", {}, link(kid.title, kid.url, kid.app), pullBox(kid), el("p", { className: "meta", textContent: [kid.state === "check" ? kid.ask || WHY[kid.reason] || STATES.check : "끝남", age(kid.lastAt)].join(" · ") }));
   return fold(`kids ${item.id}`, `하위 세션 ${item.kids.length}개`, "kids", el("ul", {}, ...item.kids.map(line)));
 }
 
@@ -406,7 +406,8 @@ function mergePulls(next, before) {
     merged[item.id] = (item.prs ?? []).map((pull) => {
       const old = known.get(pull.url.toLowerCase());
       if (pull.unsure && !old) return pull; // Whether the task opened it is not known.
-      if (!pull.unread) return { ...fillIn(pull, old), unsure: undefined };
+      // That it is open does not say whose it is: one that was likely stays so.
+      if (!pull.unread) return { ...fillIn(pull, old), ...(pull.unsure && { likely: old.likely }), unsure: undefined };
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
       return old?.state && !ended ? { ...pull, ...old, unread: true, unsure: undefined, unlisted: undefined } : pull;

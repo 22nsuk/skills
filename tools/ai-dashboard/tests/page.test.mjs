@@ -20,6 +20,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   const doubt = [unread(13, null, { unsure: true })];
   assert.deepEqual(merge(doubt, merge(doubt, [])), doubt, "it is kept, but as one that is not known, however often it is read");
   assert.deepEqual(states([pull(10, "merged", { unsure: true }), pull(13, "open", { unsure: true })], [pull(10, "open")]), [[10, "merged", false]], "another one was not answered for");
+  assert.deepEqual(merge([pull(14, "open", { unsure: true })], [pull(14, "open", { likely: true })]), [pull(14, "open", { likely: true })], "that it is open does not say whose it is");
   assert.deepEqual(states([unread(11, "merged")], [known]), [[11, "merged", true]], "the app knows that it has ended");
   assert.deepEqual(states([unread(11, "open")], [pull(11, "draft")]), [[11, "draft", true]]);
   assert.deepEqual(states([unread(11, "open")], [pull(11, "merged")]), [[11, "merged", true]], "the app's record is older");

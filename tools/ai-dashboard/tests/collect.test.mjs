@@ -699,14 +699,22 @@ test("with prs each task has its pull requests, also when GitHub cannot be asked
   assert.deepEqual(prs(result, "codex:run"), [[2, null], [1, null]]);
   assert.deepEqual(prs(result, "codex:parent"), []);
   // GitHub answers for the list of the open ones alone: 2, whose state the app does not know, is in it.
-  const listed = await take({ ...options, prs: true, askGitHub: async (input) => {
-    if (!input.includes("viewer")) throw new Error("Something went wrong");
+  const listing = (alone) => async (input) => {
+    if (!input.includes("viewer")) return alone(input);
     return { data: { viewer: { pullRequests: { nodes: [{ url: url(2), number: 2, title: "b", isDraft: false, mergeable: "MERGEABLE", updatedAt: new Date(NOW).toISOString(),
       repository: { name: "shop", owner: { login: "me" } }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } }] } } } };
-  } });
+  };
+  const listed = await take({ ...options, prs: true, askGitHub: listing(async () => { throw new Error("Something went wrong"); }) });
   assert.deepEqual(prs(listed, "codex:run"), [[2, "open"], [1, null]]);
   const [two, one] = listed.items.find((item) => item.id === "codex:run").prs;
   assert.deepEqual([two.checks, two.unread, one.unread], ["fail", undefined, true]);
+  // It answers for 2 by itself but for its checks, which the list has.
+  const partly = await take({ ...options, prs: true, askGitHub: listing(async (input) => {
+    const [, key] = /(p\d+): [^{]*{\s*pullRequest\(number: 2\)/.exec(JSON.parse(input).query);
+    return { data: { [key]: { pullRequest: { state: "OPEN", title: "b", mergeable: "CONFLICTING", commits: null } } }, errors: [{ path: [key, "pullRequest", "commits"], message: "timeout" }] };
+  }) });
+  const pull = partly.items.find((item) => item.id === "codex:run").prs.find((one) => one.number === 2);
+  assert.deepEqual([pull.checks, pull.conflict, pull.missing], ["fail", true, undefined]);
   const without = await take({ ...options, askGitHub: async () => assert.fail("GitHub is asked only with prs") });
   assert.equal(prs(without, "codex:run"), undefined);
 });

@@ -982,12 +982,14 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
     readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
   ]) : [];
   const listedAs = new Map(open?.pulls.map((pull) => [pull.url.toLowerCase(), pull]));
-  /** One that GitHub did not answer for by itself may be in its list of the open ones. */
+  /** What GitHub did not say of one by itself may be in its list of the open ones. */
   const orListed = (pull) => {
-    const listed = pull.unread && listedAs.get(pull.url.toLowerCase());
-    if (!listed) return pull;
-    const { unread, endedAt, checks, conflict, ...own } = pull, { updatedAt, ...state } = listed;
-    return { ...own, ...state };
+    const listed = listedAs.get(pull.url.toLowerCase());
+    if (!listed || !(pull.unread || pull.missing)) return pull;
+    const { updatedAt, ...state } = listed, { unread, missing = [], ...own } = pull;
+    if (unread) return { ...own, endedAt: undefined, checks: undefined, conflict: undefined, ...state };
+    const still = missing.filter((part) => listed.missing?.includes(part)), said = missing.filter((part) => !still.includes(part) && listed[part]);
+    return { ...own, ...Object.fromEntries(said.map((part) => [part, listed[part]])), ...(still.length ? { missing: still } : {}) };
   };
   for (const item of items) {
     // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
