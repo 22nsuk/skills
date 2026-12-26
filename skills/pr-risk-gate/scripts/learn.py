@@ -46,10 +46,10 @@ def mentioned_numbers(text):
 def named_numbers(title, body):
     """고치는 PR이 '이 PR의 후속'이라고 가리킨 번호. 제목의 번호와, 본문에서 후속·리뷰를 말한 문장의 번호만 읽는다.
 
-    본문의 아무 번호나 읽으면 "#34가 병합된 master 기준"처럼 배경으로 든 PR이 걸린다.
+    본문의 아무 번호나 읽으면 "#34가 병합된 master 기준"처럼 배경으로 든 PR이 걸린다. PR 템플릿의 안내 주석에 든 예시 번호도 읽지 않는다.
     """
     found = mentioned_numbers(title)
-    for sentence in re.split(r"(?<=[.!?。])\s+|\n", body):
+    for sentence in re.split(r"(?<=[.!?。])\s+|\n", re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)):
         if NAMING_CUE.search(sentence):
             found |= mentioned_numbers(sentence)
     return found
