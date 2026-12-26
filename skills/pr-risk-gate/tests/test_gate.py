@@ -1118,6 +1118,33 @@ class GitHubSide(unittest.TestCase):
                 self.assertEqual(reads, [[], [late]])
                 self.assertFalse(fake.did("PUT"))
 
+    def test_a_review_posted_while_commits_are_compared_stops_the_merge(self):
+        # 앞선 막음이 풀렸는지 비교하는 사이 새 지적이 올라온다. 비교는 처음 볼 때도, 머지 직전에 볼 때도 있을 수 있다.
+        old, late = review("[P2] 앞선 문제", "a"), review("[P1] 새 문제", sha(1))
+        for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", ENFORCE, merge=True)):
+            for first in ([old], []):  # []면 앞선 막음도 첫 조회 뒤에 올라와서, 머지 직전에야 비교한다
+                for arrives, merged in ((late, 0), (review("문제 없음", sha(1)), 1)):
+                    fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+                    fake.compared = {("a", sha(1)): ["c2"], ("main", sha(1)): ["c1", "c2"]}
+                    fake.reviews[1] = first
+                    real = fake.gh
+
+                    def gh(endpoint, **options):
+                        answer = real(endpoint, **options)
+                        if "/reviews" in endpoint and not first and old not in fake.reviews[1]:
+                            answer, fake.reviews[1] = list(answer), [old]
+                        if "/compare/" in endpoint:
+                            fake.reviews[1] = [old, arrives]
+                        return answer
+                    with mock.patch.object(gate, "gh", gh):
+                        out(merge)
+                    self.assertEqual(len(fake.merged), merged)
+                    compares = [call for call in fake.calls if "/compare/" in str(call)]
+                    self.assertEqual(len(compares), 2)  # 같은 커밋을 다시 비교하지 않는다
+                    if merged:  # 마지막에 읽은 리뷰 목록과 머지 요청 사이에 다른 요청이 없다
+                        put = next(n for n, call in enumerate(fake.calls) if "PUT" in call)
+                        self.assertIn("/reviews", str(fake.calls[put - 1]))
+
     def test_a_new_commit_clears_a_block_but_merging_the_base_does_not(self):
         fake = self.use(FakeGitHub([]))
         # b는 리뷰가 본 커밋이고, PR은 그때까지 c1·c2를 더했다. m1·m2는 기본 브랜치의 커밋이다. head마다 (b 뒤의 커밋, main에 없는 커밋)
@@ -1133,7 +1160,7 @@ class GitHubSide(unittest.TestCase):
         fake.compared["gone", "fix"] = gate.GateError("gh 실패 (exit 1): gh: Not Found (HTTP 404)")
 
         def held(head, *reviews):
-            return bool(gate.review_block("o/r", {"base_ref": "main", "head": head}, reviews, CFG.trusted))
+            return bool(gate.review_block("o/r", {"base_ref": "main", "head": head}, reviews, CFG.trusted, {}))
         block = review("[P2] x", "b")
         self.assertFalse(held("b"))  # 리뷰가 없으면 막지 않는다
         self.assertTrue(held("b", block))
@@ -1160,6 +1187,11 @@ class GitHubSide(unittest.TestCase):
                      f"글\n{mark}\n\n{auto}", "<!-- gate:review block: 데이터 손실 -->\n글", f"{mark}\n\n예: `{mark}`\n```\n{mark}\n```", f"```\n닫지 않은 코드\n\n{mark}"):
             self.assertEqual(finding(text, auto=False), "", text)
         self.assertEqual(finding(f"{auto}\n## 리뷰\n[P1] 문제", auto=False), "P1")
+        # 같은 봇이 같은 커밋에 뒤이어 올리는 보충 리뷰도 같은 규칙으로 읽는다. 실제 표식의 모양이다.
+        extra = "<!-- dot-automatic-review-supplement: repo=o/r pr=1 head=a finding=opened-content-digest -->"
+        self.assertEqual(finding(f"{extra}\n### 추가 1건\n\n**[P2] 문제**", auto=False), "P2")
+        for text in (f"{extra}\n추가 비차단 P3", f"{extra}\n[P3] 문구", f"글\n{extra}\n[P2] 인용", "<!-- dot-automatic-reviewer: x -->\n[P2] 문제"):
+            self.assertIsNone(finding(text, auto=False), text)
         # 글 가운데, 코드 블록, 인용 안의 표식은 예문이다. 섞여 있어도 같다.
         inline, quoted = f"글 {mark} 글", f"> {mark}"
         fenced = [f"{space}{fence}\n{mark}\n{space}{fence}" for space in ("", " ", "   ") for fence in ("```", "~~~~")]
