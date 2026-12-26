@@ -63,7 +63,7 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
   <div class="bar" id="tools" role="group" aria-label="도구 고르기"><input id="find" type="search" placeholder="제목이나 저장소 찾기" aria-label="제목이나 저장소 찾기"></div>
   <div class="cols">
     <div>
-      <section id="needs"><details><summary><h2>내 답 대기 <b></b> <small>답하지 않으면 멈춰 있는 작업</small></h2></summary><div></div></details></section>
+      <section id="needs"><details><summary><h2>내 답 대기 <b></b> <small>내 답이 필요한 질문이 있는 작업</small></h2></summary><div></div></details></section>
       <section id="check"><details><summary><h2>확인 필요 <b></b> <small>멈춘 것은 아니지만 한번 볼 작업</small></h2></summary><div></div></details></section>
       <section id="loose" class="loose" hidden><details><summary><h2>다른 열린 PR <b></b> <small>위 작업과 연결되지 않은 내 PR</small></h2></summary><div></div></details></section>
     </div>
@@ -279,8 +279,8 @@ function kidBox(item) {
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
-  const goesOn = item.state === "needs" && item.facts.background && !item.children;
-  const meta = [`${TOOLS[item.tool] ?? item.tool}${item.wsl ? " (WSL)" : ""}`, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", goesOn ? "시작한 일은 계속 도는 중" : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
+  const goesOn = item.state === "needs" && (item.facts.busy || item.facts.background) && !item.children;
+  const meta = [`${TOOLS[item.tool] ?? item.tool}${item.wsl ? " (WSL)" : ""}`, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", goesOn ? "계속 도는 중" : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
   const away = isAway(item), act = away ? "되돌리기" : "치우기";
   const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: act, title: away ? "" : "아래 치운 작업으로 옮깁니다",
     onclick: () => { if (away) delete kept.hidden[item.id]; else kept.hidden[item.id] = item.lastAt; save(); draw(); } });
