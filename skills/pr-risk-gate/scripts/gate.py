@@ -774,7 +774,7 @@ def review_block(repo, pr, reviews, trusted, moved):
 
     막힌 뒤 PR에 새 커밋이 올라오면 지적을 고친 것으로 보고 다시 CI만 본다. 푸는 데 새 리뷰가 필요하지 않다.
     리뷰가 늘 달리는 것은 아니어서, 필요하게 하면 고친 PR이 멈춘다. 기본 브랜치를 합친 커밋은 고친 것이 아니어서 막음이 남는다.
-    moved에는 리뷰가 본 커밋마다 moved_on의 답을 적어, 같은 head를 다시 볼 때 비교를 되풀이하지 않는다.
+    moved에는 리뷰가 본 커밋마다 moved_on의 답을 적는다. merge_now가 목록을 다시 읽을 때 비교를 되풀이하지 않게 하는 데만 쓴다.
     """
     for review in reversed(reviews):
         why = review_finding(review, trusted)
@@ -802,9 +802,9 @@ def review_stop(repo, pr, cfg, moved):
                        "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요(기본 브랜치를 합친 커밋은 세지 않아요). 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
 
 
-def merge_ready(repo, pr, cfg, moved, ci=None):
+def merge_ready(repo, pr, cfg, ci=None):
     """auto인 PR을 지금 머지해도 되는가. (준비됨, sweep 표에 적을 짧은 말, 코멘트에 적을 메모)"""
-    stop = review_stop(repo, pr, cfg, moved)  # CI를 기다리는 동안에도 막혔다고 알리려고 먼저 본다. 머지 직전에 merge_now가 다시 본다
+    stop = review_stop(repo, pr, cfg, {})  # CI를 기다리는 동안에도 막혔다고 알리려고 먼저 본다. 머지 직전에 merge_now가 다시 본다
     if stop:
         return False, *stop
     ci = ci or ci_status(repo, pr["head"])
@@ -849,13 +849,14 @@ def refusal(repo, pr, answer):
     return short, f"머지하지 못했어요. {todo} (GitHub의 답: {answer})"
 
 
-def merge_now(repo, pr, cfg, moved):
+def merge_now(repo, pr, cfg):
     """분류한 그 커밋을 머지한다. head SHA를 실어 보내서, 그 사이 새 커밋이 오면 GitHub이 거절한다. (머지함, 짧은 말, 메모)
 
     CI를 보는 사이 막는 리뷰가 올라왔을 수 있어, 요청 바로 앞에서 리뷰를 한 번 더 본다.
     커밋을 비교하는 사이에도 올라올 수 있어, 비교를 했으면 목록을 다시 읽는다. 마지막에 읽은 목록과 머지 요청 사이에는 다른 요청이 없다.
+    merge_ready가 비교한 답은 쓰지 않는다. 그 사이 기본 브랜치가 움직였으면 답이 달라진다.
     """
-    compared = None
+    moved, compared = {}, None
     while compared != len(moved):
         compared = len(moved)
         stop = review_stop(repo, pr, cfg, moved)
@@ -1110,8 +1111,7 @@ def merge_pr(repo, number, head, cfg, *, post):
         except GateError as error:
             notes.append(f"예전 판이 켠 GitHub 자동 머지를 끄지 못했어요. 직접 꺼 주세요. ({error})")
     if cfg.mode == "enforce" and result["tier"] == "auto":
-        moved = {}
-        ready, _, note = merge_ready(repo, pr, cfg, moved)
+        ready, _, note = merge_ready(repo, pr, cfg)
         if ready:
             # 머지 직전에 라벨과 본문을 다시 보고 다시 분류한다. 그 사이 붙은 보류 라벨이나 민감 표시를 놓치지 않게.
             fresh = refreshed(repo, pr)
@@ -1122,7 +1122,7 @@ def merge_pr(repo, number, head, cfg, *, post):
             if result["tier"] != "auto":
                 note = None  # 등급이 올라갔다. 아래 코멘트가 새 등급과 그 이유를 적는다
             elif post:
-                merged, _, note = merge_now(repo, pr, cfg, moved)
+                merged, _, note = merge_now(repo, pr, cfg)
             else:
                 note = "CI가 모두 통과했어요. --post로 돌면 이 커밋을 머지해요."
         if note:
@@ -1427,15 +1427,14 @@ def sweep(repo, cfg, *, merge):
         if result["tier"] == "auto" and pr["base_ref"] != pr.get("default_branch"):
             action = "기본 브랜치로 가는 PR이 아님"  # 설정은 기본 브랜치의 규칙이다
         elif result["tier"] == "auto":
-            moved = {}
-            ready, action, _ = merge_ready(repo, pr, cfg, moved, ci)
+            ready, action, _ = merge_ready(repo, pr, cfg, ci)
             fresh = refreshed(repo, pr) if merge and ready else None
             if not ready or not merge:
                 pass  # action에 이미 "머지 가능"이나 머지하지 않는 이유가 있다
             elif not fresh or fresh["state"] != "open" or fresh["draft"] or classify(fresh, cfg)["tier"] != "auto":
                 action = "머지 직전에 바뀌어 건너뜀"
             else:
-                action = merge_now(repo, fresh, cfg, moved)[1]
+                action = merge_now(repo, fresh, cfg)[1]
         why = (result["reasons"] + result["blockers"])[0]
         rows.append((result["tier"], pr["number"], pr["title"], ci, why, action))
     order = {"critical": 0, "review": 1, "auto": 2}

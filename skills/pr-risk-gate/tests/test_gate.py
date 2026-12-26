@@ -1118,32 +1118,46 @@ class GitHubSide(unittest.TestCase):
                 self.assertEqual(reads, [[], [late]])
                 self.assertFalse(fake.did("PUT"))
 
-    def test_a_review_posted_while_commits_are_compared_stops_the_merge(self):
-        # 앞선 막음이 풀렸는지 비교하는 사이 새 지적이 올라온다. 비교는 처음 볼 때도, 머지 직전에 볼 때도 있을 수 있다.
-        old, late = review("[P2] 앞선 문제", "a"), review("[P1] 새 문제", sha(1))
+    def merges_while(self, reviews, step, change):
+        """경로에 step이 든 읽기의 답을 받은 직후 change(fake, 몇 번째인지)가 일어날 때, 두 병합 경로가 머지한 수와 기록된 호출."""
         for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", ENFORCE, merge=True)):
-            for first in ([old], []):  # []면 앞선 막음도 첫 조회 뒤에 올라와서, 머지 직전에야 비교한다
-                for arrives, merged in ((late, 0), (review("문제 없음", sha(1)), 1)):
-                    fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
-                    fake.compared = {("a", sha(1)): ["c2"], ("main", sha(1)): ["c1", "c2"]}
-                    fake.reviews[1] = first
-                    real = fake.gh
+            fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+            fake.reviews[1] = reviews
+            fake.compared = {("a", sha(1)): ["c2"], ("main", sha(1)): ["c1", "c2"]}
+            real, seen = fake.gh, []
 
-                    def gh(endpoint, **options):
-                        answer = real(endpoint, **options)
-                        if "/reviews" in endpoint and not first and old not in fake.reviews[1]:
-                            answer, fake.reviews[1] = list(answer), [old]
-                        if "/compare/" in endpoint:
-                            fake.reviews[1] = [old, arrives]
-                        return answer
-                    with mock.patch.object(gate, "gh", gh):
-                        out(merge)
-                    self.assertEqual(len(fake.merged), merged)
-                    compares = [call for call in fake.calls if "/compare/" in str(call)]
-                    self.assertEqual(len(compares), 2)  # 같은 커밋을 다시 비교하지 않는다
+            def gh(endpoint, **options):
+                answer = real(endpoint, **options)
+                if step in endpoint:
+                    seen.append(endpoint)
+                    change(fake, len(seen))
+                return answer
+            with mock.patch.object(gate, "gh", gh):
+                out(merge)
+            yield len(fake.merged), fake.calls
+
+    def test_a_review_posted_while_commits_are_compared_stops_the_merge(self):
+        # 앞선 막음이 풀렸는지 비교하는 사이 새 리뷰가 올라온다. 비교는 두 번(리뷰 뒤, 기본 브랜치와)씩, 처음 볼 때와 머지 직전에 한다.
+        old = review("[P2] 앞선 문제", "a")
+        for number in (1, 2, 3, 4):
+            for late, merged in ((review("[P1] 새 문제", sha(1)), 0), (review("문제 없음", sha(1)), 1)):
+                def post(fake, count, number=number, late=late):
+                    if count == number:
+                        fake.reviews[1] = [old, late]
+                for result, calls in self.merges_while([old], "/compare/", post):
+                    self.assertEqual(result, merged, number)
                     if merged:  # 마지막에 읽은 리뷰 목록과 머지 요청 사이에 다른 요청이 없다
-                        put = next(n for n, call in enumerate(fake.calls) if "PUT" in call)
-                        self.assertIn("/reviews", str(fake.calls[put - 1]))
+                        put = next(n for n, (method, _) in enumerate(calls) if method == "PUT")
+                        self.assertIn("/reviews", calls[put - 1][1])
+
+    def test_a_block_is_judged_again_with_the_base_right_before_the_merge(self):
+        # 막음을 푼 커밋이 처음 확인한 뒤 기본 브랜치에 들어갔다. PR이 더한 커밋이 없어졌으니 막음이 남는다.
+        for step, number in (("/status", 1), ("/reviews", 2)):  # CI를 읽은 뒤, PR과 라벨을 마지막으로 읽은 뒤
+            def land(fake, count, number=number):
+                if count == number:
+                    fake.compared["main", sha(1)] = ["c1"]
+            for result, _ in self.merges_while([review("[P2] x", "a")], step, land):
+                self.assertEqual(result, 0, step)
 
     def test_a_new_commit_clears_a_block_but_merging_the_base_does_not(self):
         fake = self.use(FakeGitHub([]))
