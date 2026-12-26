@@ -649,9 +649,12 @@ export function codexFacts(records, now) {
     lastAt = time(timestamp) ?? lastAt;
     if (type === "event_msg" && ["task_started", "task_complete", "turn_aborted"].includes(payload.type)) mark = payload.type;
     if (type !== "response_item") continue;
-    if (payload.type === "function_call" && payload.name === "request_user_input_async") open.set(payload.call_id, parsed(payload.arguments)?.questions?.[0]?.title ?? null);
-    // This says only whether the app took the question.
-    if (payload.type === "function_call_output" && open.has(payload.call_id) && parsed(payload.output)?.accepted === false) open.delete(payload.call_id);
+    if (payload.type === "function_call" && /^request_user_input(_async)?$/.test(payload.name)) {
+      const question = parsed(payload.arguments)?.questions?.[0];
+      open.set(payload.call_id, question?.title ?? question?.question ?? null);
+    }
+    // This says that the app took the question. Any other output is the answer, or says that nobody was asked.
+    if (payload.type === "function_call_output" && parsed(payload.output)?.accepted !== true) open.delete(payload.call_id);
     if (payload.type !== "message") continue;
     const text = textOf(payload.content);
     if (payload.role === "assistant" && text.trim()) {
@@ -1037,17 +1040,21 @@ function outputAt(record) {
   return isOutput ? time(record.timestamp) : null;
 }
 
-/** When the output of a tool first named each of some pull requests, by address, of those it did soon after they were opened. */
+/**
+ * When the output of a tool first named each of some pull requests, by address, of those it did soon after they were
+ * opened, and the session that a Claude record says it is of.
+ */
 export function namedIn(bytes, pulls) {
   const found = new Map();
   for (const { url, createdAt } of pulls) {
     for (let at = bytes.indexOf(url); at >= 0;) {
       const from = bytes.lastIndexOf(10, at) + 1, end = bytes.indexOf(10, at), to = end < 0 ? bytes.length : end;
       const line = bytes.toString("utf8", from, to);
-      const when = new RegExp(`${url.replaceAll(".", "\\.")}(?!\\d)`).test(line) ? outputAt(parsed(line.slice(line.indexOf("{"))) ?? {}) : null;
+      const record = new RegExp(`${url.replaceAll(".", "\\.")}(?!\\d)`).test(line) && parsed(line.slice(line.indexOf("{")));
+      const when = record ? outputAt(record) : null;
       if (when > createdAt + PRINTED_WITHIN) break;
       if (when >= createdAt - MINUTE) {
-        found.set(url, { at: when, count: pullsIn(line).length });
+        found.set(url, { at: when, by: record.sessionId });
         break;
       }
       at = bytes.indexOf(url, to);
@@ -1113,8 +1120,10 @@ export async function findMakers({ pulls, limit = 8000, env = process.env, homed
       if (!asked.length) continue;
       try {
         const bytes = fs.readFileSync(log.file);
-        for (const [url, one] of namedIn(bytes.subarray(0, 4).equals(ZSTD) ? zstdDecompressSync(bytes) : bytes, asked)) {
-          if (!makers[url] || one.at < makers[url].at) makers[url] = { ...one, ids: log.ids };
+        for (const [url, { at, by }] of namedIn(bytes.subarray(0, 4).equals(ZSTD) ? zstdDecompressSync(bytes) : bytes, asked)) {
+          // A session that was split off from another one has the records of that one too, with their times.
+          const isCopy = Boolean(by) && log.ids[0] !== `claude:${by}`, best = makers[url];
+          if (!best || at < best.at || (at === best.at && best.isCopy && !isCopy)) makers[url] = { at, isCopy, ids: log.ids };
         }
       } catch {
         // Gone, or too long to read at once.

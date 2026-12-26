@@ -298,6 +298,11 @@ test("codexState", () => {
   assert.deepEqual(verdictOf(...asked, ask("q2", "이름은?"), answer("q2")), waits, "the other one was answered");
   for (const said of [answer("q1"), message("user", "A로 해 줘", 3)]) assert.deepEqual(verdictOf(...asked, said), { state: "running" });
   assert.deepEqual(verdictOf(event("task_started", 6), ask("q1", "?"), output("q1", false)), { state: "running" }, "the app did not take it");
+  assert.deepEqual(verdictOf(event("task_started", 6), ask("q1", "?"), { type: "response_item", timestamp: ago(5), payload: { type: "function_call_output", call_id: "q1", output: "aborted before it ran" } }), { state: "running" });
+  const older = ask("q3", "이름은?");
+  older.payload.name = "request_user_input"; // The turn stands still until it is answered.
+  assert.equal(verdictOf(event("task_started", 40), older).state, "needs");
+  assert.equal(verdictOf(event("task_started", 6), older, { type: "response_item", timestamp: ago(3), payload: { type: "function_call_output", call_id: "q3", output: '{"answers":{}}' } }).state, "running");
 });
 
 test("codexState takes only what the person wrote for an answer", () => {
@@ -817,8 +822,9 @@ test("a pull request goes to the task in whose tools it was first named", async 
   const result = (text, minutes) => ({ type: "user", timestamp: ago(minutes), message: { content: [{ type: "tool_result", content: text }] } });
   const output = (text, minutes) => ({ type: "response_item", timestamp: ago(minutes), payload: { type: "custom_tool_call_output", output: text } });
   const created = 30; // Minutes ago.
-  jsonl(path.join(projects, "maker.jsonl"), [say("user", "PR을 열어 줘", 40), say("assistant", `곧 ${url(21)}이 생깁니다.`, 31), result(`done ${url(21)}\n`, created - 0.5), result(url(210), created - 0.4)]);
+  jsonl(path.join(projects, "maker.jsonl"), [say("user", "PR을 열어 줘", 40), say("assistant", `곧 ${url(21)}이 생깁니다.`, 31), { ...result(`done ${url(21)}\n`, created - 0.5), sessionId: "maker" }, { ...result(url(210), created - 0.4), sessionId: "maker" }]);
   jsonl(path.join(projects, "watcher.jsonl"), [say("user", "봐 줘", 40), result(`${url(21)}\n${url(22)}`, created - 1.5), result(url(23), created - 20)]);
+  for (const name of ["afork", "zfork"]) fs.writeFileSync(path.join(projects, `${name}.jsonl`), fs.readFileSync(path.join(projects, "maker.jsonl"))); // Read before it and after it.
   jsonl(path.join(projects, "maker", "subagents", "agent-a.jsonl"), [say("user", "해 줘", 40), result(url(24), created - 0.1)]);
   jsonl(path.join(projects, "later.jsonl"), [say("user", "해 줘", 5), result(url(21), 4)]);
   jsonl(path.join(dir, ".codex", "rollout-deep.jsonl"), [event("task_started", 40), output(url(22), created - 0.2)]);
@@ -832,7 +838,7 @@ test("a pull request goes to the task in whose tools it was first named", async 
     looks++;
     return { data: { viewer: { pullRequests: { nodes: [21, 22, 23, 24, 210].map((number) => node(number)) }, ended: { nodes: [{ ...node(25), state: "MERGED", mergedAt: ago(9) }] } } } };
   };
-  const listAgents = async () => ["maker", "watcher", "later"].map((sessionId) => ({ sessionId, status: "idle", startedAt: NOW }));
+  const listAgents = async () => ["afork", "maker", "watcher", "later", "zfork"].map((sessionId) => ({ sessionId, status: "idle", startedAt: NOW }));
   const run = async (more) => {
     const read = await take({ homedir: dir, prs: true, listAgents, askGitHub, ...more });
     const found = read.items.flatMap((item) => item.prs.filter((pull) => pull.likely).map((pull) => [pull.number, item.id, pull.state, pull.unread]));
