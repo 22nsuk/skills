@@ -3,7 +3,7 @@ name: pr-risk-gate
 description: PR을 위험도로 나눠 사람이 볼 것을 줄이는 게이트를 저장소에 들이고 운영한다. 허용 목록에 든 변경만 자동 머지 대상(auto)이고 민감 경로는 언제나 사람(critical), 나머지는 훑어보기(review)다. 과거 PR로 백테스트, GitHub Actions 설치, REVIEW.md 규칙 학습, PR 올리기 전 5단계 로컬 리뷰와 훅, 열린 PR 분류·일괄 머지를 다룬다. "PR 리뷰가 밀린다", "에이전트가 만든 PR을 다 못 본다", "자동 머지 걸어도 될까", "위험한 PR만 보고 싶다", "REVIEW.md 만들어 줘", "PR 올리기 전에 리뷰해 줘", "열린 PR 정리해 줘", "auto가 0건이다", "Dependabot PR을 자동으로", "risk-based auto-merge", "PR triage", "review bottleneck" 같은 말에 쓴다. 자동 머지나 리뷰 병목 이야기가 나오면 사용자가 스킬 이름을 말하지 않아도 쓴다. 이미 열린 PR 하나의 버그를 깊게 찾아 달라는 요청에는 쓰지 않는다(그건 일반 코드 리뷰다).
 compatibility: Python 3.11+ (표준 라이브러리만), Git. GitHub 명령에는 로그인된 gh. Windows·macOS·Linux.
 metadata:
-  version: "1.9.0"
+  version: "1.9.1"
 ---
 
 # PR Risk Gate
