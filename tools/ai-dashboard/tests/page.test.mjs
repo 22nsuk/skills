@@ -117,6 +117,13 @@ test("a heading counts the rows it shows and names those behind a line", () => {
   assert.deepEqual([countOf(5, 4, "오래된 것"), countOf(0, 4, "오래된 것"), countOf(5, 0, "오래된 것"), countOf(5, false, "지난 질문")], ["5 + 오래된 것 4", "0 + 오래된 것 4", "5", "5"]);
 });
 
+test("each open pull request is either old or not, also at the very edge", () => {
+  const byAge = fromPage("byAge");
+  const [before, at, after] = [99, 100, 101].map((updatedAt) => ({ updatedAt }));
+  assert.deepEqual(byAge([after, at, before], 100), { old: [before], rest: [after, at] });
+  assert.deepEqual(byAge([], 100), { old: [], rest: [] });
+});
+
 test("open pull requests that no task shows are listed apart", () => {
   const looseOf = fromPage("looseOf");
   const pull = (number, title = "") => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title });
