@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { fromPage, page } from "./from-page.mjs";
 
 test("a pull request that GitHub did not answer for keeps its last state, and the others get their new one", () => {
-  const mergePulls = fromPage("asUnread", "mergePulls");
+  const mergePulls = fromPage("asUnread", "fillIn", "mergePulls");
   const pull = (number, state = null, more = {}) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state, ...more });
   const unread = (number, state, more) => pull(number, state, { unread: true, ...more });
   const merge = (now, before) => JSON.parse(JSON.stringify(
@@ -29,7 +29,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
 });
 
 test("what GitHub did not say of a pull request keeps its last value and is marked", () => {
-  const mergePulls = fromPage("asUnread", "mergePulls");
+  const mergePulls = fromPage("asUnread", "fillIn", "mergePulls");
   const pullState = fromPage("pullState");
   const pullDoubt = fromPage("pullState", "pullDoubt");
   const url = "https://github.com/me/shop/pull/1";
@@ -122,10 +122,20 @@ test("open pull requests that no task shows are listed apart", () => {
   assert.deepEqual(numbers([], { tool: "codex" }), [], "they belong to no app");
 });
 
+test("open pull requests that GitHub left out of its answer stay as they were", () => {
+  const mergeMine = fromPage("fillIn", "mergeMine");
+  const pull = (number, more) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state: "open", ...more });
+  const before = [pull(1, { checks: "fail" }), pull(2, { checks: "pass" })];
+  const part = [pull(1, { missing: ["checks"] })];
+  assert.deepEqual(mergeMine({ openPulls: part, openPullsLost: 1 }, before), [{ ...part[0], checks: "fail" }, { ...before[1], unread: true }]);
+  assert.deepEqual(mergeMine({ openPulls: part }, before), [{ ...part[0], checks: "fail" }], "the other is not open any more");
+  assert.deepEqual(mergeMine({}, before), before.map((one) => ({ ...one, unread: true })));
+});
+
 test("when the collector fails, all pull requests are marked as not read again", async () => {
   const known = { url: "https://github.com/me/shop/pull/1", number: 1, state: "closed", endedAt: 2 };
   const names = ["pulls", "run", "collector", "kept", "data", "draw", "TOOLS", "PULLS_EVERY"];
-  const body = `let mine = [], mineNote = "", pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]}
+  const body = `let mine = [], mineNote = "", pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]} ${page.match(/^const fillIn = .*$/m)[0]} ${page.match(/^function mergeMine\([\s\S]*?^}/m)[0]}
     ${page.match(/^function mergePulls\([\s\S]*?^}/m)[0]} ${page.match(/^async function loadPulls\([\s\S]*?^}/m)[0]} return loadPulls().then(() => [pulls, pullsNote]);`;
   const load = (run) => new Function(...names, body)({ "codex:a": [known] }, run, async () => "", { days: 7 }, null, () => {}, {}, 1);
   const [pulls, note] = await load(async () => { throw new Error("timeout"); });

@@ -329,7 +329,7 @@ function draw() {
 function drawLoose() {
   const loose = looseOf(mine, (data?.items ?? []).flatMap(pullsOf), { tool, words: $("find").value.trim().toLowerCase() });
   const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", textContent: `${pullName(pull)} · ${age(pull.updatedAt)}` })),
-    el("p", { className: "meta", textContent: pullState(pull) }));
+    el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }));
   const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
   const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
   $("loose").hidden = !loose.length && !mineNote;
@@ -394,6 +394,9 @@ async function load() {
 /** The pull requests of tasks, from `Object.entries`, when the lists themselves could not be read again. */
 const asUnread = (entries) => Object.fromEntries(entries.map(([id, all]) => [id, all.map((pull) => ({ ...pull, unread: true, unlisted: true }))]));
 
+/** A pull request with what GitHub did not say of it this time, as it was before. */
+const fillIn = (pull, old) => ({ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) });
+
 /** The pull requests of each task as just read. One that GitHub did not answer for keeps what it said before. */
 function mergePulls(next, before) {
   const failed = new Set(next.sources.filter((source) => !source.ok).map((source) => source.id));
@@ -403,13 +406,21 @@ function mergePulls(next, before) {
     merged[item.id] = (item.prs ?? []).map((pull) => {
       const old = known.get(pull.url.toLowerCase());
       if (pull.unsure && !old) return pull; // Whether the task opened it is not known.
-      if (!pull.unread) return { ...pull, unsure: undefined, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) };
+      if (!pull.unread) return { ...fillIn(pull, old), unsure: undefined };
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
       return old?.state && !ended ? { ...pull, ...old, unread: true, unsure: undefined, unlisted: undefined } : pull;
     });
   }
   return merged;
+}
+
+/** The open pull requests of the person as just read. What GitHub left out of its answer stays as it was. */
+function mergeMine({ openPulls, openPullsLost }, before) {
+  const asOld = (all) => all.map((pull) => ({ ...pull, unread: true }));
+  if (!openPulls) return asOld(before);
+  const known = new Map(before.map((pull) => [pull.url.toLowerCase(), pull])), read = new Set(openPulls.map((pull) => pull.url.toLowerCase()));
+  return [...openPulls.map((pull) => fillIn(pull, known.get(pull.url.toLowerCase()))), ...(openPullsLost ? asOld(before.filter((pull) => !read.has(pull.url.toLowerCase()))) : [])];
 }
 
 /** Asks GitHub about the pull requests. It takes seconds, so it runs beside load() and less often. */
@@ -419,14 +430,16 @@ async function loadPulls() {
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"], 60));
     pulls = mergePulls(next, pulls);
-    mine = next.openPulls ?? mine;
-    mineNote = next.openPullsError ? `열린 PR 목록을 새로 읽지 못했습니다. ${mine.length ? "아래는 전에 읽은 목록입니다. " : ""}(${next.openPullsError})` : "";
+    mine = mergeMine(next, mine);
+    mineNote = !next.openPullsError ? "" : next.openPulls ? `열린 PR 가운데 일부를 새로 읽지 못했습니다. (${next.openPullsError})`
+      : `열린 PR 목록을 새로 읽지 못했습니다. ${mine.length ? "아래는 전에 읽은 목록입니다. " : ""}(${next.openPullsError})`;
     const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread || pull.missing).map((pull) => pull.url.toLowerCase())).size;
     pullsNote = next.prError ? `깃허브에서 ${unread ? `PR ${unread}개의` : "PR"} 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {
     pulls = asUnread(Object.entries(pulls));
+    mine = mergeMine({}, mine);
     if (mine.length) mineNote = "열린 PR 목록을 새로 읽지 못해 전에 읽은 목록입니다.";
     pullsNote = `연계된 PR을 읽지 못했습니다. (${String(error.message).slice(0, 200)})`;
   }

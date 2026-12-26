@@ -123,6 +123,7 @@ test("a session that waits for what it runs in the background is running", () =>
   const start = did(9, { backgroundTaskId: "b1" });
   assert.deepEqual(jobs(start, did(8, { isAsync: true, agentId: "a1" }), did(7, { taskId: "m1" }, "Monitor started (task m1, expires in 5m)"), did(6, { taskId: "t1" }, "Updated task")), ["b1", "a1", "m1"]);
   assert.deepEqual(jobs(start, { type: "user", timestamp: ago(5), message: { content: ended("b1") } }), []);
+  assert.deepEqual(jobs(start, say("user", ended("b1"), 5, { origin: { kind: "task-notification" } })), [], "as a block of text");
   assert.deepEqual(jobs(start, { type: "attachment", attachment: { prompt: ended("b1", "failed") } }), []);
   assert.deepEqual(jobs(start, { type: "queue-operation", operation: "enqueue", content: ended("b1", "killed") }), []);
   assert.deepEqual(jobs(start, did(5, { task_id: "b1", task_type: "local_bash" })), [], "it was stopped");
@@ -169,8 +170,12 @@ test("requestIn takes what the person asked for from the first message of a sess
 
 test("readOpenPulls lists the person's open pull requests", async () => {
   const node = { url: url(1), number: 1, title: "a", isDraft: true, updatedAt: ago(5), mergeable: "CONFLICTING", repository: { name: "shop", owner: { login: "me" } }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } };
-  assert.deepEqual(await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node, null] } } } })),
-    [{ url: url(1), owner: "me", repo: "shop", number: 1, title: "a", state: "draft", updatedAt: NOW - 5 * 60_000, checks: "fail", conflict: true }]);
+  assert.deepEqual(await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [node] } } } })), { lost: 0, error: undefined, pulls:
+    [{ url: url(1), owner: "me", repo: "shop", number: 1, title: "a", state: "draft", updatedAt: NOW - 5 * 60_000, checks: "fail", conflict: true }] });
+  // GitHub answers with what it could read and says what it could not.
+  const errors = [{ message: "timeout", path: ["viewer", "pullRequests", "nodes", 0, "commits", "nodes", 0] }, { message: "no access", path: ["viewer", "pullRequests", "nodes", 1] }];
+  const { pulls: [part, ...others], lost, error } = await readOpenPulls(async () => ({ data: { viewer: { pullRequests: { nodes: [{ ...node, commits: null }, null, { ...node, repository: null }] } } }, errors }));
+  assert.deepEqual([part.checks, part.conflict, part.missing, others, lost, error], [undefined, true, ["checks"], [], 2, "timeout"]);
   await assert.rejects(readOpenPulls(async () => ({ data: { viewer: null }, errors: [{ message: "Bad credentials" }] })), /Bad credentials/);
 });
 
@@ -198,6 +203,8 @@ test("claudeState trusts the desktop app's summary only while it is about the la
   const blocked = { status_category: "blocked", needs_action: "병합 승인", asks_user: true };
   assert.deepEqual(state(blocked), { state: "needs", ask: "병합 승인" });
   assert.equal(state({ ...blocked, needs_action: "어느 워크트리에서 작업할까요?" }).state, "needs");
+  const either = "작업할 브랜치가 있으면 이름을, 없으면 '새로 생성'이라고 알려 주세요.";
+  assert.deepEqual(state({ ...blocked, needs_action: either }), { state: "needs", ask: either }, "the app says that it needs an answer");
   assert.equal(state({ ...blocked, needs_action: "끝난 워크트리를 정리할까요?" }).reason, "tidy");
   for (const needs_action of [undefined, null, " "]) assert.deepEqual(state({ ...blocked, needs_action }), { state: "needs", ask: null });
   assert.deepEqual(state({ ...blocked, asks_user: undefined }), { state: "check", reason: "blocked", ask: "병합 승인" });

@@ -82,9 +82,12 @@ export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim())
 //   aside       it ended with a question that can wait          stopped  the person or the app interrupted it
 //   background  something it started still runs
 
-/** The fact that a question is. `aside` says why it can wait, if what else is known of it says so. */
-const asking = (ask, at, aside) => {
-  const reason = isTidy(ask) ? "tidy" : aside || (OPTIONAL.test(ask ?? "") ? "optional" : null);
+/**
+ * The fact that a question is. `aside` says why it can wait, if what else is known of it says so. The wording may say
+ * that it needs no answer, unless the app says that the work stands still without one (`isNeeded`).
+ */
+const asking = (ask, at, aside, isNeeded = false) => {
+  const reason = isTidy(ask) ? "tidy" : aside || (!isNeeded && OPTIONAL.test(ask ?? "") ? "optional" : null);
   return reason ? { aside: { reason, ask, at } } : { question: { ask, at } };
 };
 const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
@@ -264,6 +267,8 @@ function gh(input) {
   });
 }
 
+/** What the page calls the parts of a pull request that GitHub may fail to read while it reads the rest. */
+const LOST = { commits: "checks", mergeable: "conflict" };
 const CHECKS = { SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending" };
 
 /**
@@ -285,7 +290,7 @@ export async function readPulls(pulls, ask = gh) {
       const found = data[`p${i}`]?.pullRequest;
       const own = errors.filter((one) => one.path?.[0] === `p${i}`);
       if (!found && own[0]?.type === "NOT_FOUND") return;
-      const lost = own.map((one) => ({ commits: "checks", mergeable: "conflict" })[one.path[2]]);
+      const lost = own.map((one) => LOST[one.path[2]]);
       if (!found || own.length) failure ??= (own[0] ?? errors[0])?.message ?? "GitHub left a pull request out of its answer";
       if (!found || lost.includes(undefined)) {
         for (const pull of same) pull.unread = true;
@@ -304,18 +309,24 @@ export async function readPulls(pulls, ask = gh) {
 
 /**
  * The open pull requests of the person `gh` is signed in as, newest change first. The page shows those that no task
- * here has: they were opened in the cloud, on another computer or long ago.
+ * here has: they were opened in the cloud, on another computer or long ago. GitHub may answer in part: `missing` names
+ * what it did not say of one, `lost` counts those it left out, and `error` says why.
  */
 export async function readOpenPulls(ask = gh) {
-  const { data, errors } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+  const { data, errors = [] } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
     nodes { url number title isDraft updatedAt mergeable repository { name owner { login } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }` }));
   const nodes = data?.viewer?.pullRequests?.nodes;
-  if (!nodes) throw new Error(errors?.[0]?.message ?? "GitHub did not list the open pull requests");
-  return nodes.filter(Boolean).map((one) => {
+  if (!nodes) throw new Error(errors[0]?.message ?? "GitHub did not list the open pull requests");
+  const pulls = nodes.flatMap((one, i) => {
+    if (!one?.url || !one.repository?.owner) return [];
+    const missing = [...new Set(errors.filter(({ path }) => path?.[3] === i).map(({ path }) => LOST[path[4]]).filter(Boolean))];
     const checks = CHECKS[one.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
     return { url: one.url, owner: one.repository.owner.login, repo: one.repository.name, number: one.number, title: oneLine(one.title),
-      state: one.isDraft ? "draft" : "open", updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}) };
+      state: one.isDraft ? "draft" : "open", updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}),
+      ...(missing.length ? { missing } : {}) };
   });
+  const lost = nodes.length - pulls.length;
+  return { pulls, lost, error: errors[0]?.message ?? (lost ? "GitHub left a pull request out of its answer" : undefined) };
 }
 
 // ---- Claude -----------------------------------------------------------------------------------
@@ -357,7 +368,7 @@ function followJobs(jobs, record) {
   const notice = record.type === "user" ? record.message?.content : record.type === "attachment" ? record.attachment?.prompt
     : record.type === "queue-operation" && record.operation === "enqueue" ? record.content : null;
   if (!notice) return;
-  for (const [, text] of (typeof notice === "string" ? notice : record.type === "user" ? "" : textOf(notice)).matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+  for (const [, text] of textOf(notice).matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
     const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(text)?.[1];
     if (id && (/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(text) || text.includes("[Monitor expired after"))) jobs.delete(id);
   }
@@ -414,7 +425,7 @@ export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, e
   const action = isBlocked ? oneLine(summary.needs_action, 160) || ask : null;
   // The app knows better than the wording whether a reply asks. Without its word the wording has to do. Someone who runs
   // only a command after a question has seen it and may be done with the task.
-  const asks = isBlocked ? summary.asks_user && asking(action, repliedAt)
+  const asks = isBlocked ? summary.asks_user && asking(action, repliedAt, null, true)
     : isFinished(summary) ? summary.asks_user && ask && asking(ask, repliedAt, "offer")
     : ask && asking(ask, repliedAt, command && "command");
   // A session that a project chat or another session started reports there, and the person reads and answers it there.
@@ -935,10 +946,10 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   }));
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
   const pulls = items.flatMap((item) => item.prs ?? []);
-  let openPulls;
+  let open;
   const [prError = "", openPullsError] = prs ? await Promise.all([
     pulls.length ? readPulls(pulls, askGitHub) : undefined,
-    readOpenPulls(askGitHub).then((found) => { openPulls = found; }, (error) => error.message),
+    readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
   ]) : [];
   for (const item of items) {
     // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
@@ -946,7 +957,7 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
       .map(({ made, createdAt, createdAs, ...pull }) => pull);
   }
-  return { version: 2, generatedAt: now, days, sources, items, ...(openPulls ? { openPulls } : {}),
+  return { version: 2, generatedAt: now, days, sources, items, ...(open ? { openPulls: open.pulls } : {}), ...(open?.lost ? { openPullsLost: open.lost } : {}),
     ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };
 }
 
