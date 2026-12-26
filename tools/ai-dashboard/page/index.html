@@ -334,7 +334,7 @@ function drawLoose() {
   const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", textContent: `${pullName(pull)} · ${age(pull.updatedAt)}` })),
     el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }));
   const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
-  const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
+  const old = loose.filter(isOld), rest = loose.filter((pull) => !old.includes(pull));
   $("loose").hidden = !loose.length && !mineNote;
   fill("loose", countOf(rest.length, old.length, "오래된 것"), [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
