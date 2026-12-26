@@ -1166,6 +1166,20 @@ class GitHubSide(unittest.TestCase):
                     if label and n == 0:  # 병합 워크플로는 새 등급도 적는다
                         self.assertIn(("POST", "repos/o/r/issues/1/labels"), calls)
 
+    def test_a_preview_reads_the_pr_again_and_every_block_uses_the_same_base(self):
+        for change, tier in ((lambda pull: pull["labels"].append({"name": "gate:hold"}), "critical"),
+                             (lambda pull: pull.update(draft=True), None), (lambda pull: None, "auto")):
+            fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
+            fake.reviews[1] = [review("[P2] 하나", "a"), review("[P2] 둘", "b")]
+            fake.compared = {("a", sha(1)): ["c1", "c2"], ("b", sha(1)): ["c2"], ("main", sha(1)): ["c1", "c2"]}
+            fake.before.append(("/status", lambda change=change: change(fake.pulls[1])))
+            results, printed = out(gate.run_merge, "o/r", sha(1), ENFORCE, post=False)
+            self.assertEqual(results[0] and results[0]["tier"], tier)
+            self.assertEqual("--post로 돌면" in printed, tier == "auto")
+            self.assertFalse([call for call in fake.calls if call[0] != "GET"])
+        # 앞의 확인과 머지 직전의 확인에서 한 번씩만 기본 브랜치와 비교한다. 막는 리뷰가 여럿이어도 같은 답으로 본다.
+        self.assertEqual(sum("/compare/main..." in endpoint for _, endpoint in fake.calls), 2)
+
     def test_a_block_is_judged_again_with_the_base_right_before_the_merge(self):
         # 막음을 푼 커밋이 처음 확인한 뒤 기본 브랜치에 들어갔다. PR이 더한 커밋이 없어졌으니 막음이 남는다.
         for step, number in (("/status", 1), ("/reviews", 2)):  # CI를 읽은 뒤, PR과 라벨을 마지막으로 읽은 뒤
