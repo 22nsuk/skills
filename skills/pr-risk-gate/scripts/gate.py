@@ -850,13 +850,15 @@ def merge_now(repo, pr, cfg, *, post=True):
     """분류한 그 커밋을 머지한다. (다시 읽은 PR, 머지함, sweep 표에 적을 짧은 말, 코멘트에 적을 메모). PR이 바뀌어 그만두면 PR 자리는 None.
     post가 거짓이면 다시 읽기만 하고 머지하지 않는다.
 
-    CI와 커밋을 보는 사이 라벨, 본문, 리뷰가 바뀌었을 수 있어 요청 바로 앞에서 PR과 리뷰를 차례로 다시 읽는다. 막음이 풀렸는지 커밋을 비교했으면
-    그사이에도 바뀔 수 있어 처음부터 다시 읽는다. 그래서 마지막에는 PR 읽기, 리뷰 읽기, 머지 요청만 이어진다.
-    merge_ready가 비교한 답은 쓰지 않는다. 그사이 기본 브랜치가 움직였으면 답이 달라진다. 비교한 뒤에 움직인 것은 다시 보지 않는다.
-    막음을 푼 커밋이 기본 브랜치에도 들어갔다는 것뿐이고, 그 커밋은 머지할 head에 그대로 있다.
+    CI와 커밋을 보는 사이 라벨, 본문, 리뷰, 기본 브랜치가 바뀌었을 수 있어 요청 바로 앞에서 다시 읽는다. 막음이 풀렸는지 커밋을 비교했으면
+    그사이에도 바뀔 수 있어 처음부터 다시 읽는다. 그래서 마지막에는 기본 브랜치와의 비교(막는 리뷰가 있었을 때만), PR 읽기, 리뷰 읽기,
+    머지 요청만 이어진다. merge_ready가 비교한 답은 쓰지 않는다.
     """
     seen, compared, changed = {}, None, "머지 직전에 바뀌어 건너뜀"
     while compared != len(seen):
+        if seen:  # 두 번째부터. 리뷰가 본 커밋과의 비교는 그대로지만 기본 브랜치는 움직였을 수 있어 새로 비교해 둔다
+            del seen[pr["base_ref"]]
+            moved_on(repo, pr["base_ref"], pr["base_ref"], pr["head"], seen)
         compared = len(seen)
         fresh = refreshed(repo, pr)
         if not fresh or fresh["state"] != "open" or fresh["draft"] or fresh["base_ref"] != fresh.get("default_branch"):

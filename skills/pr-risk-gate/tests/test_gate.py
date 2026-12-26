@@ -1123,7 +1123,7 @@ class GitHubSide(unittest.TestCase):
         for merge in (lambda: gate.run_merge("o/r", sha(1), ENFORCE, post=True), lambda: gate.sweep("o/r", ENFORCE, merge=True)):
             fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
             fake.reviews[1] = reviews
-            fake.compared = {("a", sha(1)): ["c2"], ("main", sha(1)): ["c1", "c2"]}
+            fake.compared = {("a", sha(1)): ["c2"], ("b", sha(1)): ["c1", "c2"], ("main", sha(1)): ["c1", "c2"]}
             real, seen = fake.gh, []
 
             def gh(endpoint, **options):
@@ -1137,9 +1137,10 @@ class GitHubSide(unittest.TestCase):
             yield len(fake.merged), fake.calls
 
     def test_a_review_posted_while_commits_are_compared_stops_the_merge(self):
-        # 앞선 막음이 풀렸는지 비교하는 사이 새 리뷰가 올라온다. 비교는 두 번(리뷰 뒤, 기본 브랜치와)씩, 처음 볼 때와 머지 직전에 한다.
+        # 앞선 막음이 풀렸는지 비교하는 사이 새 리뷰가 올라온다. 비교는 두 번(리뷰 뒤, 기본 브랜치와)씩 처음 볼 때와
+        # 머지 직전에 하고, 끝으로 기본 브랜치와 한 번 더 한다.
         old = review("[P2] 앞선 문제", "a")
-        for number in (1, 2, 3, 4):
+        for number in (1, 2, 3, 4, 5):
             for late, merged in ((review("[P1] 새 문제", sha(1)), 0), (review("문제 없음", sha(1)), 1)):
                 def post(fake, count, number=number, late=late):
                     if count == number:
@@ -1156,7 +1157,7 @@ class GitHubSide(unittest.TestCase):
         changes = (("gate:critical", lambda pull: pull["labels"].append({"name": "gate:hold"})),
                    ("gate:review", lambda pull: pull.update(body="- [x] 비밀값을 다룬다 <!-- gate:sensitive -->")),
                    (None, lambda pull: pull.update(draft=True)))
-        for number in (1, 2, 3, 4):
+        for number in (1, 2, 3, 4, 5):
             for label, change in changes:
                 def hold(fake, count, number=number, change=change):
                     if count == number:
@@ -1166,7 +1167,7 @@ class GitHubSide(unittest.TestCase):
                     if label and n == 0:  # 병합 워크플로는 새 등급도 적는다
                         self.assertIn(("POST", "repos/o/r/issues/1/labels"), calls)
 
-    def test_a_preview_reads_the_pr_again_and_every_block_uses_the_same_base(self):
+    def test_a_preview_reads_the_pr_again_without_writing(self):
         for change, tier in ((lambda pull: pull["labels"].append({"name": "gate:hold"}), "critical"),
                              (lambda pull: pull.update(draft=True), None), (lambda pull: None, "auto")):
             fake = self.use(FakeGitHub([headed(1, ["README.md"])]))
@@ -1177,8 +1178,8 @@ class GitHubSide(unittest.TestCase):
             self.assertEqual(results[0] and results[0]["tier"], tier)
             self.assertEqual("--post로 돌면" in printed, tier == "auto")
             self.assertFalse([call for call in fake.calls if call[0] != "GET"])
-        # 앞의 확인과 머지 직전의 확인에서 한 번씩만 기본 브랜치와 비교한다. 막는 리뷰가 여럿이어도 같은 답으로 본다.
-        self.assertEqual(sum("/compare/main..." in endpoint for _, endpoint in fake.calls), 2)
+        # 기본 브랜치와는 처음 볼 때 한 번, 머지 직전에 두 번 비교한다. 막는 리뷰가 여럿이어도 늘지 않는다.
+        self.assertEqual(sum("/compare/main..." in endpoint for _, endpoint in fake.calls), 3)
 
     def test_a_block_is_judged_again_with_the_base_right_before_the_merge(self):
         # 막음을 푼 커밋이 처음 확인한 뒤 기본 브랜치에 들어갔다. PR이 더한 커밋이 없어졌으니 막음이 남는다.
@@ -1188,6 +1189,15 @@ class GitHubSide(unittest.TestCase):
                     fake.compared["main", sha(1)] = ["c1"]
             for result, _ in self.merges_while([review("[P2] x", "a")], step, land):
                 self.assertEqual(result, 0, step)
+        # 막는 리뷰가 둘이면 비교가 일곱 번이다(처음에 셋, 머지 직전에 셋, 끝으로 기본 브랜치와 하나). 마지막 비교가 끝나기 전에 움직이면 모두 안다.
+        for number in range(1, 8):
+            def land_between(fake, count, number=number):
+                if count == number:
+                    fake.compared["main", sha(1)] = ["c1"]
+            for result, calls in self.merges_while([review("[P2] 둘", "b"), review("[P2] 하나", "a")], "/compare/", land_between):
+                self.assertEqual(result, number == 7, number)
+                if number == 7:
+                    self.assertEqual(sum("/compare/" in endpoint for _, endpoint in calls), 7)
 
     def test_a_new_commit_clears_a_block_but_merging_the_base_does_not(self):
         fake = self.use(FakeGitHub([]))
