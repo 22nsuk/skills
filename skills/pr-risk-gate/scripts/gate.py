@@ -17,7 +17,7 @@ from itertools import takewhile
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 MARKER = "<!-- pr-risk-gate -->"
 OWN_DIR = ".github/pr-risk-gate/"
 # Actions가 pull_request로 깨운 실행. 이때 워크플로 파일은 PR이 고칠 수 있는 사본이라 머지(merge 명령)는 하지 않는다.
@@ -796,7 +796,9 @@ def review_stop(repo, pr, cfg, seen):
     review, why = held
     link = f"[독립 리뷰]({review['html_url']})" if review.get("html_url") else "독립 리뷰"
     return "리뷰가 막음", (f"{link}가 막고 있어서 머지하지 않아요{f' ({why} 지적)' if why else ''}. "
-                       "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요(기본 브랜치를 합친 커밋은 세지 않아요). 그대로 받아들일 지적이면 사람이 직접 머지해 주세요.")
+                       "고친 커밋을 올리면 막음이 풀리고, CI가 통과하면 머지해요(기본 브랜치를 합친 커밋은 세지 않아요). "
+                       "후속 작업으로 넘겨도 되는 P2나 그대로 받아들일 지적이면, 남은 일을 이슈나 PR로 적어 두고 사람이 직접 머지해 주세요. "
+                       "이 PR 때문에 데이터가 사라지거나 비밀값이 드러나거나 되던 기능이 고장 나는 지적은 먼저 고쳐요.")
 
 
 def merge_ready(repo, pr, cfg, ci=None):
