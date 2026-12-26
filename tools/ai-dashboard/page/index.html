@@ -43,7 +43,9 @@ li .ask{font-size:16px;overflow-wrap:anywhere}#needs .ask{color:var(--hotink);fo
 .prs a,.prs p{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--face);font-size:13px;text-decoration:none;overflow-wrap:anywhere}
 .prs a:hover{border-color:var(--ink)}.prs span{color:var(--soft)}.prs .bad{border-color:var(--hot)}.prs .bad span{color:var(--hotink);font-weight:500}
 .prs details{margin:0}.prs summary{font-size:13px;min-height:32px}.prs details a{margin-top:4px}
-details{margin-top:12px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
+details{margin-top:12px}section>details{margin:0}section>details>summary h2{margin:0}h2 b{font-weight:400;color:var(--soft);font-variant-numeric:tabular-nums}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-weight:500}summary::before{content:"+";width:1em}details[open]>summary::before{content:"−"}
+.kids ul{border:0;margin-left:1em}.kids li{display:block;padding:6px 0;border:0}.kids summary,.fold>summary{font-size:14px;color:var(--soft)}.kids{grid-column:1;margin:0}.kids .prs{width:auto;display:flex;flex-wrap:wrap;margin:4px 0}
+.loose li{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto}.loose li>.meta{grid-column:2}
 .links a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--face);text-decoration:none}
 form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
 @media(max-width:820px){.cols{grid-template-columns:minmax(0,1fr)}}
@@ -58,23 +60,24 @@ form{display:grid;gap:12px;max-width:640px}form label{display:grid;gap:4px}
   <div class="scale" id="scale" role="img"></div>
 </header>
 <main>
-  <div class="bar" id="tools" role="group" aria-label="도구 고르기"><input id="find" type="search" placeholder="제목이나 폴더 찾기" aria-label="제목이나 폴더 찾기"></div>
+  <div class="bar" id="tools" role="group" aria-label="도구 고르기"><input id="find" type="search" placeholder="제목이나 저장소 찾기" aria-label="제목이나 저장소 찾기"></div>
   <div class="cols">
     <div>
-      <section id="needs"><h2>내 답 대기 <small>답하지 않으면 멈춰 있는 작업</small></h2><div></div></section>
-      <section id="check"><h2>확인 필요 <small>멈춘 것은 아니지만 한번 볼 작업</small></h2><div></div></section>
+      <section id="needs"><details><summary><h2>내 답 대기 <b></b> <small>답하지 않으면 멈춰 있는 작업</small></h2></summary><div></div></details></section>
+      <section id="check"><details><summary><h2>확인 필요 <b></b> <small>멈춘 것은 아니지만 한번 볼 작업</small></h2></summary><div></div></details></section>
+      <section id="loose" class="loose" hidden><details><summary><h2>다른 열린 PR <b></b> <small>위 작업과 연결되지 않은 내 PR</small></h2></summary><div></div></details></section>
     </div>
     <div>
-      <section id="running"><h2>진행 중</h2><div></div></section>
-      <section id="done"><h2>최근 끝남</h2><div></div></section>
-      <section id="away" hidden><h2>치운 작업 <small>새 활동이 생기면 저절로 돌아옵니다</small></h2><details><summary></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
+      <section id="running"><details><summary><h2>진행 중 <b></b></h2></summary><div></div></details></section>
+      <section id="started" hidden><details><summary><h2>다른 대화가 시작한 세션 <b></b> <small>끝난 것만</small></h2></summary><div></div></details></section>
+      <section id="done"><details><summary><h2>최근 끝남 <b></b></h2></summary><div></div></details></section>
+      <section id="away" hidden><details><summary><h2>치운 작업 <b></b> <small>새 활동이 생기면 저절로 돌아옵니다</small></h2></summary><div></div><button type="button" id="unhide">모두 되돌리기</button></details></section>
     </div>
   </div>
-  <section>
-    <h2>바로 가기</h2>
+  <section id="go"><details><summary><h2>바로 가기</h2></summary>
     <p class="hint" style="margin-bottom:10px">듀엣, 닷, 클로드 프로젝트의 작업 상태는 읽을 수 없습니다. 자주 여는 프로젝트는 설정에서 주소를 추가하면 앱에서 열립니다.</p>
     <div class="links" id="links"></div>
-  </section>
+  </details></section>
 </main>
 <footer>
   <details id="settings"><summary>설정</summary>
@@ -96,11 +99,15 @@ const el = (tag, props = {}, ...kids) => { const node = Object.assign(document.c
 const TOOLS = { claude: "클로드", codex: "지피티", mixdog: "믹스독" };
 const STATES = { needs: "내 답 대기", running: "진행 중", check: "확인 필요", done: "최근 끝남" };
 const EMPTY = { needs: "지금 답할 일이 없습니다.", running: "돌고 있는 작업이 없습니다.", check: "따로 확인할 작업이 없습니다.", done: "최근에 끝난 작업이 없습니다." };
+// What the facts of a task say about where it belongs, strongest first: the first one it has decides. The collector tells
+// what each means; `pull` and `child` are found here.
+const RULES = { waiting: "needs", busy: "running", question: "needs", background: "running", stuck: "check", left: "check", child: "check", aside: "check", pull: "check", unread: "check", stopped: "done" };
 const WHY = { silent: "한동안 기록이 없습니다. 멈췄을 수 있습니다.", failed: "실패로 끝났습니다.", unreadable: "기록을 읽지 못했습니다.", unknown: "앱이 알린 상태를 해석하지 못했습니다.", interrupted: "중간에 멈춘 작업입니다.", approval: "승인을 기다립니다.", question: "질문에 답을 기다립니다.", "permission prompt": "권한 승인을 기다립니다.", "input needed": "입력을 기다립니다.", "dialog open": "열린 창에서 선택을 기다립니다.",
   unread: "끝났지만 아직 열어 보지 않았습니다.", unfinished: "남은 일이 있다고 하고 멈췄습니다.", blocked: "답을 묻지는 않았지만 무언가를 기다립니다.", pull: "끝났지만 열린 PR이 남아 있습니다.",
+  background: "배경에서 돌리는 일이 끝나기를 기다립니다.", child: "이 작업이 시작한 하위 세션에 확인할 것이 있습니다.",
   likely: "끝났지만 이 작업이 만든 것으로 보이는 PR이 열려 있습니다." };
 // Why a question is only worth a look: shown beside the question itself.
-const ASIDE = { tidy: "정리만 물음", offer: "끝난 뒤의 제안", blocked: "답을 묻지 않은 대기", command: "물은 뒤 명령만 실행함", settled: "물은 뒤 PR이 모두 처리됨" };
+const ASIDE = { tidy: "정리만 물음", offer: "끝난 뒤의 제안", optional: "답이 필요 없을 수 있음", earlier: "앞서 묻고 답을 받지 않음", blocked: "답을 묻지 않은 대기", command: "물은 뒤 명령만 실행함", settled: "물은 뒤 PR이 모두 처리됨" };
 const LINKS = [["클로드 듀엣", "https://claude.ai/duet"], ["클로드 코드", "https://claude.ai/code", "claude://claude.ai/epitaxy"], ["지피티", "https://chatgpt.com/", "codex://launch"]];
 const EVERY = 15000, PULLS_EVERY = 120000, MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -108,21 +115,28 @@ const kept = (() => { try { return JSON.parse(localStorage.getItem("ai-dashboard
 const save = () => { try { localStorage.setItem("ai-dashboard", JSON.stringify(kept)); } catch {} };
 kept.hidden ??= {}; kept.links ??= []; kept.days ??= 7; kept.path ??= "~/.ai-dashboard/collect.mjs";
 
-let desktop = null, data = null, sample = false, failure = "", busy = false, gate = "", tool = "", showAll = false;
-let pulls = {}, pullsAt = 0, pullsBusy = false, pullsNote = "";
-const unfolded = new Set();
+let desktop = null, data = null, sample = false, failure = "", busy = false, gate = "", tool = "";
+let mine = [], mineNote = "", pulls = {}, pullsAt = 0, pullsBusy = false, pullsNote = "";
+const unfolded = new Set(), whole = new Set();
+// Whether each section is open. What the person chose is kept, except during a search, which opens all of them.
+const SHUT = ["started", "away"];
+let searched = {};
+kept.open ??= {};
+const isSearch = () => Boolean($("find").value.trim());
+const isUnfolded = (id) => (isSearch() ? searched[id] ?? true : kept.open[id] ?? !SHUT.includes(id));
+const unfold = (id, open) => { if (isSearch()) searched[id] = open; else { kept.open[id] = open; save(); } draw(); };
 
 const example = () => {
-  const now = Date.now(), one = (id, tool, state, title, folder, ago, more) => ({ id, tool, state, title, folder, lastAt: now - ago, ...more });
+  const now = Date.now(), one = (id, tool, facts, title, folder, ago, more) => ({ id, tool, facts, title, folder, lastAt: now - ago, ...more });
   return { generatedAt: now, sources: Object.keys(TOOLS).map((id) => ({ id, ok: true })), items: [
-    one("e1", "claude", "needs", "로그인 오류 고치기", "shop", 9 * MIN, { ask: "수정 커밋을 PR에 푸시할까요?", prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
-    one("e2", "codex", "needs", "주문 화면 개편", "shop", 3 * HOUR, { ask: "A안과 B안 중 어느 쪽으로 할까요?" }),
-    one("e3", "claude", "check", "문서 정리", "docs", 20 * HOUR, { reason: "tidy", ask: "이 세션을 보관할까요?" }),
-    one("e4", "mixdog", "running", "검색 속도 측정", "search", MIN, { children: 2 }),
-    one("e5", "codex", "running", "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
-    one("e6", "mixdog", "check", "이미지 변환", "assets", 42 * MIN, { reason: "silent" }),
-    one("e7", "claude", "done", "의존성 업데이트", "search", 5 * HOUR, { prs: [{ repo: "search", number: 17, state: "open", checks: "pass" }] }),
-    one("e8", "codex", "done", "README 다듬기", "docs", 2 * DAY)] };
+    one("e1", "claude", { question: { ask: "수정 커밋을 PR에 푸시할까요?" } }, "로그인 오류 고치기", "shop", 9 * MIN, { prs: [{ repo: "shop", number: 42, state: "open", checks: "fail" }] }),
+    one("e2", "codex", { question: { ask: "A안과 B안 중 어느 쪽으로 할까요?" } }, "주문 화면 개편", "shop", 3 * HOUR),
+    one("e3", "claude", { aside: { reason: "tidy", ask: "이 세션을 보관할까요?" } }, "문서 정리", "docs", 20 * HOUR),
+    one("e4", "mixdog", { background: {} }, "검색 속도 측정", "search", MIN, { children: 2 }),
+    one("e5", "codex", { busy: {} }, "시험 추가", "shop", 2 * MIN, { prs: [{ repo: "shop", number: 43, state: "draft" }, { repo: "shop", number: 40, state: "merged" }] }),
+    one("e6", "mixdog", { stuck: { reason: "silent" } }, "이미지 변환", "assets", 42 * MIN),
+    one("e7", "claude", {}, "의존성 업데이트", "search", 5 * HOUR, { prs: [{ repo: "search", number: 17, state: "open", checks: "pass" }] }),
+    one("e8", "codex", {}, "README 다듬기", "docs", 2 * DAY)] };
 };
 
 const age = (at) => { const ms = Date.now() - at; return !at ? "시각 모름" : ms < MIN ? "방금" : ms < HOUR ? `${Math.floor(ms / MIN)}분 전` : ms < DAY ? `${Math.floor(ms / HOUR)}시간 전` : `${Math.floor(ms / DAY)}일 전`; };
@@ -147,29 +161,82 @@ function pullDoubt(pull) {
   return [pullState(pull) === said ? " (일부 미확인)" : " (이전)", "열려 있는 것은 확인했지만 검사 결과나 충돌 여부는 새로 읽지 못했습니다."];
 }
 
-/** Where a task belongs once its pull requests are known. The collector sorts it without them. */
+/** Where the facts of a task put it, with the reason and the question of the one that decides. */
+function judge(item) {
+  const rule = Object.keys(RULES).find((fact) => item.facts[fact]);
+  return { ...item, reason: undefined, ask: undefined, ...item.facts[rule], rule, state: RULES[rule] ?? "done" };
+}
+
+/** Where a task belongs with what its pull requests say. */
 function settle(item) {
-  const all = pullsOf(item);
-  const open = all.filter(isOpen);
-  if (item.state === "done" && open.length) return { ...item, state: "check", reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
-  // An app that waits (it gives a reason) still waits. A question found in a reply may be answered by what came after.
+  const all = pullsOf(item), open = all.filter(isOpen), facts = { ...item.facts };
+  if (open.length) facts.pull = { reason: open.every((pull) => pull.likely) ? "likely" : "pull" };
+  // A question found in a reply may be answered by what came after. An app that says it waits still waits.
   // One that only likely belongs to the task may draw attention to it, but does not take a question off the list. One
   // that is not shown because it is not known to belong to the task may still be open, a closed one that could not be
   // read may have been opened again, and a list that could not be read may lack a new one.
   const isOver = (pull) => pull.endedAt && !pull.likely && !pull.unlisted && (!pull.unread || pull.state === "merged");
-  if (item.state === "needs" && !item.reason && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > item.lastAt)) {
-    return { ...item, state: "check", reason: "settled" };
+  const asked = facts.question ?? (facts.aside?.reason === "earlier" ? facts.aside : null);
+  if (asked && all.length && all.every(isOver) && !pulls[item.id]?.some((pull) => pull.unsure) && all.some((pull) => pull.endedAt > (asked.at ?? item.lastAt))) {
+    facts.aside = facts.question && { ...asked, reason: "settled" }; // One from an earlier turn is not worth a look then.
+    delete facts.question;
   }
-  return item;
+  return judge({ ...item, facts });
 }
 
 const isAway = (item) => item.id in kept.hidden && item.lastAt <= kept.hidden[item.id] && item.state !== "running";
 
-/** The tasks that match the filter and the search. */
+/**
+ * The rows of the list. A session that another one started belongs under it, at any depth, since it reports there.
+ * One that runs, waits for an answer or was put away keeps a row of its own. What else is worth a look moves the row it is under,
+ * unless the session above went on after it: that one has had its report. An open pull request always moves it.
+ */
+function families(items, isAway) {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const topOf = (item) => {
+    const above = new Set([item.id]);
+    let top = item;
+    while (byId.has(top.parent)) {
+      top = byId.get(top.parent);
+      if (above.has(top.id)) return item;
+      above.add(top.id);
+    }
+    return top;
+  };
+  const rows = [], kids = new Map();
+  for (const item of items) {
+    const top = topOf(item);
+    if (top === item || item.state === "needs" || item.state === "running" || isAway(item)) rows.push(top === item ? item : { ...item, under: top.title });
+    else kids.set(top.id, [...(kids.get(top.id) ?? []), item]);
+  }
+  return rows.map((item) => {
+    const own = kids.get(item.id);
+    if (!own) return item;
+    const isLoud = own.some((kid) => kid.facts.pull || (kid.lastAt > item.lastAt && (kid.facts.stuck || kid.facts.left)));
+    return judge({ ...item, kids: own, lastAt: Math.max(item.lastAt, ...own.map((kid) => kid.lastAt)), facts: { ...item.facts, child: isLoud && { reason: "child" } } });
+  }).sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)); // A session below may have moved its row up.
+}
+
+/** The rows that match the filter and the search. One whose session below matches is among them. */
 function found() {
   const words = $("find").value.trim().toLowerCase();
-  return (data?.items ?? []).map(settle).filter((item) => (!tool || item.tool === tool)
-    && (!words || `${item.title} ${item.folder} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words)));
+  const matches = (item) => (!tool || item.tool === tool)
+    && (!words || `${item.title} ${item.folder} ${(item.repos ?? []).join(" ")} ${pullsOf(item).map(pullName).join(" ")}`.toLowerCase().includes(words));
+  return families((data?.items ?? []).map(settle), isAway).filter((item) => [item, ...(item.kids ?? [])].some(matches));
+}
+
+/** The open pull requests of the person that no task in the list shows. */
+function looseOf(open, shown, { tool, words }) {
+  const known = new Set(shown.map((pull) => pull.url?.toLowerCase()));
+  return tool ? [] : open.filter((pull) => !known.has(pull.url.toLowerCase()) && `${pull.title} ${pull.repo} #${pull.number}`.toLowerCase().includes(words));
+}
+
+/** Rows behind a line that says how many there are. It stays open when the list is drawn again, and a search opens it. */
+function fold(key, text, className, ...content) {
+  const summary = el("summary", { textContent: text });
+  const box = el("details", { className, open: unfolded.has(key) || Boolean(className && isSearch()) }, summary, ...content);
+  summary.onclick = () => unfolded[box.open ? "delete" : "add"](key);
+  return box;
 }
 
 /** A link that opens in the app that owns the task. Without an app address it opens the web page, without either it is text. */
@@ -195,45 +262,79 @@ function pullBox(item) {
   const shown = all.length > 4 ? 3 : all.length;
   const box = el("div", { className: "prs" }, ...chips.slice(0, shown));
   box.setAttribute("role", "group"); box.setAttribute("aria-label", "연계된 PR");
-  if (shown < all.length) {
-    const more = el("details", { open: unfolded.has(item.id) }, el("summary", { textContent: `PR ${all.length - shown}개 더` }), ...chips.slice(shown));
-    more.ontoggle = () => { if (more.isConnected) unfolded[more.open ? "add" : "delete"](item.id); };
-    box.append(more);
-  }
+  if (shown < all.length) box.append(fold(item.id, `PR ${all.length - shown}개 더`, "", ...chips.slice(shown)));
   return box;
+}
+
+/** Where a task is: its repository if that is known, else its folder. */
+const placeOf = ({ repos, folder }) => !repos?.length ? folder : repos.length === 1 ? repos[0] : `${repos[0]} 외 ${repos.length - 1}곳`;
+
+/** The sessions under a task, each on one line. */
+function kidBox(item) {
+  if (!item.kids) return null;
+  const line = (kid) => el("li", {}, link(kid.title, kid.url, kid.app), pullBox(kid), el("p", { className: "meta", textContent: [kid.state === "check" ? kid.ask || WHY[kid.reason] || STATES.check : "끝남", age(kid.lastAt)].join(" · ") }));
+  return fold(`kids ${item.id}`, `하위 세션 ${item.kids.length}개`, "kids", el("ul", {}, ...item.kids.map(line)));
 }
 
 function row(item) {
   const why = item.ask || WHY[item.reason] || (item.state === "needs" || item.state === "check" ? item.reason : "");
   const title = link(item.title, item.url, item.app);
-  const meta = [TOOLS[item.tool] ?? item.tool, item.folder, age(item.lastAt), item.children ? `하위 에이전트 ${item.children}개` : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
+  const meta = [TOOLS[item.tool] ?? item.tool, placeOf(item), age(item.lastAt), item.under ? `상위 작업: ${item.under}` : "", item.children ? `하위 에이전트 ${item.children}개` : "", item.state === "check" && item.ask ? ASIDE[item.reason] : ""].filter(Boolean).join(" · ");
   const away = isAway(item), act = away ? "되돌리기" : "치우기";
   const hide = item.state === "running" || sample ? null : el("button", { type: "button", textContent: act, title: away ? "" : "아래 치운 작업으로 옮깁니다",
     onclick: () => { if (away) delete kept.hidden[item.id]; else kept.hidden[item.id] = item.lastAt; save(); draw(); } });
   hide?.setAttribute("aria-label", `${item.title} ${act}`);
-  return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta }));
+  return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta, title: item.repos ? `폴더: ${item.folder}` : "" }), kidBox(item));
+}
+
+/** Puts the content of a section below its heading, which also says how much there is. */
+function fill(id, count, parts) {
+  $(id).querySelector("b").textContent = count;
+  $(id).querySelector("div").replaceChildren(...parts);
+}
+
+/** The rows of a section that may be long: the first eight and a button for the others. */
+function rowsOf(id, items) {
+  const shown = ["done", "started"].includes(id) && !whole.has(id) ? items.slice(0, 8) : items;
+  return [list(shown), ...(shown.length < items.length ? [el("button", { type: "button", textContent: `${items.length - shown.length}개 더 보기`, onclick: () => { whole.add(id); draw(); } })] : [])];
 }
 
 const list = (items) => el("ul", {}, ...items.map(row));
 
 function draw() {
-  const all = found(), away = all.filter(isAway), items = all.filter((item) => !isAway(item)), of = (state) => items.filter((item) => item.state === state);
+  const all = found(), away = all.filter(isAway), here = all.filter((item) => !isAway(item));
+  // Neither calls for anything: a question the work no longer waits for, after a day, and what a chat elsewhere started.
+  const past = here.filter((item) => item.rule === "aside" && !item.facts.pull && Date.now() - (item.facts.aside.at ?? item.lastAt) > DAY), started = here.filter((item) => item.state === "done" && item.spawned);
+  const items = here.filter((item) => !past.includes(item) && !started.includes(item)), of = (state) => items.filter((item) => item.state === state);
   const groups = { needs: of("needs"), running: of("running"), check: of("check"), done: of("done") };
-  $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}` }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
+  $("read").replaceChildren(...Object.entries(STATES).map(([id, name]) => el("a", { className: id, href: `#${id}`, onclick: () => unfold(id, true) }, el("b", { textContent: data ? groups[id].length : "–" }), name)));
   $("scale").replaceChildren(...items.filter((item) => item.lastAt).map((item) => { const tick = el("i", { className: item.state, title: `${item.title} · ${age(item.lastAt)}` }); tick.style.left = `${place(item.lastAt)}%`; return tick; }),
     ...[["지금", 0], ["10분", 10 * MIN], ["1시간", HOUR], ["6시간", 6 * HOUR], ["1일", DAY], ["14일", 14 * DAY]].map(([name, ago]) => { const mark = el("span", { textContent: name }); mark.style.left = `${place(Date.now() - ago)}%`; return mark; }));
   $("scale").setAttribute("aria-label", `마지막 활동 시각 눈금. 답 대기 ${groups.needs.length}개, 진행 중 ${groups.running.length}개`);
   for (const [id, found] of Object.entries(groups)) {
-    const shown = id === "done" && !showAll ? found.slice(0, 8) : found;
-    const parts = [found.length ? list(shown) : el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
-    if (shown.length < found.length) parts.push(el("button", { type: "button", textContent: `${found.length - shown.length}개 더 보기`, onclick: () => { showAll = true; draw(); } }));
-    $(id).lastElementChild.replaceChildren(...parts);
+    const parts = found.length ? rowsOf(id, found) : [el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
+    if (id === "check" && past.length) parts.push(fold("past", `하루 넘게 지난 질문 ${past.length}개`, "fold", list(past)));
+    fill(id, data ? found.length : "", parts);
   }
+  drawLoose();
+  $("started").hidden = !started.length;
+  fill("started", started.length, rowsOf("started", started));
   $("away").hidden = !away.length;
-  $("away").querySelector("summary").textContent = `${away.length}개 보기`;
-  $("away").querySelector("div").replaceChildren(list(away));
+  fill("away", away.length, [list(away)]);
+  for (const box of document.querySelectorAll("section > details")) box.open = isUnfolded(box.parentElement.id);
   for (const button of $("tools").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === tool));
   drawNotes();
+}
+
+function drawLoose() {
+  const loose = looseOf(mine, (data?.items ?? []).flatMap(pullsOf), { tool, words: $("find").value.trim().toLowerCase() });
+  const line = (pull) => el("li", {}, el("div", {}, el("h3", {}, link(pull.title || pullName(pull), pull.url)), el("p", { className: "meta", textContent: `${pullName(pull)} · ${age(pull.updatedAt)}` })),
+    el("p", { className: "meta", textContent: pullState(pull) + pullDoubt(pull)[0], title: pullDoubt(pull)[1] }));
+  const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
+  const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
+  $("loose").hidden = !loose.length && !mineNote;
+  fill("loose", loose.length, [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
+    old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
 }
 
 function note(text, label, act) {
@@ -279,7 +380,7 @@ async function load() {
   busy = true;
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days)]));
-    if (next.version !== 1 || !Array.isArray(next.items)) throw new Error("수집기 버전이 이 화면과 맞지 않습니다.");
+    if (next.version !== 2 || !Array.isArray(next.items)) throw new Error("수집기 버전이 이 화면과 맞지 않습니다.");
     data = next; failure = ""; gate = "";
   } catch (error) {
     if (String(error.message).startsWith("EPERM")) { busy = false; return gateway(); }
@@ -293,6 +394,9 @@ async function load() {
 /** The pull requests of tasks, from `Object.entries`, when the lists themselves could not be read again. */
 const asUnread = (entries) => Object.fromEntries(entries.map(([id, all]) => [id, all.map((pull) => ({ ...pull, unread: true, unlisted: true }))]));
 
+/** A pull request with what GitHub did not say of it this time, as it was before. */
+const fillIn = (pull, old) => ({ ...pull, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) });
+
 /** The pull requests of each task as just read. One that GitHub did not answer for keeps what it said before. */
 function mergePulls(next, before) {
   const failed = new Set(next.sources.filter((source) => !source.ok).map((source) => source.id));
@@ -302,13 +406,22 @@ function mergePulls(next, before) {
     merged[item.id] = (item.prs ?? []).map((pull) => {
       const old = known.get(pull.url.toLowerCase());
       if (pull.unsure && !old) return pull; // Whether the task opened it is not known.
-      if (!pull.unread) return { ...pull, unsure: undefined, ...Object.fromEntries((pull.missing ?? []).filter((part) => old?.[part]).map((part) => [part, old[part]])) };
+      // That it is open does not say whose it is: one that was likely stays so.
+      if (!pull.unread) return { ...fillIn(pull, old), ...(pull.unsure && { likely: old.likely }), unsure: undefined };
       // An app may know itself that one has ended since. That one is open says less: its record may be the older one.
       const ended = ["merged", "closed"].includes(pull.state) && pull.state !== old?.state && old?.state !== "merged";
       return old?.state && !ended ? { ...pull, ...old, unread: true, unsure: undefined, unlisted: undefined } : pull;
     });
   }
   return merged;
+}
+
+/** The open pull requests of the person as just read. What GitHub left out of its answer stays as it was. */
+function mergeMine({ openPulls, openPullsLost }, before) {
+  const asOld = (all) => all.map((pull) => ({ ...pull, unread: true }));
+  if (!openPulls) return asOld(before);
+  const known = new Map(before.map((pull) => [pull.url.toLowerCase(), pull])), read = new Set(openPulls.map((pull) => pull.url.toLowerCase()));
+  return [...openPulls.map((pull) => fillIn(pull, known.get(pull.url.toLowerCase()))), ...(openPullsLost ? asOld(before.filter((pull) => !read.has(pull.url.toLowerCase()))) : [])];
 }
 
 /** Asks GitHub about the pull requests. It takes seconds, so it runs beside load() and less often. */
@@ -318,12 +431,17 @@ async function loadPulls() {
   try {
     const next = JSON.parse(await run("node", [await collector(), "--days", String(kept.days), "--prs"], 60));
     pulls = mergePulls(next, pulls);
+    mine = mergeMine(next, mine);
+    mineNote = !next.openPullsError ? "" : next.openPulls ? `열린 PR 가운데 일부를 새로 읽지 못했습니다. (${next.openPullsError})`
+      : `열린 PR 목록을 새로 읽지 못했습니다. ${mine.length ? "아래는 전에 읽은 목록입니다. " : ""}(${next.openPullsError})`;
     const unread = new Set(Object.values(pulls).flat().filter((pull) => pull.unread || pull.missing).map((pull) => pull.url.toLowerCase())).size;
     pullsNote = next.prError ? `깃허브에서 ${unread ? `PR ${unread}개의` : "PR"} 상태를 새로 읽지 못했습니다. 링크는 그대로 열립니다. (${next.prError})` : "";
     const lost = next.sources.filter((source) => !source.ok && data?.sources.some((one) => one.id === source.id && one.ok));
     if (lost.length) pullsNote = `${lost.map((source) => TOOLS[source.id] ?? source.id).join(", ")}의 PR 기록을 읽지 못했습니다. (${lost[0].error})`;
   } catch (error) {
     pulls = asUnread(Object.entries(pulls));
+    mine = mergeMine({}, mine);
+    if (mine.length) mineNote = "열린 PR 목록을 새로 읽지 못해 전에 읽은 목록입니다.";
     pullsNote = `연계된 PR을 읽지 못했습니다. (${String(error.message).slice(0, 200)})`;
   }
   pullsBusy = false;
@@ -361,7 +479,7 @@ async function start(was = {}) {
   tool = was.tool ?? ""; $("find").value = was.find ?? ""; $("linkname").value = was.linkname ?? ""; $("linkurl").value = was.linkurl ?? "";
   $("settings").open = !!was.settings; $("days").value = String(kept.days); $("path").value = kept.path;
   $("find").before(...[["", "전체"], ...Object.entries(TOOLS)].map(([value, name]) => el("button", { type: "button", value, textContent: name, onclick: () => { tool = value; draw(); } })));
-  $("find").oninput = draw; $("reload").onclick = () => { pullsAt = 0; load(); };
+  $("find").oninput = () => { if (!isSearch()) searched = {}; draw(); }; $("reload").onclick = () => { pullsAt = 0; load(); };
   $("form").onsubmit = (event) => {
     event.preventDefault();
     const name = $("linkname").value.trim(), url = $("linkurl").value.trim();
@@ -371,6 +489,7 @@ async function start(was = {}) {
     $("linkname").value = $("linkurl").value = ""; $("path").value = kept.path; $("formnote").textContent = "저장했습니다.";
     save(); drawLinks(); pullsAt = 0; load();
   };
+  for (const box of document.querySelectorAll("section > details")) box.firstElementChild.onclick = (event) => { event.preventDefault(); unfold(box.parentElement.id, !box.open); };
   $("unhide").onclick = () => { for (const item of found().filter(isAway)) delete kept.hidden[item.id]; save(); draw(); };
   $("unlink").onclick = () => { kept.links = []; save(); drawLinks(); };
   drawLinks(); draw();

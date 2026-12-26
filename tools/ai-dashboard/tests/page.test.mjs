@@ -1,14 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { test } from "node:test";
-
-const page = fs.readFileSync(new URL("../page/index.html", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-/** The last of some functions of the page, which need nothing else from it. */
-const fromPage = (...names) => new Function(`${names.map((name) =>
-  page.match(new RegExp(`^(function ${name}\\([\\s\\S]*?^}|const ${name} = [\\s\\S]*?;$)`, "m"))[0]).join("\n")}; return ${names.at(-1)};`)();
+import { fromPage, page } from "./from-page.mjs";
 
 test("a pull request that GitHub did not answer for keeps its last state, and the others get their new one", () => {
-  const mergePulls = fromPage("asUnread", "mergePulls");
+  const mergePulls = fromPage("asUnread", "fillIn", "mergePulls");
   const pull = (number, state = null, more = {}) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state, ...more });
   const unread = (number, state, more) => pull(number, state, { unread: true, ...more });
   const merge = (now, before) => JSON.parse(JSON.stringify(
@@ -25,6 +20,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
   const doubt = [unread(13, null, { unsure: true })];
   assert.deepEqual(merge(doubt, merge(doubt, [])), doubt, "it is kept, but as one that is not known, however often it is read");
   assert.deepEqual(states([pull(10, "merged", { unsure: true }), pull(13, "open", { unsure: true })], [pull(10, "open")]), [[10, "merged", false]], "another one was not answered for");
+  assert.deepEqual(merge([pull(14, "open", { unsure: true })], [pull(14, "open", { likely: true })]), [pull(14, "open", { likely: true })], "that it is open does not say whose it is");
   assert.deepEqual(states([unread(11, "merged")], [known]), [[11, "merged", true]], "the app knows that it has ended");
   assert.deepEqual(states([unread(11, "open")], [pull(11, "draft")]), [[11, "draft", true]]);
   assert.deepEqual(states([unread(11, "open")], [pull(11, "merged")]), [[11, "merged", true]], "the app's record is older");
@@ -34,7 +30,7 @@ test("a pull request that GitHub did not answer for keeps its last state, and th
 });
 
 test("what GitHub did not say of a pull request keeps its last value and is marked", () => {
-  const mergePulls = fromPage("asUnread", "mergePulls");
+  const mergePulls = fromPage("asUnread", "fillIn", "mergePulls");
   const pullState = fromPage("pullState");
   const pullDoubt = fromPage("pullState", "pullDoubt");
   const url = "https://github.com/me/shop/pull/1";
@@ -54,15 +50,32 @@ test("what GitHub did not say of a pull request keeps its last value and is mark
   assert.equal(shown({ state: null, unread: true }), "");
 });
 
+const judge = fromPage("RULES", "judge");
+
+test("the strongest fact of a task decides where it goes", () => {
+  const order = ["waiting", "busy", "question", "background", "stuck", "left", "child", "aside", "pull", "unread", "stopped"];
+  const all = Object.fromEntries(order.toReversed().map((fact) => [fact, { reason: fact }]));
+  for (const fact of order) {
+    assert.deepEqual([judge({ facts: all }).rule, judge({ facts: all }).reason], [fact, fact]);
+    delete all[fact];
+  }
+  assert.equal(judge({ facts: {} }).state, "done");
+  assert.equal(judge({ ask: "old?", reason: "old", facts: { busy: {} } }).ask, undefined);
+});
+
 test("a pull request that only likely belongs to a task may add it to the list but not take its question off", () => {
   const body = page.match(/^function settle\([\s\S]*?^}/m)[0];
-  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", `${body}; return settle;`)(
-    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls })({ id: "a", state, lastAt: 1 });
+  const settle = (state, ...pulls) => new Function("pullsOf", "isOpen", "pulls", "judge", `${body}; return settle;`)(
+    () => pulls.filter((pull) => !pull.unsure), (pull) => pull.state === "open", { a: pulls }, judge)({ id: "a", lastAt: state === "late" ? 3 : 1, facts: { earlier: { aside: { reason: "earlier", ask: "?", at: 1 } }, late: { question: { ask: "?", at: 1 } }, needs: { question: { ask: "?" } }, waits: { waiting: {} }, done: {}, stuck: { stuck: { reason: "failed" } } }[state] });
   const open = { state: "open" }, ended = { state: "merged", endedAt: 2 }, likely = true;
   assert.equal(settle("done", open).reason, "pull");
   assert.equal(settle("done", { ...open, likely }).reason, "likely");
   assert.equal(settle("done", { ...open, likely }, open).reason, "pull");
   assert.equal(settle("done", ended).state, "done");
+  assert.equal(settle("late", ended).reason, "settled", "an agent of it went on after that");
+  assert.deepEqual([settle("earlier", ended).state, settle("earlier", { ...ended, endedAt: 0.5 }).reason, settle("earlier", open).reason], ["done", "earlier", "earlier"]);
+  assert.equal(settle("waits", ended).state, "needs", "the app says so");
+  assert.deepEqual([settle("stuck", open).reason, settle("stuck", open).facts.pull], ["failed", { reason: "pull" }], "both are known");
   assert.equal(settle("needs", ended).reason, "settled");
   assert.equal(settle("needs", { ...ended, likely }).state, "needs");
   assert.equal(settle("needs", ended, { ...ended, likely }).state, "needs");
@@ -75,10 +88,56 @@ test("a pull request that only likely belongs to a task may add it to the list b
   assert.equal(settle("needs", { ...ended, unread, unlisted: true }).state, "needs", "there may be a new one");
 });
 
+test("a session started by another one is shown under it unless it needs the person", () => {
+  const families = fromPage("RULES", "judge", "families");
+  const FACTS = { needs: { question: {} }, running: { busy: {} }, done: {} };
+  const item = (id, state, parent, { lastAt = 1, facts } = {}) => judge({ id, title: id, lastAt, ...(parent && { parent }), facts: facts ?? FACTS[state] });
+  const rows = (items, isAway = () => false) => families(items, isAway).map((row) => [row.id, row.state, row.reason, row.under, row.kids?.map((kid) => kid.id)]);
+  const plain = (id, state = "done") => [id, state, undefined, undefined, undefined];
+  assert.deepEqual(rows([item("a", "done"), item("b", "done", "a"), item("c", "done", "b")]), [["a", "done", undefined, undefined, ["b", "c"]]]);
+  assert.deepEqual(rows([item("a", "done"), item("b", "needs", "a"), item("c", "running", "b")]), [plain("a"), ["b", "needs", undefined, "a", undefined], ["c", "running", undefined, "a", undefined]]);
+  assert.deepEqual(rows([item("b", "check", "gone", { facts: { stuck: { reason: "failed" } } })]), [["b", "check", "failed", undefined, undefined]], "the one above is not in the list");
+  const failed = item("b", "check", "a", { facts: { stuck: { reason: "failed" } }, lastAt: 9 });
+  assert.deepEqual(rows([item("a", "done"), failed]), [["a", "check", "child", undefined, ["b"]]]);
+  assert.equal(families([item("a", "done"), failed], () => false)[0].lastAt, 9);
+  assert.deepEqual(families([item("b", "done", { lastAt: 7 }), item("a", "done"), failed], () => false).map((row) => row.id), ["a", "b"], "by the latest of its sessions");
+  assert.equal(rows([item("a", "running"), failed])[0][1], "running");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), failed])[0][1], "done", "the one above went on after it");
+  assert.equal(rows([item("a", "done", null, { lastAt: 10 }), { ...failed, facts: { ...failed.facts, pull: { reason: "pull" } } }])[0][1], "check", "its pull request is still open");
+  assert.deepEqual(rows([item("a", "done"), failed], (one) => one.id === "b"), [["b", "check", "failed", "a", undefined], plain("a")], "it was put away");
+  for (const fact of ["unread", "aside"]) {
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { lastAt: 9, facts: { [fact]: {} } })])[0][1], "done", fact);
+    assert.equal(rows([item("a", "done"), item("b", "check", "a", { facts: { [fact]: {}, pull: {} } })])[0][1], "check", fact);
+  }
+  assert.deepEqual(rows([item("a", "done", "b"), item("b", "done", "a")]), [plain("a"), plain("b")], "no task is lost in a circle");
+});
+
+test("open pull requests that no task shows are listed apart", () => {
+  const looseOf = fromPage("looseOf");
+  const pull = (number, title = "") => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title });
+  const open = [pull(1), pull(2, "Fix login")];
+  const numbers = (shown, more) => looseOf(open, shown, { tool: "", words: "", ...more }).map((one) => one.number);
+  assert.deepEqual(numbers([{ url: "https://github.com/Me/Shop/pull/1" }]), [2]);
+  assert.deepEqual(numbers([{ repo: "shop", number: 42 }]), [1, 2], "one of the example has no address");
+  assert.deepEqual(numbers([], { words: "login" }), [2]);
+  assert.deepEqual(numbers([], { words: "shop #1" }), [1]);
+  assert.deepEqual(numbers([], { tool: "codex" }), [], "they belong to no app");
+});
+
+test("open pull requests that GitHub left out of its answer stay as they were", () => {
+  const mergeMine = fromPage("fillIn", "mergeMine");
+  const pull = (number, more) => ({ url: `https://github.com/me/shop/pull/${number}`, number, state: "open", ...more });
+  const before = [pull(1, { checks: "fail" }), pull(2, { checks: "pass" })];
+  const part = [pull(1, { missing: ["checks"] })];
+  assert.deepEqual(mergeMine({ openPulls: part, openPullsLost: 1 }, before), [{ ...part[0], checks: "fail" }, { ...before[1], unread: true }]);
+  assert.deepEqual(mergeMine({ openPulls: part }, before), [{ ...part[0], checks: "fail" }], "the other is not open any more");
+  assert.deepEqual(mergeMine({}, before), before.map((one) => ({ ...one, unread: true })));
+});
+
 test("when the collector fails, all pull requests are marked as not read again", async () => {
   const known = { url: "https://github.com/me/shop/pull/1", number: 1, state: "closed", endedAt: 2 };
   const names = ["pulls", "run", "collector", "kept", "data", "draw", "TOOLS", "PULLS_EVERY"];
-  const body = `let pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]}
+  const body = `let mine = [], mineNote = "", pullsAt = 0, pullsBusy = false, pullsNote = ""; ${page.match(/^const asUnread = .*$/m)[0]} ${page.match(/^const fillIn = .*$/m)[0]} ${page.match(/^function mergeMine\([\s\S]*?^}/m)[0]}
     ${page.match(/^function mergePulls\([\s\S]*?^}/m)[0]} ${page.match(/^async function loadPulls\([\s\S]*?^}/m)[0]} return loadPulls().then(() => [pulls, pullsNote]);`;
   const load = (run) => new Function(...names, body)({ "codex:a": [known] }, run, async () => "", { days: 7 }, null, () => {}, {}, 1);
   const [pulls, note] = await load(async () => { throw new Error("timeout"); });

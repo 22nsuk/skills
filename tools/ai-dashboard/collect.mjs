@@ -8,12 +8,13 @@
 // seconds, so the page does it less often.
 //
 // The output is ASCII (other characters as \uXXXX), so a reader that splits it into chunks cannot
-// break a character. Needs Node 22.15 or newer, whose node:sqlite takes file: addresses.
+// break a character. Needs Node 22.15 or 23.10 or newer: node:sqlite takes file: addresses and zlib reads zstd.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 const MINUTE = 60_000;
 // The longest gap between two records of a running Codex task was 5 minutes on the PC this was built for.
@@ -32,6 +33,17 @@ export function oneLine(text, max = 90) {
 }
 
 const ASKS = /(\?|？|까요[.!]?|(알려|말씀해|골라|선택해|정해|승인해|확인해)\s?(주세요|주십시오)[.!]?)$/;
+// Requests that may need no answer, in the plain forms that say so: tell me if you wish, to undo it, or if something
+// comes up. After "if there is", one that names what to tell ("the name") wants an answer, and so does any with a comma
+// or a second condition, which says what to answer in more than one case. Whatever is not surely one of these waits.
+// They are shown as worth a look, never left out, since the wording cannot tell for sure.
+const TELL = String.raw`(말씀해|알려|확인해)\s?(주세요|주십시오)[.!]?$`;
+const OPTIONAL = [
+  String.raw`((원하시|원치 않으시|(?<!지)원하|싶으시|싶으|필요하시|필요하)면|(되돌리|취소하|중단하|멈추|끄)려면|언제든지?)\s(.*\s)?`,
+  String.raw`^(?!.*[다라]고\s).*(있으시|있으|보이|나오|생기|CI가?\s?끝나|CI가?\s?실패하)면\s((?!\S*[을를고]\s)\S+\s)*`,
+].map((form) => new RegExp(form + TELL));
+const CONDITION = /(?<![화측표장반정전후방국단서])면\s|경우/g; // Not a noun that ends the same way (화면).
+const mayNeedNone = (ask) => OPTIONAL.some((form) => form.test(ask ?? "")) && !/[,，]/.test(ask) && (ask.match(CONDITION) ?? []).length <= 1;
 // The few questions that ask only whether to put away what is left once the work is done: this session, the merged
 // branch, session AB-12. They have to be the whole sentence. In any other, the work may wait for the answer.
 const TIDY = [
@@ -49,37 +61,85 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 /** Whether a sentence stops inside a quotation: `"할까요?` of `"할까요?"라고 묻습니다`. */
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
-/** The sentence near the end of a reply that asks for an answer, or null. A guess made from wording. */
-export function findAsk(text) {
-  const lines = String(text ?? "")
-    .replace(/```[\s\S]*?```/g, "\n")
-    .replace(NOTES, "\n")
-    .split("\n")
-    .map((line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
-    .filter(Boolean)
-    .slice(-3);
-  for (const line of lines.reverse()) {
-    const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
-    for (const sentence of sentences.reverse()) {
-      if (ASKS.test(sentence.trim()) && !quoted(sentence)) return oneLine(sentence, 160);
-    }
+const LINK = /\[([^\]\n]*)\]\((\w+:|[./#])[^)\n]*\)/g;
+const bare = (line) => line.replace(/^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim();
+/** The sentences of a line. They do not stop at the point of `0.5` or `a.md`, nor at the `?` of an address. */
+const sentencesOf = (line) => line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line];
+const STARTS = /^\s*([|#]|[*+-]\s|\d+[.)]\s)|^[^\p{L}\p{N}]*$/u;
+const ENDS = /[.?!？…:|]["'”’)*_`]*\s*$|^\s*#|^\s*\*\*[^*]+\*\*\s*$|^[^\p{L}\p{N}]*$/u; // A title is whole as well.
+
+/**
+ * The lines of a text. One that stops inside a sentence goes on in the next, however it was broken: what comes first
+ * may change what is asked. A question about cleaning up is whole by itself, and what is above it is then a title.
+ */
+function linesOf(text) {
+  const lines = [];
+  for (const line of text.split("\n").map((one) => one.replace(/^\s*(>\s*)+/, ""))) {
+    const goesOn = lines.length && !ENDS.test(lines.at(-1)) && !STARTS.test(line) && !isTidy(sentencesOf(bare(line))[0]);
+    lines.push(goesOn ? `${lines.pop().replace(/\\?\s*$/, "")} ${line.trim()}` : line);
   }
-  return null;
+  return lines;
+}
+
+/**
+ * The sentence near the end of a reply that asks for an answer, or null. One that the work surely waits for goes
+ * first, then one about cleaning up, then one that may need no answer. A guess made from wording.
+ */
+export function findAsk(text) {
+  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n").replace(LINK, "$1")).map(bare).filter(Boolean).slice(-3);
+  const asks = lines.reverse().flatMap((line) =>
+    sentencesOf(line).reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, Infinity)));
+  return asks.find((ask) => !mayNeedNone(ask) && !isTidy(ask)) ?? asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
 }
 
 /** Whether a question is only about archiving or cleaning up. A task can wait for an answer without a known question (null). */
 export const isTidy = (ask) => TIDY.some((form) => form.test((ask ?? "").trim()));
 
-// "needs" is work that stands still until the person answers. "check" is worth a look, but waits for nothing.
-const asked = (ask) => (isTidy(ask) ? { state: "check", reason: "tidy", ask } : { state: "needs", ask });
+// ---- facts ------------------------------------------------------------------------------------
+// A task carries all that is known of it, each fact with the reason and the question to show. The page has one table that
+// says which of them decides where the task goes (`RULES`), since it learns more later: the state of pull requests.
+// A question also has the time it was asked (`at`). The task may go on after that without anyone answering.
+//   waiting     the app says that it waits for the person       stuck    it failed, went silent or cannot be read
+//   busy        it works now                                    left     it stopped with something still to do
+//   question    it ended with a question it needs answered      unread   the person has not opened the result
+//   aside       it ended with a question that can wait          stopped  the person or the app interrupted it
+//   background  something it started still runs
+
+/** A question as it is shown. What it is has to be judged from all of it. */
+const short = (ask) => (ask ? oneLine(ask, 160) : null);
+
+/**
+ * The fact that a question is. `aside` says why it can wait, if what else is known of it says so. The wording may say
+ * that it needs no answer, unless the app says that the work stands still without one (`isNeeded`).
+ */
+const asking = (ask, at, aside, isNeeded = false) => {
+  const reason = isTidy(ask) ? "tidy" : aside || (!isNeeded && mayNeedNone(ask) ? "optional" : null);
+  return reason ? { aside: { reason, ask: short(ask), at } } : { question: { ask: short(ask), at } };
+};
+const known = (facts) => Object.fromEntries(Object.entries(facts).filter(([, fact]) => fact));
 
 // ---- files ------------------------------------------------------------------------------------
+
+const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+
+/** The records in lines of JSON. One that the app is in the middle of writing, or that was cut, is left out. */
+const parseLines = (lines) => lines.flatMap((line) => {
+  try {
+    return line.trim() ? [JSON.parse(line)] : [];
+  } catch {
+    return [];
+  }
+});
 
 /** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
 export function readTail(file, bytes = TAIL_BYTES) {
   const fd = fs.openSync(file, "r");
   try {
     const { size } = fs.fstatSync(fd);
+    const magic = Buffer.alloc(4);
+    fs.readSync(fd, magic, 0, 4, 0);
+    // Codex compresses old records, with or without a new name.
+    if (magic.equals(ZSTD)) return parseLines(zstdDecompressSync(fs.readFileSync(file)).subarray(-bytes).toString("utf8").split("\n"));
     const start = Math.max(0, size - bytes);
     const buffer = Buffer.alloc(size - start);
     let read = 0;
@@ -90,16 +150,19 @@ export function readTail(file, bytes = TAIL_BYTES) {
     }
     const lines = buffer.toString("utf8", 0, read).split("\n");
     if (start > 0) lines.shift();
-    const records = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        records.push(JSON.parse(line));
-      } catch {
-        // The app may be in the middle of writing the last line.
-      }
-    }
-    return records;
+    return parseLines(lines);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The JSON records in the first part of a JSONL file. A last line cut by the limit is dropped. */
+function readHead(file, bytes) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(bytes);
+    const read = fs.readSync(fd, buffer, 0, bytes, 0);
+    return parseLines(buffer.toString("utf8", 0, read).split("\n"));
   } finally {
     fs.closeSync(fd);
   }
@@ -111,6 +174,40 @@ const time = (value) => {
 };
 
 const folderName = (cwd) => (cwd ? String(cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
+
+/** The name of a repository in the address of a remote, or null. */
+export const remoteName = (address) => /[/:]([^/:\s]+?)(\.git)?\/*$/.exec(address ?? "")?.[1] ?? null;
+
+/** The name of the repository that a folder is in, from its `origin`, or null. A worktree has it in the main folder. */
+export function repoOf(dir) {
+  try {
+    for (let at = path.resolve(dir), up; ; at = up) {
+      const git = path.join(at, ".git");
+      const stat = fs.statSync(git, { throwIfNoEntry: false });
+      if (stat) {
+        let home = git;
+        if (stat.isFile()) {
+          home = path.resolve(at, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(git, "utf8"))[1]);
+          const common = path.join(home, "commondir");
+          if (fs.existsSync(common)) home = path.resolve(home, fs.readFileSync(common, "utf8").trim());
+        }
+        const config = fs.readFileSync(path.join(home, "config"), "utf8");
+        return remoteName(/^\[remote "origin"\][^[]*?^\s*url\s*=\s*(.+?)\s*$/m.exec(config)?.[1]);
+      }
+      up = path.dirname(at);
+      if (up === at) return null;
+    }
+  } catch {
+    return null; // Gone, or not to be read.
+  }
+}
+
+/** `repoOf` for many tasks, which often share a folder. */
+const repoReader = (known = new Map()) => (dir) => {
+  if (!dir) return null;
+  if (!known.has(dir)) known.set(dir, repoOf(dir));
+  return known.get(dir);
+};
 
 /**
  * Gives `read` an app's database and leaves no file behind. A plain read-only connection is not enough for that: on a
@@ -196,6 +293,8 @@ function gh(input) {
   });
 }
 
+/** What the page calls the parts of a pull request that GitHub may fail to read while it reads the rest. */
+const LOST = { commits: "checks", mergeable: "conflict" };
 const CHECKS = { SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending" };
 
 /**
@@ -217,7 +316,7 @@ export async function readPulls(pulls, ask = gh) {
       const found = data[`p${i}`]?.pullRequest;
       const own = errors.filter((one) => one.path?.[0] === `p${i}`);
       if (!found && own[0]?.type === "NOT_FOUND") return;
-      const lost = own.map((one) => ({ commits: "checks", mergeable: "conflict" })[one.path[2]]);
+      const lost = own.map((one) => LOST[one.path[2]]);
       if (!found || own.length) failure ??= (own[0] ?? errors[0])?.message ?? "GitHub left a pull request out of its answer";
       if (!found || lost.includes(undefined)) {
         for (const pull of same) pull.unread = true;
@@ -234,6 +333,28 @@ export async function readPulls(pulls, ask = gh) {
   return failure;
 }
 
+/**
+ * The open pull requests of the person `gh` is signed in as, newest change first. The page shows those that no task
+ * here has: they were opened in the cloud, on another computer or long ago. GitHub may answer in part: `missing` names
+ * what it did not say of one, `lost` counts those it left out, and `error` says why.
+ */
+export async function readOpenPulls(ask = gh) {
+  const { data, errors = [] } = await ask(JSON.stringify({ query: `{ viewer { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    nodes { url number title isDraft updatedAt mergeable repository { name owner { login } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }` }));
+  const nodes = data?.viewer?.pullRequests?.nodes;
+  if (!nodes) throw new Error(errors[0]?.message ?? "GitHub did not list the open pull requests");
+  const pulls = nodes.flatMap((one, i) => {
+    if (!one?.url || !one.repository?.owner) return [];
+    const missing = [...new Set(errors.filter(({ path }) => path?.[3] === i).map(({ path }) => LOST[path[4]]).filter(Boolean))];
+    const checks = CHECKS[one.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
+    return { url: one.url, owner: one.repository.owner.login, repo: one.repository.name, number: one.number, title: oneLine(one.title),
+      state: one.isDraft ? "draft" : "open", updatedAt: time(one.updatedAt), ...(checks ? { checks } : {}), ...(one.mergeable === "CONFLICTING" ? { conflict: true } : {}),
+      ...(missing.length ? { missing } : {}) };
+  });
+  const lost = nodes.length - pulls.length;
+  return { pulls, lost, error: errors[0]?.message ?? (lost ? "GitHub left a pull request out of its answer" : undefined) };
+}
+
 // ---- Claude -----------------------------------------------------------------------------------
 
 const textOf = (content) =>
@@ -246,29 +367,61 @@ const textOf = (content) =>
 
 // What a command such as /compact leaves behind. A skill command starts with <command-message> and is real input.
 const COMMAND_RECORD = /^\s*<(command-name|local-command-)/;
+/** Who a user record is from, as the app says: "human", "sdk", "task-notification", "peer" and others, or null in older records. */
+const originOf = (record) => record.origin?.kind ?? record.turnOrigin?.kind ?? record.turnOrigin ?? null;
+/** Whether a user record is from the app or another session: news of what it started, a report. The session goes on after it. */
+const isNotice = (record, text) => originOf(record) === null ? /^\s*<task-notification>/.test(text) : !["human", "sdk"].includes(originOf(record));
 
 /** Whether a user record is something the person wrote, not a tool result, command output, notice or summary. */
 function fromPerson(record) {
   if (record.isMeta || record.isCompactSummary) return false;
-  const origin = record.turnOrigin?.kind ?? record.turnOrigin;
-  if (typeof origin === "string" && origin !== "human") return false;
   const text = textOf(record.message?.content);
-  return Boolean(text.trim()) && !COMMAND_RECORD.test(text);
+  return Boolean(text.trim()) && !COMMAND_RECORD.test(text) && !isNotice(record, text);
 }
 
-/** The last reply in a transcript that the person has not answered, when it was written, and the session's link id. */
+/**
+ * Keeps in `jobs` what a session runs in the background, by id with the time it started: commands, agents, monitors.
+ * An end is told in a notice, which is looked for only where the app writes one, since a tool may print the same tags.
+ */
+function followJobs(jobs, record) {
+  const result = record.type === "user" && !record.isSidechain && record.toolUseResult;
+  if (result && typeof result === "object") {
+    const started = result.backgroundTaskId ?? result.resumedAgentId ?? (result.isAsync ? result.agentId : null)
+      ?? (result.taskId && /^Monitor started/.test(textOf(record.message?.content?.[0]?.content ?? record.message?.content)) ? result.taskId : null);
+    if (started) jobs.set(started, time(record.timestamp));
+    else if (result.task_id && result.task_type) jobs.delete(result.task_id); // It was stopped.
+  }
+  const notice = record.type === "user" ? record.message?.content : record.type === "attachment" ? record.attachment?.prompt
+    : record.type === "queue-operation" && record.operation === "enqueue" ? record.content : null;
+  if (!notice || (record.type === "user" && !isNotice(record, textOf(notice)))) return; // The person may quote one.
+  for (const [, text] of textOf(notice).matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+    const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(text)?.[1];
+    if (id && (/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(text) || text.includes("[Monitor expired after"))) jobs.delete(id);
+  }
+}
+
+/**
+ * The last reply in a transcript that the person has not answered, when it was written, and the session's link id.
+ * `earlier` is what a turn before it asked, if since then only the app or another session made the session go on.
+ * `heard` tells whether the person wrote anything in these records.
+ */
 export function claudeTail(records) {
-  const tail = { reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null };
+  let isTurnOver = false;
+  const tail = { earlier: null, heard: false, reply: null, replyId: null, repliedAt: null, command: false, lastAt: null, bridge: null, jobs: new Map() };
   for (const record of records) {
+    followJobs(tail.jobs, record);
     if (record.type === "bridge-session" && record.bridgeSessionId) tail.bridge = record.bridgeSessionId;
     if (record.isSidechain || (record.type !== "assistant" && record.type !== "user")) continue;
     const text = textOf(record.message?.content);
     if (record.type === "assistant") {
       if (text.trim()) Object.assign(tail, { reply: text, replyId: record.uuid ?? null, repliedAt: time(record.timestamp), command: false });
+      isTurnOver = record.message?.stop_reason !== "tool_use";
     } else if (fromPerson(record)) {
-      Object.assign(tail, { reply: null, replyId: null, repliedAt: null }); // Its question is answered.
+      Object.assign(tail, { reply: null, replyId: null, repliedAt: null, earlier: null, heard: true }); // Its question is answered.
     } else if (text.trim()) {
       if (/^\s*<command-name>/.test(text)) tail.command = true;
+      const ask = isTurnOver && isNotice(record, text) ? findAsk(tail.reply) : null;
+      if (ask) tail.earlier = { ask, at: tail.repliedAt };
       continue; // A command or notice is not work on the task.
     }
     tail.lastAt = time(record.timestamp) ?? tail.lastAt;
@@ -276,34 +429,43 @@ export function claudeTail(records) {
   return tail;
 }
 
+/** What the desktop app says about the last reply of a session, or null: its summary may be about an earlier one. */
+const summaryOf = (session, replyId) => (replyId && session?.postTurnSummary?.summarizes_uuid === replyId ? session.postTurnSummary : null);
+const isFinished = (summary) => ["completed", "review_ready"].includes(summary?.status_category);
+/** Whether what still runs in the background matters. After finished work it is something like a development server. */
+const mayWait = (entry, summary) => entry?.status === "idle" && !(isFinished(summary) && !summary.goes_on);
+
 /**
- * State of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
- * `session` is what the desktop app keeps about it. Its summary of a reply counts only while it is about the last one.
+ * The facts of a Claude session. `entry` is its line in `claude agents --json`, or null when it is not open.
+ * `session` is what the desktop app keeps about it.
  */
-export function claudeState(entry, { reply, replyId, repliedAt, command }, session) {
-  // A background session reports `state`, an open one `status`.
-  if (entry?.status === "waiting" || entry?.state === "blocked") {
-    return { state: "needs", ask: findAsk(reply), reason: entry.waitingFor || "waiting" };
-  }
-  if (entry?.status === "busy" || entry?.state === "working") return { state: "running" };
-  if (entry?.state === "failed") return { state: "check", reason: "failed" };
-  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { state: "check", reason: "unknown" };
+export function claudeFacts(entry, { reply, replyId, repliedAt, command, jobs, earlier }, session) {
   const ask = findAsk(reply);
-  // A session that a project chat started reports there, and the person reads it there.
-  const unread = repliedAt && session && !session.remoteControlSpawn && !(session.lastFocusedAt >= repliedAt);
-  const ended = unread ? { state: "check", reason: "unread" } : { state: "done" };
-  const summary = session?.postTurnSummary;
-  if (replyId && summary?.summarizes_uuid === replyId) {
-    const action = oneLine(summary.needs_action, 160) || ask;
-    if (summary.status_category === "blocked") return summary.asks_user ? asked(action) : { state: "check", reason: "blocked", ask: action };
-    if (summary.goes_on && !session.remoteControlSpawn) return { state: "check", reason: "unfinished" };
-    if (["completed", "review_ready"].includes(summary.status_category)) {
-      return summary.asks_user && ask ? { state: "check", reason: isTidy(ask) ? "tidy" : "offer", ask } : ended;
-    }
-  }
-  if (!ask) return ended;
-  // Someone who runs only a command after a question has seen it and may be done with the task.
-  return command && !isTidy(ask) ? { state: "check", reason: "command", ask } : asked(ask);
+  // A background session reports `state`, an open one `status`.
+  if (entry?.status === "waiting" || entry?.state === "blocked") return { waiting: { ask: short(ask), reason: entry.waitingFor || "waiting" } };
+  if (entry?.status === "busy" || entry?.state === "working") return { busy: {} };
+  if (entry?.state === "failed") return { stuck: { reason: "failed" } };
+  if (entry && entry.status !== "idle" && !["done", "stopped"].includes(entry.state)) return { stuck: { reason: "unknown" } };
+  const summary = summaryOf(session, replyId);
+  const isBlocked = summary?.status_category === "blocked";
+  const action = isBlocked ? oneLine(summary.needs_action, Infinity) || ask : null;
+  // The app knows better than the wording whether a reply asks. Without its word the wording has to do. Someone who runs
+  // only a command after a question has seen it and may be done with the task.
+  const asks = isBlocked ? summary.asks_user && asking(action, repliedAt, null, true)
+    : isFinished(summary) ? summary.asks_user && ask && asking(ask, repliedAt, "offer")
+    : ask && asking(ask, repliedAt, command && "command");
+  // A session that a project chat or another session started reports there, and the person reads and answers it there.
+  const isReported = session?.remoteControlSpawn || session?.spawnedFrom;
+  // The app calls a session idle while it waits for what it runs in the background. That ends with the app that started it.
+  const waits = mayWait(entry, summary) && [...(jobs ?? [])].some(([, at]) => at >= entry.startedAt);
+  const isRead = !repliedAt || !session || isReported || session.lastFocusedAt >= repliedAt;
+  return known({
+    // Nobody answered an earlier question, but the session may have found the answer itself: that is worth a look.
+    ...(asks || (earlier && !isReported && asking(earlier.ask, earlier.at, "earlier"))),
+    background: waits && { reason: "background", ...(isBlocked && !summary.goes_on && action ? { ask: short(action) } : {}) },
+    left: !session?.remoteControlSpawn && (isBlocked && !summary.asks_user ? { reason: "blocked", ask: short(action) } : summary?.goes_on && { reason: "unfinished" }),
+    unread: !isRead && { reason: "unread" },
+  });
 }
 
 function claudeAgents() {
@@ -375,12 +537,32 @@ function claudeBridge(file) {
   return null;
 }
 
-export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents }) {
+const HTML = { lt: "<", gt: ">", amp: "&", quot: '"', "#34": '"', "#39": "'" };
+
+/**
+ * What a project chat started a session for, from the session's first records, or "": what it told the session to do,
+ * else what the person had written to it, which may have started several sessions.
+ */
+export function requestIn(records) {
+  const texts = records.filter((record) => record.type === "user").map((record) => textOf(record.message?.content)).join("\n");
+  const said = [/<note\b[^>]*>([\s\S]*?)<\/note>/, /<message\b[^>]*\btrigger="true"[^>]*>([\s\S]*?)<\/message>/].map((form) => form.exec(texts)?.[1].trim()).find(Boolean) ?? "";
+  return oneLine(said.replace(/&(lt|gt|amp|quot|#34|#39);/g, (_, name) => HTML[name]));
+}
+
+/** The names of the repositories a session worked in: those it wrote to, else those of its pull requests, else its folder's. */
+function claudeRepos(session, cwd, repoIn) {
+  const written = (Array.isArray(session?.writtenRepositories) ? session.writtenRepositories : []).map(repoIn);
+  const names = [...new Set([...written, ...claudePulls(session).map((pull) => pull.repo)].filter(Boolean))];
+  return names.length ? names : [repoIn(cwd)].filter(Boolean);
+}
+
+export async function collectClaude({ home, desktop, since, prs, listAgents = claudeAgents, repoIn = repoReader() }) {
   const entries = new Map((await listAgents()).map((entry) => [entry.sessionId ?? entry.id ?? String(entry.pid), entry]));
   const sessions = desktop ? desktopSessions(desktop, since) : new Map();
   const projects = path.join(home, "projects");
   const files = new Map(list(projects).flatMap((folder) =>
     list(path.join(projects, folder)).filter((name) => name.endsWith(".jsonl")).map((name) => [name, path.join(projects, folder, name)])));
+  const bySession = new Map([...sessions].map(([id, session]) => [session.sessionId, id]));
   const items = [];
   for (const id of new Set([...entries.keys(), ...sessions.keys()])) {
     const entry = entries.get(id) ?? null;
@@ -389,32 +571,54 @@ export async function collectClaude({ home, desktop, since, prs, listAgents = cl
     if (session?.isArchived && !(entry?.status === "busy" || entry?.state === "working")) continue;
     const file = files.get(`${id}.jsonl`);
     let tail = claudeTail(file ? readTail(file, TAIL_BYTES / 8) : []);
-    if (file && !tail.reply) tail = claudeTail(readTail(file));
+    // The start of what runs in the background may lie further back. It matters only while the session is open and idle.
+    // So may a question that nobody has answered.
+    const isOwn = !session?.remoteControlSpawn && !session?.spawnedFrom;
+    if (file && (!tail.reply || (isOwn && !tail.heard && !findAsk(tail.reply)) || mayWait(entry, summaryOf(session, tail.replyId)))) tail = claudeTail(readTail(file));
     // Only a session the desktop app does not know needs its web link, and that may lie anywhere in the file.
     if (file && !session) tail.bridge ??= claudeBridge(file);
     const cwd = entry?.cwd ?? session?.cwd;
+    const repos = claudeRepos(session, cwd, repoIn);
+    // A session of a project chat has a title of its own, or this one from the app. What it was started for says more.
+    const isGiven = !session?.title || session.title === "Local session (from a project)";
+    const own = !session?.remoteControlSpawn ? "" : !isGiven ? session.title : file ? requestIn(readHead(file, TAIL_BYTES / 8)) : "";
     items.push({
       id: `claude:${id}`,
       tool: "claude",
-      title: oneLine(entry?.name || session?.title || folderName(cwd) || id),
+      title: oneLine(own || entry?.name || session?.title || folderName(cwd) || id),
       folder: folderName(cwd),
+      ...(repos.length ? { repos } : {}),
+      ...(session?.remoteControlSpawn ? { spawned: true } : {}),
       lastAt: tail.lastAt ?? time(session?.lastActivityAt) ?? time(entry?.startedAt),
       app: session?.sessionId ? `claude://claude.ai/epitaxy/${session.sessionId}` : null,
       url: claudeUrl(tail.bridge ?? session?.bridgeSessionIds?.at?.(-1)),
-      ...claudeState(entry, tail, session),
+      facts: claudeFacts(entry, tail, session),
       ...(prs ? { prs: claudePulls(session) } : {}),
     });
+  }
+  const shown = new Set(items.map((item) => item.id));
+  for (const item of items) {
+    // The nearest session above it that is in the list.
+    const above = new Set([item.id.slice(7)]);
+    for (let id = bySession.get(sessions.get(item.id.slice(7))?.spawnedFrom?.sessionId); id && !above.has(id); id = bySession.get(sessions.get(id)?.spawnedFrom?.sessionId)) {
+      above.add(id);
+      if (shown.has(`claude:${id}`)) {
+        item.parent = `claude:${id}`;
+        break;
+      }
+    }
   }
   return { items, ...(desktop && !sessions.size ? { warning: "desktop app session list not found" } : {}) };
 }
 
 // ---- Codex ------------------------------------------------------------------------------------
 
-/** State of a Codex thread from the tail of its rollout file. */
-export function codexState(records, now) {
-  if (!records.length) return { state: "check", reason: "unreadable", lastAt: null };
+/** The facts of a Codex thread from the tail of its rollout file, and when it last did something. */
+export function codexFacts(records, now) {
+  if (!records.length) return { lastAt: null, facts: { stuck: { reason: "unreadable" } } };
   let mark = null;
   let reply = null;
+  let repliedAt = null;
   let question = false;
   let lastAt = null;
   for (const { type, payload = {}, timestamp } of records) {
@@ -424,21 +628,25 @@ export function codexState(records, now) {
     if (payload.type === "function_call" && payload.name === "request_user_input_async") question = true;
     if (payload.type !== "message") continue;
     const text = textOf(payload.content);
-    if (payload.role === "assistant" && text.trim()) reply = text;
-    if (payload.role === "user") {
+    if (payload.role === "assistant" && text.trim()) {
+      reply = text;
+      repliedAt = lastAt;
+    }
+    // The app also adds messages of its own as the user's, such as AGENTS.md, and says so.
+    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+    if (payload.role === "user" && (!Array.isArray(kinds) || !kinds.length || kinds.some((kind) => String(kind).startsWith("user.")))) {
       reply = null;
       question = false;
     }
   }
   if (mark === "task_complete") {
     const ask = findAsk(reply);
-    if (question) return { lastAt, state: "needs", ask, reason: "question" };
-    return { lastAt, ...(ask ? asked(ask) : { state: "done" }) };
+    return { lastAt, facts: question ? { waiting: { ask: short(ask), reason: "question" } } : ask ? asking(ask, repliedAt) : {} };
   }
-  if (mark === "turn_aborted") return { lastAt, state: "done", reason: "interrupted" };
+  if (mark === "turn_aborted") return { lastAt, facts: { stopped: { reason: "interrupted" } } };
   // Started, or a turn so long that its start lies before the tail: an end would be near the end of the file.
-  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, state: "running" };
-  return { lastAt, state: "check", reason: "silent" };
+  if (lastAt && now - lastAt <= SILENT_AFTER) return { lastAt, facts: { busy: {} } };
+  return { lastAt, facts: { stuck: { reason: "silent" } } };
 }
 
 /** Thread id of the parent, from the `source` a spawned thread carries. */
@@ -452,13 +660,13 @@ export function codexParent(source) {
 
 function codexTail(file, now) {
   try {
-    return codexState(readTail(file), now);
+    return codexFacts(readTail(fs.existsSync(file) ? file : `${file}.zst`), now);
   } catch {
-    return { state: "check", reason: "unreadable", lastAt: null };
+    return codexFacts([], now);
   }
 }
 
-export async function collectCodex({ home, now, since, prs }) {
+export async function collectCodex({ home, now, since, prs, repoIn = repoReader() }) {
   const file = path.join(home, "state_5.sqlite");
   if (!fs.existsSync(file)) throw new Error("state_5.sqlite not found");
   const pulls = new Map();
@@ -470,15 +678,16 @@ export async function collectCodex({ home, now, since, prs }) {
       for (const [id, found] of Map.groupBy(attached, (one) => one.thread_id)) pulls.set(id, pullsIn(...found.map((one) => one.payload)));
     }
     // All of them, however old: an agent that runs now may have been started by one that has been still for days.
-    return db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at, archived
+    const origin = db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "git_origin_url");
+    return db.prepare(`SELECT id, rollout_path, source, thread_source, cwd, title, name, updated_at, archived${origin ? ", git_origin_url" : ""}
       FROM threads ORDER BY updated_at DESC`).all();
   });
   const parents = new Map(rows.map((row) => [row.id, codexParent(row.source)]));
   const children = new Map();
   for (const row of rows) {
     if (!parents.get(row.id) || row.archived || row.updated_at * 1000 < now - 60 * MINUTE) continue;
-    const { state, lastAt } = codexTail(row.rollout_path, now);
-    if (state !== "running") continue;
+    const { facts, lastAt } = codexTail(row.rollout_path, now);
+    if (!facts.busy) continue;
     // An agent may have been started by another agent: it counts for every task above it.
     const above = new Set([row.id]);
     for (let id = parents.get(row.id); id && !above.has(id); id = parents.get(id)) {
@@ -490,22 +699,28 @@ export async function collectCodex({ home, now, since, prs }) {
   const mine = rows.filter((row) => !row.archived && (row.updated_at * 1000 >= since || children.has(row.id))
     && (row.thread_source === "user" || (row.thread_source !== "subagent" && ["vscode", "cli"].includes(row.source))));
   const items = mine.map((row) => {
-    let state = codexTail(row.rollout_path, now);
+    let { facts, lastAt } = codexTail(row.rollout_path, now);
     // Old records are compressed or removed. A task that has been still for a day is not running.
-    if (state.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) state = { state: "done", lastAt: null };
+    if (facts.stuck?.reason === "unreadable" && row.updated_at * 1000 < now - 24 * 60 * MINUTE) facts = {};
     const running = children.get(row.id);
-    if (running) state = { ...(state.state === "needs" ? state : { state: "running" }), lastAt: Math.max(state.lastAt ?? 0, running.lastAt) };
+    const repo = remoteName(row.git_origin_url) ?? repoIn(row.cwd);
+    if (running) {
+      facts = { ...facts, background: {} };
+      lastAt = Math.max(lastAt ?? 0, running.lastAt);
+    }
     return {
       id: `codex:${row.id}`,
       tool: "codex",
       title: oneLine(row.name || row.title || row.id),
       folder: folderName(row.cwd),
+      ...(repo ? { repos: [repo] } : {}),
+      ...(row.thread_source === "agent_created_thread" ? { spawned: true } : {}),
       app: `codex://threads/${row.id}`,
       url: null,
       ...(running ? { children: running.count } : {}),
       ...(prs ? { prs: pulls.get(row.id) ?? [] } : {}),
-      ...state,
-      lastAt: state.lastAt ?? row.updated_at * 1000,
+      facts,
+      lastAt: lastAt ?? row.updated_at * 1000,
     };
   });
   return { items };
@@ -513,7 +728,10 @@ export async function collectCodex({ home, now, since, prs }) {
 
 // ---- Mixdog -----------------------------------------------------------------------------------
 
-/** The last reply of a Mixdog session. The store has only its first 160 characters; the log has all of it. */
+/**
+ * The last reply of a Mixdog session and when it was written, or "" if the person wrote after it. The store has only its
+ * first 160 characters; the log has all of it. The session may have gone on after it without a word (see `activity`).
+ */
 function mixdogReply(db, home, session) {
   const rows = db.prepare(`SELECT file_no, frame_offset, frame_len FROM history
     WHERE session = ? AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 40`).all(session);
@@ -523,8 +741,10 @@ function mixdogReply(db, home, session) {
       const frame = Buffer.alloc(row.frame_len);
       const text = frame.toString("utf8", 0, fs.readSync(fd, frame, 0, frame.length, row.frame_offset));
       const record = JSON.parse(text.slice(text.indexOf("{")));
-      const content = record.role === "assistant" ? textOf(record.body?.inline?.content) : "";
-      if (content.trim()) return content;
+      if (record.role === "user" && record.prompt) return { text: "" }; // The app's own messages have none.
+      const item = record.role === "assistant" ? record.body?.inline : null;
+      const content = textOf(item?.content);
+      if (content.trim()) return { text: content, at: time(item.meta?.transcript?.at) }; // Only calls of tools have `createdAt`.
     } finally {
       fs.closeSync(fd);
     }
@@ -652,7 +872,7 @@ function mixdogLog(home, session) {
     .flatMap((name) => fs.readFileSync(path.join(dir, name), "utf8").split("\n"));
 }
 
-export async function collectMixdog({ home, now, since, prs }) {
+export async function collectMixdog({ home, now, since, prs, repoIn = repoReader() }) {
   const file = path.join(home, "index", "store.sqlite");
   if (!fs.existsSync(file)) throw new Error("index/store.sqlite not found");
   const isMine = (row) => row.source_type === "lead" && row.visibility === "ordinary" && !row.archived && !row.closed && !row.deleted
@@ -701,28 +921,30 @@ export async function collectMixdog({ home, now, since, prs }) {
     })
     .filter(({ row, agents, running }) => row.updated_at >= since || running.length || [row, ...agents].some((one) => waiting.has(one.id)))
     .map(({ row, agents, running }) => {
-      let state = { state: "done" };
-      if ([row, ...agents].some((one) => waiting.has(one.id))) state = { state: "needs", ask: null, reason: "approval" };
-      else if ((row.phase === "started" && row.fresh) || running.length) state = { state: "running" };
-      else if (row.phase === "started") state = { state: "check", reason: "silent" };
-      else if (row.phase === "failed") state = { state: "check", reason: "failed" };
-      else if (row.phase === "interrupted") state = { state: "done", reason: "interrupted" };
-      else {
-        const ask = findAsk(row.reply ?? row.summary.lastMessagePreview);
-        if (ask) state = asked(ask);
-        else if (row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount) state = { state: "check", reason: "unread" };
-      }
+      const isStarted = row.phase === "started", isFailed = row.phase === "failed", isStopped = row.phase === "interrupted";
+      const ask = isStarted || isFailed || isStopped ? null : findAsk(row.reply?.text ?? row.summary.lastMessagePreview);
+      const facts = known({
+        waiting: [row, ...agents].some((one) => waiting.has(one.id)) && { ask: null, reason: "approval" },
+        busy: isStarted && row.fresh && {},
+        ...(ask && asking(ask, row.reply?.at ?? row.lastAt)),
+        background: running.length > 0 && {},
+        stuck: isFailed ? { reason: "failed" } : isStarted && !row.fresh && { reason: "silent" },
+        unread: row.phase === "completed" && row.summary.readState?.messageCount < row.summary.messageCount && { reason: "unread" },
+        stopped: isStopped && { reason: "interrupted" },
+      });
+      const repo = repoIn(row.cwd);
       return {
         id: `mixdog:${row.id}`,
         tool: "mixdog",
         title: oneLine(row.user_name || row.title || row.summary.title || row.id),
         folder: folderName(row.cwd),
+        ...(repo ? { repos: [repo] } : {}),
         lastAt: Math.max(row.lastAt ?? 0, ...running.map((agent) => agent.lastAt)) || null,
         app: `mixdog://session/${row.id}`,
         url: null,
         ...(running.length ? { children: running.length } : {}),
         ...(prs ? { prs: mixdogPulls(mixdogLog(home, row.id)) } : {}),
-        ...state,
+        facts,
       };
     });
   return { items, ...(version === MIXDOG_SCHEMA ? {} : { warning: `store version ${version}, checked with ${MIXDOG_SCHEMA}` }) };
@@ -733,11 +955,12 @@ export async function collectMixdog({ home, now, since, prs }) {
 /** One source that fails does not hide the others: its error is reported beside their items. */
 export async function snapshot({ now = Date.now(), days = 7, prs = false, askGitHub, env = process.env, homedir = os.homedir(), listAgents } = {}) {
   const since = now - days * 24 * 60 * MINUTE;
+  const repoIn = repoReader();
   const jobs = {
-    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, prs, listAgents,
+    claude: () => collectClaude({ home: env.CLAUDE_CONFIG_DIR || path.join(homedir, ".claude"), since, prs, listAgents, repoIn,
       desktop: env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Claude-Data") : null }),
-    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs }),
-    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs }),
+    codex: () => collectCodex({ home: env.CODEX_HOME || path.join(homedir, ".codex"), now, since, prs, repoIn }),
+    mixdog: () => collectMixdog({ home: env.MIXDOG_DATA_DIR || path.join(homedir, ".mixdog", "data"), now, since, prs, repoIn }),
   };
   const items = [];
   const sources = await Promise.all(Object.entries(jobs).map(async ([id, job]) => {
@@ -753,14 +976,29 @@ export async function snapshot({ now = Date.now(), days = 7, prs = false, askGit
   }));
   items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0));
   const pulls = items.flatMap((item) => item.prs ?? []);
-  const prError = pulls.length ? oneLine(await readPulls(pulls, askGitHub) ?? "", 200) : "";
+  let open;
+  const [prError = "", openPullsError] = prs ? await Promise.all([
+    pulls.length ? readPulls(pulls, askGitHub) : undefined,
+    readOpenPulls(askGitHub).then((found) => { open = found; return found.error; }, (error) => error.message),
+  ]) : [];
+  const listedAs = new Map(open?.pulls.map((pull) => [pull.url.toLowerCase(), pull]));
+  /** What GitHub did not say of one by itself may be in its list of the open ones. */
+  const orListed = (pull) => {
+    const listed = listedAs.get(pull.url.toLowerCase());
+    if (!listed || !(pull.unread || pull.missing)) return pull;
+    const { updatedAt, ...state } = listed, { unread, missing = [], ...own } = pull;
+    if (unread) return { ...own, endedAt: undefined, checks: undefined, conflict: undefined, ...state };
+    const still = missing.filter((part) => listed.missing?.includes(part)), said = missing.filter((part) => !still.includes(part) && listed[part]);
+    return { ...own, ...Object.fromEntries(said.map((part) => [part, listed[part]])), ...(still.length ? { missing: still } : {}) };
+  };
   for (const item of items) {
     // One that is `unsure` stays in: the page may know the answer from before, and it may be one that is still open.
     if (item.prs) item.prs = item.prs.map((pull) => [opened(pull), pull]).filter(([how]) => how !== "no")
       .map(([how, pull]) => (how === "yes" ? pull : { ...pull, [how]: true }))
-      .map(({ made, createdAt, createdAs, ...pull }) => pull);
+      .map(({ made, createdAt, createdAs, ...pull }) => orListed(pull));
   }
-  return { version: 1, generatedAt: now, days, sources, items, ...(prError ? { prError } : {}) };
+  return { version: 2, generatedAt: now, days, sources, items, ...(open ? { openPulls: open.pulls } : {}), ...(open?.lost ? { openPullsLost: open.lost } : {}),
+    ...(prError ? { prError: oneLine(prError, 200) } : {}), ...(openPullsError ? { openPullsError: oneLine(openPullsError, 200) } : {}) };
 }
 
 export const toAscii = (value, indent) =>
