@@ -233,9 +233,13 @@ function openOf(open, items, { tool, words }) {
     const url = pull.url?.toLowerCase(), all = owners.get(url) ?? [];
     owners.set(url, pull.likely ? [...all, { item, likely: true }] : [{ item }, ...all]); // What an app says comes first.
   }
-  return open.map((pull) => ({ ...pull, owners: owners.get(pull.url.toLowerCase()) ?? [] }))
-    .filter((pull) => (!tool || pull.owners.some(({ item }) => item.tool === tool))
-      && [pull.title, pullName(pull), ...pull.owners.map(({ item }) => item.title)].join(" ").toLowerCase().includes(words));
+  const has = (text) => text.toLowerCase().includes(words);
+  return open.flatMap((pull) => {
+    const all = (owners.get(pull.url.toLowerCase()) ?? []).filter(({ item }) => !tool || item.tool === tool);
+    const isNamed = has(`${pull.title} ${pullName(pull)}`), found = isNamed ? all : all.filter(({ item }) => has(item.title));
+    // The task that was looked for is the one to open.
+    return (tool && !all.length) || !(isNamed || found.length) ? [] : [{ ...pull, owners: [...found, ...all.filter((one) => !found.includes(one))] }];
+  });
 }
 
 const openPulls = () => openOf(mine, data?.items ?? [], { tool, words: $("find").value.trim().toLowerCase() });

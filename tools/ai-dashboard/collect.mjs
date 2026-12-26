@@ -131,7 +131,7 @@ const parseLines = (lines) => lines.flatMap((line) => {
   }
 });
 
-/** The last part of a file, from the start of a line. */
+/** The last part of a file, from the start of a line, and whether that is all of it. `bytes` counts what is in a compressed one. */
 function lastOf(file, bytes) {
   const fd = fs.openSync(file, "r");
   try {
@@ -148,14 +148,18 @@ function lastOf(file, bytes) {
       if (!n) break;
       read += n;
     }
-    return buffer.subarray(start > 0 ? buffer.indexOf(10) + 1 || read : 0, read);
+    return { last: buffer.subarray(start > 0 ? buffer.indexOf(10) + 1 || read : 0, read), isAll: start === 0 };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-/** The JSON records in the last part of a JSONL file. A first line cut by the limit is dropped. */
-export const readTail = (file, bytes = TAIL_BYTES) => parseLines(lastOf(file, bytes).toString("utf8").split("\n"));
+/** The JSON records in the last part of a JSONL file: more of it if one line, such as a long output, fills that part. */
+export function readTail(file, bytes = TAIL_BYTES) {
+  const { last, isAll } = lastOf(file, bytes);
+  const records = parseLines(last.toString("utf8").split("\n"));
+  return records.length || isAll ? records : readTail(file, 8 * bytes);
+}
 
 /** The JSON records in the first part of a JSONL file. A last line cut by the limit is dropped. */
 function readHead(file, bytes) {
@@ -726,13 +730,10 @@ function codexTail(file, now, isOwn = false) {
   try {
     const at = rolloutOf(file), records = readTail(at);
     let questions = codexQuestions(records);
-    if (isOwn && !questions.isWhole) {
-      const { size } = fs.statSync(at);
-      for (let bytes = 8 * TAIL_BYTES, more = true; more; bytes *= 8) {
-        more = bytes < size;
-        questions = codexQuestions(askedIn(lastOf(at, bytes)));
-        if (questions.isWhole) break;
-      }
+    for (let bytes = 8 * TAIL_BYTES, isAll = !isOwn; !isAll && !questions.isWhole; bytes *= 8) {
+      const part = lastOf(at, bytes);
+      questions = codexQuestions(askedIn(part.last));
+      isAll = part.isAll;
     }
     return codexFacts(records, now, questions);
   } catch {

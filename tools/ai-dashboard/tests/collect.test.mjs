@@ -330,6 +330,15 @@ test("a question of a long Codex task stays open whatever else was answered sinc
   assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B")), ["needs", "A?"]);
   assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("A")), ["needs", "B?"]);
   assert.deepEqual(await state(ask("A"), ...work(18), ask("B"), answer("B")), ["needs", "A?"], "however long it is");
+  const long = [message("user", "시작", 20), ask("A"), ...work(18), ask("B"), answer("B"), event("task_complete", 1)];
+  jsonl(file, long);
+  fs.writeFileSync(`${file}.zst`, zstdCompressSync(fs.readFileSync(file)));
+  fs.rmSync(file);
+  assert.equal((await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run").ask, "A?", "and when it is compressed");
+  fs.rmSync(`${file}.zst`);
+  jsonl(file, [message("user", "시작", 20), ask("A"), { type: "response_item", timestamp: ago(1), payload: { type: "custom_tool_call_output", output: "x".repeat(2_400_000) } }]);
+  const one = (await take({ homedir: dir, listAgents: async () => [] })).items.find((item) => item.id === "codex:run");
+  assert.deepEqual([one.ask, Boolean(one.facts.busy)], ["A?", true], "below one output longer than what is read first");
   assert.deepEqual(await state(ask("A"), ...work(3), ask("B"), answer("B"), answer("A")), ["done", undefined]);
   assert.deepEqual(await state(ask("A"), ...work(3), message("user", "다른 일부터 해 줘", 2)), ["done", undefined]);
 });

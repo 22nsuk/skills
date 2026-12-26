@@ -138,7 +138,8 @@ test("all open pull requests are listed with the task each belongs to", () => {
   assert.deepEqual(found({ words: "login" }), [[2]]);
   assert.deepEqual(found({ words: "shop #1" }), [[1, "장바구니", "확인?"]]);
   assert.deepEqual(found({ words: "장바" }), [[1, "장바구니", "확인?"]], "by the name of its task");
-  assert.deepEqual([found({ tool: "codex" }).length, found({ tool: "mixdog" }).length], [1, 0]);
+  assert.deepEqual(found({ words: "확인" }), [[1, "확인?", "장바구니"]], "the one looked for comes first");
+  assert.deepEqual([found({ tool: "codex" }), found({ tool: "mixdog" })], [[[1, "확인?"]], []]);
 });
 
 test("open pull requests that GitHub left out of its answer stay as they were", () => {
