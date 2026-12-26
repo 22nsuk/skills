@@ -54,6 +54,9 @@ test("findAsk finds a question near the end and ignores earlier ones", () => {
   const both = "브랜치가 없으면 없다고, 있으면 이름을 알려 주세요.";
   for (const wrapped of [both.replace(", ", ",\n"), both.replace("이름을 ", "이름을\n"), `> ${both.replace(", ", ",\n> ")}`, `- ${both.replace(", ", ",\n  ")}`]) assert.equal(findAsk(wrapped), both, "a sentence over two lines");
   for (const above of ["**결과**", "## 결과", "| a | b |", "- 결과", "결과:", "결과  ", "결과\n---"]) assert.equal(findAsk(`${above}\n${above === "- 결과" ? "- " : ""}세션을 보관할까요?`), "세션을 보관할까요?", above);
+  for (const text of ["[결과](https://a.test/b?c=1)를 남겼습니다.", "결과는 https://a.test/b?c=1 에 있습니다.", "결과: https://a.test/?q"]) assert.equal(findAsk(text), null, "an address");
+  assert.equal(findAsk("[PR 3](https://a.test/b?c=1)을 병합할까요?"), "PR 3을 병합할까요?");
+  assert.equal(findAsk("https://a.test/b?c=1 을 열까요?"), "https://a.test/b?c=1 을 열까요?");
   assert.equal(findAsk('이름은 "main"\n"dev" 중 무엇으로 할까요?'), '이름은 "main" "dev" 중 무엇으로 할까요?');
   assert.equal(findAsk(""), null);
   assert.equal(findAsk(undefined), null);

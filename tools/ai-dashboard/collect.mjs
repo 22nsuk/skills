@@ -57,6 +57,7 @@ const NOTES = /`?[★✶] Insight ─+`?[\s\S]*?(\n`?─{5,}`?|$)/g;
 /** Whether a sentence stops inside a quotation: `"할까요?` of `"할까요?"라고 묻습니다`. */
 const quoted = (sentence) => (sentence.match(/"/g) ?? []).length % 2 === 1 || sentence.lastIndexOf("“") > sentence.lastIndexOf("”");
 
+const LINK = /\[([^\]\n]*)\]\((\w+:|[./#])[^)\n]*\)/g;
 const MARK = /^\s*(>\s*|(#{1,6}|[*+-]|\d+[.)])\s+)+/;
 /** The lines of a text as it is read: one that stops inside a sentence goes on in the next, as in Markdown. */
 function linesOf(text) {
@@ -73,12 +74,12 @@ function linesOf(text) {
 
 /** The sentence near the end of a reply that asks for an answer, or null. One that surely does goes first. A guess made from wording. */
 export function findAsk(text) {
-  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n"))
+  const lines = linesOf(String(text ?? "").replace(/```[\s\S]*?```/g, "\n\n").replace(NOTES, "\n\n").replace(LINK, "$1"))
     .map((line) => line.replace(MARK, "").replace(/^[\s*]+/, "").replace(/[*_`\s"'”’)]+$/g, "").trim())
     .filter(Boolean)
     .slice(-3);
   const asks = lines.reverse().flatMap((line) => {
-    const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`.
+    const sentences = line.match(/([^.?!？]|\.(?=[^\s.?!？])|\?(?=[\w%&=/#]))+[.?!？]*/g) ?? [line]; // Not at the point of `0.5` or `a.md`, nor at the `?` of an address.
     return sentences.reverse().filter((sentence) => ASKS.test(sentence.trim()) && !quoted(sentence)).map((sentence) => oneLine(sentence, 160));
   });
   return asks.find((ask) => !mayNeedNone(ask)) ?? asks[0] ?? null;
