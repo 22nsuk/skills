@@ -617,6 +617,7 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
     if (args[0] === "--list") {
       if (running === null) throw Object.assign(new Error("not found"), { code: "ENOENT" });
       if (running === "none") throw Object.assign(new Error("실행 중인 배포가 없습니다."), { code: 1 });
+      if (running === "broken") throw Object.assign(new Error("Error code: Wsl/EnumerateDistros/Service/0x8000ffff"), { code: 4294967295 });
       if (running === "late") throw Object.assign(new Error("timed out"), { code: null, killed: true });
       return running;
     }
@@ -656,19 +657,21 @@ test("work in WSL is read inside it, and only while it runs", { skip: process.pl
   const failed = await run({ now: NOW + 130_000 });
   assert.ok(one(failed, "codex:run"), "what was read last stays");
   assert.match(failed.sources.at(-1).error, /Ubuntu: node: not found/);
-  running = "late";
-  const late = await run({ now: NOW + 190_000 });
-  assert.match(late.sources.at(-1).error, /timed out/);
-  assert.equal(one(late, "codex:run").state, "running", "that it sleeps is not known");
+  for (const [i, [how, error]] of [["late", /timed out/], ["broken", /0x8000ffff/]].entries()) {
+    running = how;
+    const unknown = await run({ now: NOW + 190_000 + i * 60_000 });
+    assert.match(unknown.sources.at(-1).error, error);
+    assert.equal(one(unknown, "codex:run").state, "running", "that it sleeps is not known");
+  }
   for (const [i, off] of ["실행 중인 배포가 없습니다.\r\n", "none", null].entries()) {
     running = off;
-    const asleep = await run({ now: NOW + 250_000 + i * 60_000 });
+    const asleep = await run({ now: NOW + 310_000 + i * 60_000 });
     assert.equal(asleep.sources.at(-1).ok, true);
     assert.deepEqual([one(asleep, "codex:run").reason, one(asleep, "codex:packed").state, one(asleep, "codex:follow").state], ["asleep", "needs", "done"]);
   }
   // The same task on Windows is the one to show, and work of long ago goes.
   codexHome(home);
-  const both = await run({ now: NOW + 430_000 });
+  const both = await run({ now: NOW + 490_000 });
   assert.equal(both.items.filter((item) => item.id === "codex:run").length, 1);
   assert.equal(one(both, "codex:run").wsl, undefined);
   assert.ok(!(await run({ now: NOW + 40 * 24 * 60 * 60_000 })).items.some((item) => item.wsl));

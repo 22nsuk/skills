@@ -1239,12 +1239,11 @@ const runWsl = (args, input) => new Promise((resolve, reject) => {
 });
 
 /**
- * The distributions that run. When none does, `wsl.exe` ends with a code of its own and may say so where the names would
- * be. Without WSL there is no such program, or it says how to install it. Anything else, such as no answer in time, says
- * nothing about them.
+ * The distributions that run. Without WSL there is no such program, or it ends saying how to install it. Any other error
+ * says nothing about them: no answer in time, or one that WSL gives as `Wsl/…/Service/…` or `Wsl/0x…`.
  */
 const runningIn = async (wsl) => (await wsl(["--list", "--running", "--quiet"]).catch((error) => {
-  if (error.code === "ENOENT" || (Number.isInteger(error.code) && !/Wsl\/Service/i.test(error.message))) return "";
+  if (error.code === "ENOENT" || (Number.isInteger(error.code) && !/\bWsl\/(?!WSL_E_)/i.test(error.message))) return "";
   throw error;
 })).split(/\s*\n\s*/)
   .filter((name) => /^[\w.-]+$/.test(name) && !/^docker-desktop/.test(name));
