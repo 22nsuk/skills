@@ -112,6 +112,11 @@ test("a session started by another one is shown under it unless it needs the per
   assert.deepEqual(rows([item("a", "done", "b"), item("b", "done", "a")]), [plain("a"), plain("b")], "no task is lost in a circle");
 });
 
+test("a heading counts the rows it shows and names those behind a line", () => {
+  const countOf = fromPage("countOf");
+  assert.deepEqual([countOf(5, 4, "오래된 것"), countOf(0, 4, "오래된 것"), countOf(5, 0, "오래된 것"), countOf(5, false, "지난 질문")], ["5 + 오래된 것 4", "0 + 오래된 것 4", "5", "5"]);
+});
+
 test("open pull requests that no task shows are listed apart", () => {
   const looseOf = fromPage("looseOf");
   const pull = (number, title = "") => ({ url: `https://github.com/me/shop/pull/${number}`, repo: "shop", number, title });

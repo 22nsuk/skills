@@ -287,6 +287,9 @@ function row(item) {
   return el("li", {}, el("h3", {}, title), pullBox(item), hide, why ? el("p", { className: "ask", textContent: why }) : null, el("p", { className: "meta", textContent: meta, title: item.repos ? `폴더: ${item.folder}` : "" }), kidBox(item));
 }
 
+/** How much a heading says there is: the rows that the section shows, and apart from them those behind a line in it. */
+const countOf = (shown, behind, name) => behind ? `${shown} + ${name} ${behind}` : String(shown);
+
 /** Puts the content of a section below its heading, which also says how much there is. */
 function fill(id, count, parts) {
   $(id).querySelector("b").textContent = count;
@@ -314,7 +317,7 @@ function draw() {
   for (const [id, found] of Object.entries(groups)) {
     const parts = found.length ? rowsOf(id, found) : [el("p", { className: "empty", textContent: data ? EMPTY[id] : "아직 불러오지 않았습니다." })];
     if (id === "check" && past.length) parts.push(fold("past", `하루 넘게 지난 질문 ${past.length}개`, "fold", list(past)));
-    fill(id, data ? found.length : "", parts);
+    fill(id, data ? countOf(found.length, id === "check" && past.length, "지난 질문") : "", parts);
   }
   drawLoose();
   $("started").hidden = !started.length;
@@ -333,7 +336,7 @@ function drawLoose() {
   const isOld = (pull) => Date.now() - pull.updatedAt > kept.days * DAY;
   const old = loose.filter(isOld), rest = loose.filter((pull) => !isOld(pull));
   $("loose").hidden = !loose.length && !mineNote;
-  fill("loose", loose.length, [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
+  fill("loose", countOf(rest.length, old.length, "오래된 것"), [mineNote ? el("p", { className: "empty", textContent: mineNote }) : null, rest.length ? el("ul", {}, ...rest.map(line)) : null,
     old.length ? fold("loose", `${kept.days}일 넘게 그대로인 PR ${old.length}개`, "fold", el("ul", {}, ...old.map(line))) : null].filter(Boolean));
 }
 
